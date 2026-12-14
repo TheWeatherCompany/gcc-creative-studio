@@ -383,6 +383,9 @@ export class VideoComponent implements OnInit, AfterViewInit {
     this.referenceImagesType = state.referenceImagesType || 'ASSET';
     this.referenceVideo = state.referenceVideo || null;
     this.referenceAudio = state.referenceAudio || null;
+    // The feed composer shares this state and offers 15s, which the restored
+    // inputs here may not allow; clamp now so the chip matches what is sent.
+    this.applyDurationLimit();
 
     this.negativePhrases = state.negativePrompt
       ? state.negativePrompt.split(', ').filter(Boolean)
@@ -578,7 +581,9 @@ export class VideoComponent implements OnInit, AfterViewInit {
    * plain text or a start frame, so a 15s pick drops to 10s once a reference,
    * an end frame or a source video is added; and a switch to a model with a
    * shorter list (Edit with Omni, a remix, the picker) leaves the old pick
-   * behind. Every model change ends in saveState, so this is the one place.
+   * behind. Runs from saveState (every attach, clear, mode and model change),
+   * from restoreState so a restored pick is what the chip shows, and again
+   * when the request is built, for paths that set the model directly.
    */
   private applyDurationLimit(): void {
     const config = this.currentModelConfig();

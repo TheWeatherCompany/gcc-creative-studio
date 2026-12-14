@@ -317,6 +317,20 @@ describe('FlowPromptBoxComponent', () => {
       expect(component.getSelectedModelDurations(veo)).toEqual([4, 6, 8]);
     });
 
+    // Veo at 2K or 4K offers only its longest duration. The host resets the
+    // resolution to 1K for Omni, but after the box has picked a duration.
+    it('should keep the pick when a Veo model at 2K is swapped for 1.2', () => {
+      component.selectedGenerationModel = veo.viewValue;
+      component.selectedResolution.set('2K');
+      component.selectDuration(8);
+      spyOn(component.durationChanged, 'emit');
+
+      component.selectInternalModel(omni12);
+
+      expect(component.selectedDuration()).toBe(8);
+      expect(component.durationChanged.emit).not.toHaveBeenCalled();
+    });
+
     it('should show a reference video slot but no audio slot for 1.2, and both for 1.1', () => {
       const slots = () => {
         component.mode = 'Ingredients to Video';

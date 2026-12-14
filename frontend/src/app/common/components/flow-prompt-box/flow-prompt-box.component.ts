@@ -526,6 +526,10 @@ export class FlowPromptBoxComponent implements OnInit, OnDestroy {
     this.modelSelected.emit(model);
 
     this.updateSupportedResolutions(model);
+    // A model with no resolution picker renders at 1K, and the host resets to
+    // 1K, but not before this runs: a 2K or 4K kept from Veo would otherwise
+    // collapse the new model's list to its longest duration and bump the pick.
+    if (!this.supportedResolutions().length) this.selectedResolution.set('1K');
 
     const supportedDurations = this.getSelectedModelDurations(model);
     if (

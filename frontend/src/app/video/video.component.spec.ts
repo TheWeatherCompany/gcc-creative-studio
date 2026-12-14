@@ -674,6 +674,25 @@ describe('VideoComponent', () => {
       expect(sentRequest().referenceImages).toBeUndefined();
     });
 
+    // The feed composer shares the saved state and offers 15s for its text
+    // requests, while this page restores the inputs that cap 1.2 at 10s.
+    it('should show 10s, not a 15s left by the feed composer, on restore', () => {
+      const saved = {
+        ...new VideoStateService().getState(),
+        model: omni12.value,
+        durationSeconds: 15,
+        mode: 'Ingredients to Video',
+        referenceImages: [{previewUrl: 'x', sourceAssetId: 1}],
+      };
+      (
+        TestBed.inject(VideoStateService) as {getState: () => unknown}
+      ).getState = () => saved;
+
+      (component as unknown as {restoreState(): void}).restoreState();
+
+      expect(component.searchRequest.durationSeconds).toBe(10);
+    });
+
     it('should keep a duration that still fits when an input is added', () => {
       component.onDurationChanged(6);
       capped[0][1]();
