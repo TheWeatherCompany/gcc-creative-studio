@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
+from google.genai import types
 from pydantic import ValidationError
 
 from src.common.base_dto import AspectRatioEnum, GenerationModelEnum
@@ -1485,6 +1486,102 @@ def test_gemini_generate_image_forwards_temperature_image_to_image():
     # genuinely on the image-to-image branch and not just text-to-image.
     parts = call.kwargs["contents"][0].parts
     assert any(getattr(p, "file_data", None) is not None for p in parts)
+
+
+def _image_part(data: bytes, thought: bool | None = None) -> types.Part:
+    return types.Part(
+        inline_data=types.Blob(data=data, mime_type="image/png"),
+        thought=thought,
+    )
+
+
+def _generate_from_parts(parts, mock_gcs_service):
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = (
+        types.GenerateContentResponse(
+            candidates=[types.Candidate(content=types.Content(parts=parts))]
+        )
+    )
+    mock_gcs_service.store_to_gcs.return_value = "gs://bucket/out.png"
+    return gemini_generate_image(
+        gcs_service=mock_gcs_service,
+        vertexai_client=mock_client,
+        prompt="A cat",
+        model=GenerationModelEnum.GEMINI_NANO_BANANA_3,
+        bucket_name="bucket",
+    )
+
+
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        # A thinking model sends its draft before the final image.
+        (
+            [_image_part(b"draft", thought=True), _image_part(b"final")],
+            b"final",
+        ),
+        (
+            [_image_part(b"final"), _image_part(b"draft", thought=True)],
+            b"final",
+        ),
+        # With several finished images the last one wins, as upstream's does.
+        ([_image_part(b"first"), _image_part(b"last")], b"last"),
+        # An image part with no bytes is not an image.
+        ([_image_part(b"final"), _image_part(b"")], b"final"),
+    ],
+    ids=["draft-first", "draft-last", "last-wins", "empty-ignored"],
+)
+def test_gemini_generate_image_picks_the_final_image(
+    parts, expected, mock_gcs_service
+):
+    """Thought images and empty parts are never stored as the result."""
+    image_obj, _ = _generate_from_parts(parts, mock_gcs_service)
+
+    assert image_obj.image.gcs_uri == "gs://bucket/out.png"
+    assert (
+        mock_gcs_service.store_to_gcs.call_args.kwargs["contents"] == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "candidates",
+    [
+        None,
+        [types.Candidate(content=types.Content(parts=[]))],
+    ],
+    ids=["no-candidates", "no-parts"],
+)
+def test_gemini_generate_image_returns_none_without_an_image(
+    candidates, mock_gcs_service
+):
+    """A response with nothing usable is a no-image result, not an error."""
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = (
+        types.GenerateContentResponse(candidates=candidates)
+    )
+
+    result = gemini_generate_image(
+        gcs_service=mock_gcs_service,
+        vertexai_client=mock_client,
+        prompt="A cat",
+        model=GenerationModelEnum.GEMINI_NANO_BANANA_3,
+        bucket_name="bucket",
+    )
+
+    assert result == (None, None)
+    mock_gcs_service.store_to_gcs.assert_not_called()
+
+
+def test_gemini_generate_image_returns_none_when_only_thought_images(
+    mock_gcs_service,
+):
+    """If every image is a thought there is no result to store."""
+    result = _generate_from_parts(
+        [_image_part(b"draft", thought=True)], mock_gcs_service
+    )
+
+    assert result == (None, None)
+    mock_gcs_service.store_to_gcs.assert_not_called()
 
 
 @pytest.mark.parametrize(

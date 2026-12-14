@@ -533,7 +533,7 @@ def gemini_generate_image(
 
             grounding_metadata = None
 
-            for candidate in response.candidates:
+            for candidate in response.candidates or []:
                 if (
                     candidate.grounding_metadata
                     and candidate.grounding_metadata.grounding_chunks
@@ -544,8 +544,12 @@ def gemini_generate_image(
                     )
 
                 if candidate.content and candidate.content.parts:
-                    for part in candidate.content.parts:
-                        if part.inline_data:
+                    # Thinking models also return draft images flagged as
+                    # thoughts. The result is the last image that isn't one.
+                    for part in reversed(candidate.content.parts):
+                        if part.thought is True:
+                            continue
+                        if part.inline_data and part.inline_data.data:
                             # The API returns image data as a base64 encoded
                             # string
                             image_data_base64 = part.inline_data.data or ""
