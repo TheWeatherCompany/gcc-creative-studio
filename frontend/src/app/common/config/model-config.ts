@@ -88,6 +88,20 @@ export function isOmniModelValue(value?: string | null): boolean {
   return !!value && OMNI_MODEL_VALUES.includes(value);
 }
 
+/**
+ * The model Edit with Omni opens on. The backend continues the interaction
+ * only on the model that made the item, so that model when the picker offers
+ * it; otherwise the bare 'gemini-omni' prefix, which resolves to the first
+ * Omni entry.
+ */
+export function editWithOmniModel(itemModel?: string | null): string {
+  return itemModel &&
+    isOmniModelValue(itemModel) &&
+    MODEL_CONFIGS.some(m => m.value === itemModel)
+    ? itemModel
+    : 'gemini-omni';
+}
+
 /** What a video request carries that can shorten the longest allowed clip. */
 export interface DurationInputs {
   /** A reference image, video or audio; a start frame alone is not one. */

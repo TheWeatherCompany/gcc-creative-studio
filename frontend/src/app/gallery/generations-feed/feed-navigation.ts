@@ -14,7 +14,10 @@
  * limitations under the License.
  */
 
-import {MODEL_CONFIGS} from '../../common/config/model-config';
+import {
+  editWithOmniModel,
+  MODEL_CONFIGS,
+} from '../../common/config/model-config';
 import {GalleryItem} from '../../common/models/gallery-item.model';
 import {SourceMediaItemLink} from '../../common/models/search.model';
 
@@ -221,7 +224,7 @@ export function editWithOmniNavigation(
   const remixState: Record<string, unknown> = {
     parentMediaItemId: item.id,
     parentMediaIndex: index,
-    generationModel: 'gemini-omni',
+    generationModel: editWithOmniModel(item.model),
     isOmniMode: true,
   };
   if (isAudio) {

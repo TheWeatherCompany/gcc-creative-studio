@@ -45,6 +45,7 @@ import {
   DEFAULT_OUTPUTS,
   clampOutputs,
   durationsFor,
+  editWithOmniModel,
   maxOutputsFor,
 } from '../common/config/model-config';
 import {JobStatus, MediaItem} from '../common/models/media-item.model';
@@ -127,6 +128,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
   referenceVideo: ReferenceVideo | null = null;
   referenceAudio: ReferenceAudio | null = null;
   parentMediaItemId: number | null = null;
+  parentMediaIndex = 0;
   currentMode = 'Text to Video';
   modes = [
     {value: 'Text to Video', icon: 'description', label: 'Text to Video'},
@@ -980,6 +982,8 @@ export class VideoComponent implements OnInit, AfterViewInit {
             }
           : undefined,
       parentMediaItemId: this.parentMediaItemId ?? undefined,
+      parentMediaIndex:
+        this.parentMediaItemId === null ? undefined : this.parentMediaIndex,
     };
 
     // TODO: Add notification when video is completed after the pooling
@@ -1632,6 +1636,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
       this.currentMode = 'Ingredients to Video';
       if (remixState.parentMediaItemId !== undefined) {
         this.parentMediaItemId = remixState.parentMediaItemId;
+        this.parentMediaIndex = remixState.parentMediaIndex ?? 0;
       }
     }
 
@@ -1675,12 +1680,17 @@ export class VideoComponent implements OnInit, AfterViewInit {
 
   handleEditWithOmni(event: {mediaItem: MediaItem; selectedIndex: number}) {
     this.parentMediaItemId = event.mediaItem.id;
+    this.parentMediaIndex = event.selectedIndex;
     this.currentMode = 'Ingredients to Video';
     this.selectedMode.set('Ingredients to Video');
 
-    const omniModel = this.generationModels.find(
-      m => m.value === 'gemini-omni-1.1-flash-preview',
-    );
+    // The item's own model, so the backend can continue its interaction.
+    const itemModel = editWithOmniModel(event.mediaItem.model);
+    const omniModel =
+      this.generationModels.find(m => m.value === itemModel) ??
+      this.generationModels.find(
+        m => m.value === 'gemini-omni-1.1-flash-preview',
+      );
     if (omniModel) {
       this.selectModel(omniModel);
     }
