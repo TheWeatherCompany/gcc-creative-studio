@@ -19,6 +19,7 @@ videos land on one media item, like the Gemini image fan-out.
 
 import base64
 import itertools
+import json
 import logging
 import os
 import threading
@@ -27,7 +28,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from google.genai import errors
-from google.genai.interactions import TextContent, VideoContent
+from google.genai._gaos import models as sdk_models
+from google.genai._gaos import utils as sdk_utils
+from google.genai._gaos.google_genai import _normalize_create_body
+from google.genai.interactions import Interaction, TextContent, VideoContent
+from pydantic_core import PydanticSerializationError
 
 from src.common.base_dto import GenerationModelEnum
 from src.config.config_service import config_service
@@ -38,6 +43,7 @@ from src.common.schema.media_item_model import (
 )
 from src.videos.dto.create_veo_dto import CreateVeoDto
 from src.videos.veo_service import (
+    OMNI_CONTINUATION_BUG,
     OMNI_CONTINUATION_FALLBACK,
     _parent_interaction_context,
     _process_video_in_background,
@@ -176,6 +182,16 @@ def _dto(number_of_media, **kwargs):
     kwargs.setdefault(
         "generation_model", GenerationModelEnum.GEMINI_OMNI_1_1_FLASH_PREVIEW
     )
+    if kwargs.get("parent_media_item_id"):
+        # What Edit with Omni sends: the picked take is also the reference.
+        kwargs.setdefault(
+            "reference_video",
+            {
+                "id": kwargs["parent_media_item_id"],
+                "type": "media_item",
+                "index": kwargs.get("parent_media_index", 0),
+            },
+        )
     return CreateVeoDto(
         workspace_id=1,
         prompt="A storm rolling in",
@@ -286,8 +302,11 @@ def _parent_item(raw_data=None, model=None):
 
 def _parent_video(call):
     """The parent video and signature a follow-up turn sent to Omni."""
-    model_output = call.kwargs["input"][1]["content"]
-    return model_output[1]["data"], model_output[0]["signature"]
+    thought, model_output = call.kwargs["input"][1:3]
+    return (
+        base64.b64decode(model_output["content"][0]["data"]),
+        thought["signature"],
+    )
 
 
 def test_follow_up_turn_takes_each_continue_the_parent():
@@ -316,8 +335,6 @@ def test_follow_up_turn_continues_the_take_that_was_picked():
             1,
             parent_media_item_id=99,
             parent_media_index=1,
-            # What Edit with Omni sends: the picked take is also the reference.
-            reference_video={"id": 99, "type": "media_item", "index": 1},
         ),
         [VIDEO],
         parent=_parent_item(),
@@ -394,19 +411,15 @@ def test_follow_up_turn_continues_the_take_that_was_picked():
             {"reference_audio": {"id": 98, "type": "media_item", "index": 1}},
             _video_uri_of_parent(1),
         ),
+        # A parent left over from an earlier edit, with no reference video
+        # (the user cleared it, or the request is for another mode).
+        ({}, {"reference_video": None}, None),
         (
             {},
-            {"start_image_asset_id": {"id": 98, "type": "media_item"}},
-            _video_uri_of_parent(0),
-        ),
-        (
-            {},
-            {"end_image_asset_id": {"id": 98, "type": "media_item"}},
-            _video_uri_of_parent(0),
-        ),
-        (
-            {},
-            {"source_video_asset_id": {"id": 98, "type": "media_item"}},
+            {
+                "reference_video": None,
+                "start_image_asset_id": {"id": 98, "type": "media_item"},
+            },
             _video_uri_of_parent(0),
         ),
         (
@@ -433,9 +446,8 @@ def test_follow_up_turn_continues_the_take_that_was_picked():
         "upload_as_reference_video",
         "other_take_as_reference_video",
         "reference_audio",
-        "start_frame",
-        "end_frame",
-        "source_video",
+        "no_reference_video",
+        "stale_parent_with_a_start_frame",
         "reference_image",
     ],
 )
@@ -591,6 +603,7 @@ class _Rejected(Exception):
         (_Rejected("rejected"), 1),
         (errors.ServerError(503, {"error": {"message": "unavailable"}}), 3),
         (errors.ClientError(429, {"error": {"message": "slow down"}}), 3),
+        (errors.ClientError(408, {"error": {"message": "timed out"}}), 3),
         (TimeoutError("timed out"), 3),
     ],
     ids=[
@@ -599,6 +612,7 @@ class _Rejected(Exception):
         "rejection_with_status_code",
         "server_error",
         "rate_limited",
+        "request_timeout",
         "timeout",
     ],
 )
@@ -702,3 +716,191 @@ def test_one_take_falls_back_while_the_other_continues():
         "previous_interaction_id" in c.kwargs for c in create.call_args_list
     ]
     assert sorted(kinds) == [False, True, True]
+
+
+def _sdk_request_body(create_call):
+    """What the real SDK would put on the wire for a mocked create call.
+
+    The mocked client takes any input, so this runs it through the SDK's own
+    request types and serialization, which the real client does before any
+    HTTP call.
+    """
+    request = sdk_utils.unmarshal(
+        {
+            "api_version": "v1beta",
+            "body": _normalize_create_body(dict(create_call.kwargs)),
+        },
+        sdk_models.CreateInteractionRequest,
+    )
+    serialized = sdk_utils.serialize_request_body(
+        request.body,
+        False,
+        False,
+        "json",
+        sdk_models.CreateInteractionRequestBody,
+    )
+    return json.loads(serialized.content)
+
+
+def test_the_continuation_input_survives_the_sdks_request_types():
+    _, create = _run(
+        _dto(1, parent_media_item_id=99, parent_media_index=1),
+        [VIDEO],
+        parent=_parent_item(),
+    )
+
+    body = _sdk_request_body(create.call_args)
+
+    assert body["previous_interaction_id"] == "interaction-take-1"
+    # The thought is a step of its own, with the signature of that take, and
+    # the parent video travels as base64.
+    assert body["input"][1] == {"type": "thought", "signature": "sig-1"}
+    video = body["input"][2]["content"][0]
+    assert base64.b64decode(video["data"]) == (
+        f"bytes of {_video_uri_of_parent(1)}".encode()
+    )
+    assert "UNKNOWN" not in json.dumps(body)
+
+
+def test_the_ordinary_input_survives_the_sdks_request_types():
+    _, create = _run(
+        _dto(
+            1,
+            reference_video={"id": 98, "type": "media_item", "index": 1},
+            reference_audio={"id": 98, "type": "media_item", "index": 0},
+            source_media_items=[
+                {
+                    "media_item_id": 98,
+                    "media_index": 1,
+                    "role": "image_reference_asset",
+                }
+            ],
+        ),
+        [VIDEO],
+        parent=_parent_item(),
+    )
+
+    body = _sdk_request_body(create.call_args)
+
+    assert [part["type"] for part in body["input"][0]["content"]] == [
+        "text",
+        "image",
+        "video",
+        "audio",
+    ]
+    assert "UNKNOWN" not in json.dumps(body)
+
+
+def _model_steps(*steps):
+    return sdk_utils.unmarshal(
+        {
+            "id": "interaction-new",
+            "status": "completed",
+            "model": "gemini-omni-1.1-flash-preview",
+            "created": "2026-01-01T00:00:00Z",
+            "updated": "2026-01-01T00:00:00Z",
+            "steps": list(steps),
+        },
+        Interaction,
+    )
+
+
+def test_the_signature_is_read_from_the_thought_step_of_the_response():
+    video_step = {
+        "type": "model_output",
+        "content": [
+            {
+                "type": "video",
+                "data": VIDEO.data,
+                "mime_type": "video/mp4",
+            }
+        ],
+    }
+    response = _model_steps(
+        {"type": "thought", "signature": "c2lnLWZyb20tdGhvdWdodA=="},
+        video_step,
+    )
+
+    update, _ = _run(_dto(1), [VIDEO], answer=lambda **kwargs: response)
+
+    assert update["raw_data"]["interactions"] == [
+        {
+            "interaction_id": "interaction-new",
+            "signature": "c2lnLWZyb20tdGhvdWdodA==",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TypeError("bad input"),
+        PydanticSerializationError("cannot serialize the request"),
+    ],
+    ids=["type_error", "serialization_error"],
+)
+def test_a_continuation_the_sdk_cannot_build_is_logged_as_an_error(
+    error, caplog
+):
+    with caplog.at_level(logging.WARNING):
+        update, create = _run(
+            _dto(1, parent_media_item_id=99),
+            [VIDEO],
+            parent=_parent_item(),
+            continuation_error=error,
+        )
+
+    # Nothing was sent, so retrying cannot help; the take still gets made.
+    assert create.call_count == 2
+    assert "previous_interaction_id" not in create.call_args.kwargs
+    assert update["status"] == JobStatusEnum.COMPLETED
+    logged = [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if OMNI_CONTINUATION_BUG in record.getMessage()
+    ]
+    assert [level for level, _ in logged] == [logging.ERROR]
+    assert "parent_media_item=99 parent_take=0 take=0" in logged[0][1]
+    assert OMNI_CONTINUATION_FALLBACK not in caplog.text
+
+
+def test_a_continuation_that_returns_no_video_falls_back(caplog):
+    def answer(**kwargs):
+        if "previous_interaction_id" in kwargs:
+            return _interaction([TextContent(text="I can't edit that.")])
+        return _interaction([VIDEO])
+
+    with caplog.at_level(logging.WARNING):
+        update, create = _run(
+            _dto(1, parent_media_item_id=99),
+            [VIDEO],
+            parent=_parent_item(),
+            answer=answer,
+        )
+
+    assert [
+        "previous_interaction_id" in call.kwargs
+        for call in create.call_args_list
+    ] == [True, False]
+    assert update["status"] == JobStatusEnum.COMPLETED
+    assert update["gcs_uris"] == [_video_uri(0)]
+    warning = next(
+        record.getMessage()
+        for record in caplog.records
+        if OMNI_CONTINUATION_FALLBACK in record.getMessage()
+    )
+    assert "The model returned no video: I can't edit that." in warning
+
+
+def test_a_take_fails_when_the_continuation_and_the_ordinary_request_return_no_video():
+    update, create = _run(
+        _dto(1, parent_media_item_id=99),
+        [TextContent(text="I can't edit that.")],
+        parent=_parent_item(),
+    )
+
+    assert create.call_count == 2
+    assert update["status"] == JobStatusEnum.FAILED
+    assert update["error_message"] == (
+        "The model returned no video: I can't edit that."
+    )
