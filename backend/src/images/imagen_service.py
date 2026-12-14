@@ -552,7 +552,7 @@ def gemini_generate_image(
                         if part.inline_data and part.inline_data.data:
                             # The API returns image data as a base64 encoded
                             # string
-                            image_data_base64 = part.inline_data.data or ""
+                            image_data_base64 = part.inline_data.data
                             content_type = (
                                 part.inline_data.mime_type or "image/png"
                             )
