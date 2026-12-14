@@ -97,6 +97,27 @@ OMNI_CONTINUATION_FALLBACK = (
 )
 
 
+# Logged at ERROR when the continuation request could not even be built or
+# sent, a bug on our side rather than an answer from the API.
+OMNI_CONTINUATION_BUG = (
+    "Omni continuation request is invalid on our side, falling back to an "
+    "ordinary request"
+)
+
+
+class OmniRequestError(Exception):
+    """The SDK refused the request before sending it (a bug on our side)."""
+
+
+def _is_request_bug(error: Exception) -> bool:
+    """True for a type or value error: the SDK failed to build the request.
+
+    An API answer carries a status code and a network failure is an OSError;
+    neither is a TypeError or ValueError (which includes pydantic's errors).
+    """
+    return isinstance(error, (TypeError, ValueError))
+
+
 def _is_rejection(error: Exception) -> bool:
     """True if the API refused the request itself (a 4xx that retrying repeats).
 
@@ -627,32 +648,35 @@ def _process_video_in_background(
                                             parent_index,
                                         )
                                     )
-                                # Continuing sends only the parent video and
-                                # the new prompt, so anything else the request
-                                # carries would be dropped: run it as an
-                                # ordinary request and keep it.
+                                # Edit with Omni sends the picked take as the
+                                # reference video. A parent item without it is
+                                # a stale parent (the user moved on), not an
+                                # edit. Continuing also sends only the parent
+                                # video and the new prompt, so any other input
+                                # would be dropped: run those as an ordinary
+                                # request and keep them.
                                 ref_video = request_dto.reference_video
+                                ref_is_parent = bool(
+                                    ref_video
+                                    and ref_video.type == "media_item"
+                                    and ref_video.id
+                                    == request_dto.parent_media_item_id
+                                    and (ref_video.index or 0) == parent_index
+                                )
                                 has_extra_inputs = bool(
                                     reference_images_for_api
                                     or request_dto.reference_audio
-                                    or start_image_for_api
-                                    or end_image_for_api
-                                    or source_video_for_api
-                                    or (
-                                        ref_video
-                                        and (
-                                            ref_video.type != "media_item"
-                                            or ref_video.id
-                                            != request_dto.parent_media_item_id
-                                            or (ref_video.index or 0)
-                                            != parent_index
-                                        )
-                                    )
+                                    or (ref_video and not ref_is_parent)
                                 )
                                 if has_extra_inputs:
                                     skip_reason = (
                                         "the request carries other inputs "
                                         "that a continuation would drop"
+                                    )
+                                elif not ref_is_parent:
+                                    skip_reason = (
+                                        "the request does not carry its take "
+                                        "as the reference video"
                                     )
                                 elif (
                                     parent_context is None
@@ -718,16 +742,20 @@ def _process_video_in_background(
                                             {"type": "text", "text": prompt1}
                                         ],
                                     },
+                                    # The SDK only takes a thought as a step
+                                    # of its own, and the video as base64.
+                                    {
+                                        "type": "thought",
+                                        "signature": signature1,
+                                    },
                                     {
                                         "type": "model_output",
                                         "content": [
                                             {
-                                                "type": "thought",
-                                                "signature": signature1,
-                                            },
-                                            {
                                                 "type": "video",
-                                                "data": parent_video_bytes,
+                                                "data": base64.b64encode(
+                                                    parent_video_bytes
+                                                ).decode("ascii"),
                                                 "mime_type": "video/mp4",
                                             },
                                         ],
@@ -887,6 +915,10 @@ def _process_video_in_background(
                                         worker_logger.warning(
                                             f"Gemini Omni interactions API call attempt {attempt + 1} failed: {e}. Retrying..."
                                         )
+                                        if continuation and _is_request_bug(e):
+                                            raise OmniRequestError(
+                                                str(e)
+                                            ) from e
                                         # A request the API rejected will be
                                         # rejected again.
                                         if continuation and _is_rejection(e):
@@ -898,36 +930,21 @@ def _process_video_in_background(
                                     "Failed to generate video after multiple attempts."
                                 )
 
-                            async def generate_single_omni_output(i: int):
-                                interaction = None
-                                if is_turn_2:
-                                    try:
-                                        interaction = await create_interaction(
-                                            continuation=True
-                                        )
-                                    except Exception as e:
-                                        # An edit must not fail where the
-                                        # ordinary request would work, so the
-                                        # take runs as one. Nothing else shows
-                                        # that continuing is broken.
-                                        worker_logger.warning(
-                                            f"{OMNI_CONTINUATION_FALLBACK}: "
-                                            f"parent_media_item={request_dto.parent_media_item_id} "
-                                            f"parent_take={parent_index} take={i} "
-                                            f"model={model_name_for_api} "
-                                            f"error={sanitize_for_log(e)}"
-                                        )
-                                if interaction is None:
-                                    interaction = await create_interaction(
-                                        continuation=False
-                                    )
-
+                            async def create_and_read(continuation: bool):
+                                interaction = await create_interaction(
+                                    continuation
+                                )
                                 interaction_id = interaction.id
                                 contents = []
                                 thought_signature = None
                                 if interaction.steps:
                                     for step in interaction.steps:
-                                        if step.type == "model_output":
+                                        if step.type == "thought":
+                                            thought_signature = (
+                                                thought_signature
+                                                or step.signature
+                                            )
+                                        elif step.type == "model_output":
                                             contents.extend(step.content or [])
                                             if (
                                                 hasattr(step, "signature")
@@ -951,6 +968,44 @@ def _process_video_in_background(
                                     video_part,
                                     gcs_service,
                                 )
+                                return (
+                                    interaction_id,
+                                    thought_signature,
+                                    raw_video_bytes,
+                                )
+
+                            async def generate_single_omni_output(i: int):
+                                result = None
+                                if is_turn_2:
+                                    try:
+                                        result = await create_and_read(True)
+                                    except Exception as e:
+                                        # An edit must not fail where the
+                                        # ordinary request would work, so the
+                                        # take runs as one, whether the call
+                                        # failed or came back with no video.
+                                        # Nothing else shows that continuing
+                                        # is broken.
+                                        is_bug = isinstance(e, OmniRequestError)
+                                        log = (
+                                            worker_logger.error
+                                            if is_bug
+                                            else worker_logger.warning
+                                        )
+                                        log(
+                                            f"{OMNI_CONTINUATION_BUG if is_bug else OMNI_CONTINUATION_FALLBACK}: "
+                                            f"parent_media_item={request_dto.parent_media_item_id} "
+                                            f"parent_take={parent_index} take={i} "
+                                            f"model={model_name_for_api} "
+                                            f"error={sanitize_for_log(e)}"
+                                        )
+                                if result is None:
+                                    result = await create_and_read(False)
+                                (
+                                    interaction_id,
+                                    thought_signature,
+                                    raw_video_bytes,
+                                ) = result
 
                                 # Write the video to scratch space, upload it
                                 # and make its thumbnail. Not under the working
