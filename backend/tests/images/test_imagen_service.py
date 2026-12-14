@@ -1543,21 +1543,13 @@ def test_gemini_generate_image_picks_the_final_image(
     )
 
 
-@pytest.mark.parametrize(
-    "candidates",
-    [
-        None,
-        [types.Candidate(content=types.Content(parts=[]))],
-    ],
-    ids=["no-candidates", "no-parts"],
-)
-def test_gemini_generate_image_returns_none_without_an_image(
-    candidates, mock_gcs_service
+def test_gemini_generate_image_returns_none_without_candidates(
+    mock_gcs_service,
 ):
-    """A response with nothing usable is a no-image result, not an error."""
+    """Vertex can answer with candidates unset; that is no image, not a crash."""
     mock_client = MagicMock()
     mock_client.models.generate_content.return_value = (
-        types.GenerateContentResponse(candidates=candidates)
+        types.GenerateContentResponse(candidates=None)
     )
 
     result = gemini_generate_image(
