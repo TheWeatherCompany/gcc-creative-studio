@@ -515,6 +515,12 @@ def test_follow_up_turn_continues_on_the_parents_own_newer_model():
             0,
             ("a", "b"),
         ),
+        # Past the end is no context, not take 0's.
+        (
+            {"interactions": [{"interaction_id": "a", "signature": "b"}]},
+            1,
+            None,
+        ),
         (None, 0, None),
     ],
     ids=[
@@ -522,6 +528,7 @@ def test_follow_up_turn_continues_on_the_parents_own_newer_model():
         "half_a_flat_pair",
         "malformed_entry",
         "listed_take",
+        "take_past_the_end",
         "no_raw_data",
     ],
 )
