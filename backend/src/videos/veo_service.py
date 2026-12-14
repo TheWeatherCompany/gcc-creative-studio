@@ -36,6 +36,7 @@ from src.common.base_dto import (
     ReferenceImageTypeEnum,
 )
 from src.common.generation_executor import GenerationExecutor
+from src.common.log_utils import sanitize_for_log
 from src.common.media_utils import concatenate_videos, generate_thumbnail
 from src.common.prompt_options import apply_prompt_options, recorded_prompts
 from src.common.schema.genai_model_setup import GenAIModelSetup
@@ -87,6 +88,56 @@ def _format_omni_prompt(
     ):
         return f"{prompt}\nAspect ratio: 16:9 widescreen landscape format. Resolution: 720p."
     return prompt
+
+
+# Logged when an Edit with Omni take falls back from a continuation to an
+# ordinary request. Search the backend log for this phrase.
+OMNI_CONTINUATION_FALLBACK = (
+    "Omni continuation failed, falling back to an ordinary request"
+)
+
+
+def _is_rejection(error: Exception) -> bool:
+    """True if the API refused the request itself (a 4xx that retrying repeats).
+
+    Rate limits and request timeouts are 4xx too, but a later attempt can pass.
+    """
+    status = getattr(error, "status_code", None) or getattr(error, "code", None)
+    return (
+        isinstance(status, int)
+        and 400 <= status < 500
+        and status not in (408, 429)
+    )
+
+
+def _parent_interaction_context(
+    raw_data: dict | None, take: int
+) -> tuple[str, str] | None:
+    """Returns (interaction ID, signature) of one take of a parent video.
+
+    New items keep one entry per take under raw_data["interactions"], in take
+    order. Flat keys are what upstream's first version wrote, so they win when
+    present. An out-of-range take has no context: falling back to take 0 would
+    continue a different video from the one the user picked.
+    """
+    if not raw_data:
+        return None
+    interaction_id = raw_data.get("interaction_id")
+    signature = raw_data.get("signature")
+    if not (interaction_id and signature):
+        interactions = raw_data.get("interactions")
+        if not isinstance(interactions, list) or not (
+            0 <= take < len(interactions)
+        ):
+            return None
+        entry = interactions[take]
+        if not isinstance(entry, dict):
+            return None
+        interaction_id = entry.get("interaction_id")
+        signature = entry.get("signature")
+    if interaction_id and signature:
+        return interaction_id, signature
+    return None
 
 
 class EmptyGenerationError(Exception):
@@ -563,31 +614,87 @@ def _process_video_in_background(
 
                             # Check for Turn 2 conversational input context
                             is_turn_2 = False
+                            parent_index = request_dto.parent_media_index
                             if request_dto.parent_media_item_id:
                                 parent_media_item = await media_repo.get_by_id(
                                     request_dto.parent_media_item_id
                                 )
-                                if (
-                                    parent_media_item
-                                    and parent_media_item.raw_data
+                                parent_context = None
+                                if parent_media_item:
+                                    parent_context = (
+                                        _parent_interaction_context(
+                                            parent_media_item.raw_data,
+                                            parent_index,
+                                        )
+                                    )
+                                # Continuing sends only the parent video and
+                                # the new prompt, so anything else the request
+                                # carries would be dropped: run it as an
+                                # ordinary request and keep it.
+                                ref_video = request_dto.reference_video
+                                has_extra_inputs = bool(
+                                    reference_images_for_api
+                                    or request_dto.reference_audio
+                                    or start_image_for_api
+                                    or end_image_for_api
+                                    or source_video_for_api
+                                    or (
+                                        ref_video
+                                        and (
+                                            ref_video.type != "media_item"
+                                            or ref_video.id
+                                            != request_dto.parent_media_item_id
+                                            or (ref_video.index or 0)
+                                            != parent_index
+                                        )
+                                    )
+                                )
+                                if has_extra_inputs:
+                                    skip_reason = (
+                                        "the request carries other inputs "
+                                        "that a continuation would drop"
+                                    )
+                                elif (
+                                    parent_context is None
+                                    or parent_index
+                                    >= len(parent_media_item.gcs_uris or [])
                                 ):
-                                    interaction1_id = (
-                                        parent_media_item.raw_data.get(
-                                            "interaction_id"
-                                        )
+                                    skip_reason = f"it has no interaction context for take {parent_index}"
+                                elif (
+                                    parent_model := getattr(
+                                        parent_media_item.model,
+                                        "value",
+                                        parent_media_item.model,
                                     )
-                                    signature1 = parent_media_item.raw_data.get(
-                                        "signature"
+                                ) != model_name_for_api:
+                                    skip_reason = (
+                                        f"it was made by {parent_model}, "
+                                        f"not {model_name_for_api}"
                                     )
-                                    if interaction1_id and signature1:
-                                        is_turn_2 = True
-                                    else:
-                                        worker_logger.warning(
-                                            f"Parent MediaItem {request_dto.parent_media_item_id} does not have interaction context in raw_data. Falling back to Turn 1 R2V generation."
-                                        )
                                 else:
+                                    skip_reason = None
+                                    # Omni takes the parent video inline, so
+                                    # read it straight into memory.
+                                    parent_uri = parent_media_item.gcs_uris[
+                                        parent_index
+                                    ]
+                                    parent_video_bytes = (
+                                        await asyncio.to_thread(
+                                            gcs_service.download_bytes_from_gcs,
+                                            parent_uri,
+                                        )
+                                    )
+                                    if parent_video_bytes:
+                                        is_turn_2 = True
+                                        interaction1_id, signature1 = (
+                                            parent_context
+                                        )
+                                    else:
+                                        skip_reason = f"its video {parent_uri} could not be downloaded"
+                                if skip_reason:
                                     worker_logger.warning(
-                                        f"Parent MediaItem {request_dto.parent_media_item_id} does not have interaction context. Falling back to Turn 1 R2V generation."
+                                        f"Not continuing parent MediaItem {request_dto.parent_media_item_id}: {skip_reason}. "
+                                        "Running as an ordinary generation."
                                     )
 
                             if is_turn_2:
@@ -599,18 +706,6 @@ def _process_video_in_background(
                                     or parent_media_item.prompt
                                     or ""
                                 )
-
-                                # Omni takes the parent video inline, so read
-                                # it straight into memory.
-                                parent_video_bytes = await asyncio.to_thread(
-                                    gcs_service.download_bytes_from_gcs,
-                                    parent_media_item.gcs_uris[0],
-                                )
-                                if not parent_video_bytes:
-                                    raise Exception(
-                                        "Failed to download parent video: "
-                                        f"{parent_media_item.gcs_uris[0]}"
-                                    )
 
                                 omni_prompt = _format_omni_prompt(
                                     request_dto.prompt, request_dto.aspect_ratio
@@ -647,71 +742,70 @@ def _process_video_in_background(
                                         ],
                                     },
                                 ]
-                            else:
+
+                            if not is_turn_2:
                                 worker_logger.info(
                                     "Performing Turn 1 Video Generation/R2V"
                                 )
-                                omni_prompt = _format_omni_prompt(
-                                    request_dto.prompt, request_dto.aspect_ratio
+                            omni_prompt = _format_omni_prompt(
+                                request_dto.prompt, request_dto.aspect_ratio
+                            )
+
+                            t1_inputs = [{"type": "text", "text": omni_prompt}]
+
+                            for ref_img in reference_images_for_api:
+                                t1_inputs.append(
+                                    {
+                                        "type": "image",
+                                        "mime_type": ref_img.image.mime_type,
+                                        "uri": ref_img.image.gcs_uri,
+                                    }
                                 )
 
-                                t1_inputs = [
-                                    {"type": "text", "text": omni_prompt}
-                                ]
+                            if start_image_for_api:
+                                t1_inputs.append(
+                                    {
+                                        "type": "image",
+                                        "mime_type": start_image_for_api.mime_type,
+                                        "uri": start_image_for_api.gcs_uri,
+                                    }
+                                )
 
-                                for ref_img in reference_images_for_api:
-                                    t1_inputs.append(
-                                        {
-                                            "type": "image",
-                                            "mime_type": ref_img.image.mime_type,
-                                            "uri": ref_img.image.gcs_uri,
-                                        }
-                                    )
+                            if end_image_for_api:
+                                t1_inputs.append(
+                                    {
+                                        "type": "image",
+                                        "mime_type": end_image_for_api.mime_type,
+                                        "uri": end_image_for_api.gcs_uri,
+                                    }
+                                )
 
-                                if start_image_for_api:
-                                    t1_inputs.append(
-                                        {
-                                            "type": "image",
-                                            "mime_type": start_image_for_api.mime_type,
-                                            "uri": start_image_for_api.gcs_uri,
-                                        }
-                                    )
+                            if source_video_for_api:
+                                t1_inputs.append(
+                                    {
+                                        "type": "video",
+                                        "mime_type": source_video_for_api.mime_type,
+                                        "uri": source_video_for_api.uri,
+                                    }
+                                )
 
-                                if end_image_for_api:
-                                    t1_inputs.append(
-                                        {
-                                            "type": "image",
-                                            "mime_type": end_image_for_api.mime_type,
-                                            "uri": end_image_for_api.gcs_uri,
-                                        }
-                                    )
+                            if ref_video_uri:
+                                t1_inputs.append(
+                                    {
+                                        "type": "video",
+                                        "mime_type": "video/mp4",
+                                        "uri": ref_video_uri,
+                                    }
+                                )
 
-                                if source_video_for_api:
-                                    t1_inputs.append(
-                                        {
-                                            "type": "video",
-                                            "mime_type": source_video_for_api.mime_type,
-                                            "uri": source_video_for_api.uri,
-                                        }
-                                    )
-
-                                if ref_video_uri:
-                                    t1_inputs.append(
-                                        {
-                                            "type": "video",
-                                            "mime_type": "video/mp4",
-                                            "uri": ref_video_uri,
-                                        }
-                                    )
-
-                                if ref_audio_uri:
-                                    t1_inputs.append(
-                                        {
-                                            "type": "audio",
-                                            "mime_type": "audio/wav",
-                                            "uri": ref_audio_uri,
-                                        }
-                                    )
+                            if ref_audio_uri:
+                                t1_inputs.append(
+                                    {
+                                        "type": "audio",
+                                        "mime_type": "audio/wav",
+                                        "uri": ref_audio_uri,
+                                    }
+                                )
 
                             final_gcs_uris = []
                             permanent_thumbnail_gcs_uris = []
@@ -769,39 +863,63 @@ def _process_video_in_background(
                                 f"Queueing {num_outputs} Gemini Omni generation interactions."
                             )
 
-                            async def generate_single_omni_output(i: int):
+                            async def create_interaction(continuation: bool):
                                 max_retries = 3
                                 last_err = None
-                                interaction = None
                                 for attempt in range(max_retries):
                                     try:
-                                        if is_turn_2:
-                                            interaction = await asyncio.to_thread(
+                                        if continuation:
+                                            return await asyncio.to_thread(
                                                 vertex_client.interactions.create,
                                                 model=model_name_for_api,
                                                 previous_interaction_id=interaction1_id,
                                                 input=turn2_input,
                                                 response_format=omni_response_format,
                                             )
-                                        else:
-                                            interaction = await asyncio.to_thread(
-                                                vertex_client.interactions.create,
-                                                model=model_name_for_api,
-                                                input=t1_inputs,
-                                                response_format=omni_response_format,
-                                            )
-                                        break
+                                        return await asyncio.to_thread(
+                                            vertex_client.interactions.create,
+                                            model=model_name_for_api,
+                                            input=t1_inputs,
+                                            response_format=omni_response_format,
+                                        )
                                     except Exception as e:
                                         last_err = e
                                         worker_logger.warning(
                                             f"Gemini Omni interactions API call attempt {attempt + 1} failed: {e}. Retrying..."
                                         )
+                                        # A request the API rejected will be
+                                        # rejected again.
+                                        if continuation and _is_rejection(e):
+                                            break
                                         if attempt < max_retries - 1:
                                             await asyncio.sleep(2)
 
+                                raise last_err or Exception(
+                                    "Failed to generate video after multiple attempts."
+                                )
+
+                            async def generate_single_omni_output(i: int):
+                                interaction = None
+                                if is_turn_2:
+                                    try:
+                                        interaction = await create_interaction(
+                                            continuation=True
+                                        )
+                                    except Exception as e:
+                                        # An edit must not fail where the
+                                        # ordinary request would work, so the
+                                        # take runs as one. Nothing else shows
+                                        # that continuing is broken.
+                                        worker_logger.warning(
+                                            f"{OMNI_CONTINUATION_FALLBACK}: "
+                                            f"parent_media_item={request_dto.parent_media_item_id} "
+                                            f"parent_take={parent_index} take={i} "
+                                            f"model={model_name_for_api} "
+                                            f"error={sanitize_for_log(e)}"
+                                        )
                                 if interaction is None:
-                                    raise last_err or Exception(
-                                        "Failed to generate video after multiple attempts."
+                                    interaction = await create_interaction(
+                                        continuation=False
                                     )
 
                                 interaction_id = interaction.id

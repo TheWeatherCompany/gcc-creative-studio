@@ -150,6 +150,11 @@ class CreateVeoDto(BaseDto):
         default=None,
         description="The ID of the parent media item for multi-turn conversation editing.",
     )
+    parent_media_index: int = Field(
+        default=0,
+        ge=0,
+        description="Which take of parent_media_item_id is being edited.",
+    )
     resolution: Literal["1K", "2K", "4K"] = Field(
         default="1K",
         description="Resolution of the generated videos.",
