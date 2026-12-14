@@ -363,3 +363,26 @@ def test_omni_1_1_still_accepts_reference_audio():
         duration_seconds=5,
     )
     assert dto.reference_audio.id == 1
+
+
+def test_parent_media_index_is_sent_as_parentMediaIndex_and_defaults_to_0():
+    payload = {"prompt": "Test", "workspaceId": 1, "parentMediaItemId": 9}
+
+    assert CreateVeoDto.model_validate(payload).parent_media_index == 0
+    assert (
+        CreateVeoDto.model_validate(
+            {**payload, "parentMediaIndex": 2}
+        ).parent_media_index
+        == 2
+    )
+
+
+def test_parent_media_index_cannot_be_negative():
+    with pytest.raises(ValidationError) as exc_info:
+        CreateVeoDto(
+            prompt="Test",
+            workspace_id=1,
+            parent_media_item_id=9,
+            parent_media_index=-1,
+        )
+    assert "parent_media_index" in str(exc_info.value)

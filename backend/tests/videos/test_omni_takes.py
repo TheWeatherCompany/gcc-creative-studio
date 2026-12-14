@@ -19,12 +19,14 @@ videos land on one media item, like the Gemini image fan-out.
 
 import base64
 import itertools
+import logging
 import os
 import threading
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from google.genai import errors
 from google.genai.interactions import TextContent, VideoContent
 
 from src.common.base_dto import GenerationModelEnum
@@ -35,7 +37,11 @@ from src.common.schema.media_item_model import (
     MimeTypeEnum,
 )
 from src.videos.dto.create_veo_dto import CreateVeoDto
-from src.videos.veo_service import _process_video_in_background
+from src.videos.veo_service import (
+    OMNI_CONTINUATION_FALLBACK,
+    _parent_interaction_context,
+    _process_video_in_background,
+)
 
 MEDIA_ITEM_ID = 1234
 VIDEO = VideoContent(
@@ -72,6 +78,9 @@ def _run(
     first_call=None,
     parent_bytes=b"parent-video-bytes",
     uploaded=None,
+    continuation_error=None,
+    ordinary_error=None,
+    answer=None,
 ):
     """Runs the worker and returns (the row update, the create mock).
 
@@ -79,6 +88,8 @@ def _run(
     contents. Takes run in parallel, so which take gets it is not fixed.
     parent_bytes is what GCS returns for the parent video on a follow-up turn.
     uploaded, if given, collects the local path of every upload.
+    continuation_error and ordinary_error make the calls with and without
+    previous_interaction_id raise it. answer, if given, answers every call.
     """
 
     def upload(local_path, destination_blob_name, mime_type):
@@ -90,6 +101,8 @@ def _run(
         return f"gs://bucket/{destination_blob_name}"
 
     with (
+        # A failed call is retried after a pause that tests need not wait for.
+        patch("src.videos.veo_service.asyncio.sleep", new=AsyncMock()),
         patch("src.database.WorkerDatabase") as mock_worker_db_class,
         patch(
             "src.videos.veo_service.GenAIModelSetup.get_omni_client"
@@ -114,6 +127,21 @@ def _run(
                 return _interaction(first_call if first else contents)
 
             create.side_effect = reply
+        if continuation_error or ordinary_error:
+
+            def reply_by_kind(**kwargs):
+                error = (
+                    continuation_error
+                    if "previous_interaction_id" in kwargs
+                    else ordinary_error
+                )
+                if error:
+                    raise error
+                return _interaction(contents)
+
+            create.side_effect = reply_by_kind
+        if answer is not None:
+            create.side_effect = answer
         mock_repo = AsyncMock()
         mock_repo.get_by_id.return_value = parent
         mock_repo_class.return_value = mock_repo
@@ -124,6 +152,8 @@ def _run(
             # Like the real method: only a full gs:// URI finds the video.
             if parent and gcs_uri == parent.gcs_uris[0]:
                 return parent_bytes
+            if parent and gcs_uri in parent.gcs_uris:
+                return f"bytes of {gcs_uri}".encode()
             return None
 
         gcs.download_bytes_from_gcs.side_effect = download_bytes
@@ -136,10 +166,12 @@ def _run(
 
 
 def _dto(number_of_media, **kwargs):
+    kwargs.setdefault(
+        "generation_model", GenerationModelEnum.GEMINI_OMNI_1_1_FLASH_PREVIEW
+    )
     return CreateVeoDto(
         workspace_id=1,
         prompt="A storm rolling in",
-        generation_model=GenerationModelEnum.GEMINI_OMNI_1_1_FLASH_PREVIEW,
         number_of_media=number_of_media,
         **kwargs,
     )
@@ -215,20 +247,40 @@ def test_failed_takes(number_of_media, run_kwargs, expected):
         ]
 
 
-def _parent_item():
-    """A finished Omni video that a follow-up turn continues from."""
+def _video_uri_of_parent(take):
+    return f"gs://{config_service.GENMEDIA_BUCKET}/videos/99_{take}.mp4"
+
+
+def _parent_item(raw_data=None, model=None):
+    """A finished Omni video with two takes that a follow-up turn continues.
+
+    raw_data defaults to what generation stores: one entry per take.
+    """
+    if raw_data is None:
+        raw_data = {
+            "interactions": [
+                {"interaction_id": "interaction-take-0", "signature": "sig-0"},
+                {"interaction_id": "interaction-take-1", "signature": "sig-1"},
+            ]
+        }
     return MediaItemModel(
         id=99,
         workspace_id=1,
         user_id=1,
         user_email="t@t.com",
         mime_type=MimeTypeEnum.VIDEO_MP4,
-        model=GenerationModelEnum.GEMINI_OMNI_1_1_FLASH_PREVIEW,
+        model=model or GenerationModelEnum.GEMINI_OMNI_1_1_FLASH_PREVIEW,
         aspect_ratio="16:9",
-        gcs_uris=[f"gs://{config_service.GENMEDIA_BUCKET}/videos/99_0.mp4"],
+        gcs_uris=[_video_uri_of_parent(0), _video_uri_of_parent(1)],
         thumbnail_uris=[],
-        raw_data={"interaction_id": "interaction-parent", "signature": "sig"},
+        raw_data=raw_data,
     )
+
+
+def _parent_video(call):
+    """The parent video and signature a follow-up turn sent to Omni."""
+    model_output = call.kwargs["input"][1]["content"]
+    return model_output[1]["data"], model_output[0]["signature"]
 
 
 def test_follow_up_turn_takes_each_continue_the_parent():
@@ -238,33 +290,394 @@ def test_follow_up_turn_takes_each_continue_the_parent():
         _dto(2, parent_media_item_id=99), [VIDEO], parent=parent
     )
 
+    # Without a take index the edit is of take 0.
     assert [
         call.kwargs["previous_interaction_id"] for call in create.call_args_list
     ] == [
-        "interaction-parent",
-        "interaction-parent",
+        "interaction-take-0",
+        "interaction-take-0",
     ]
     assert update["gcs_uris"] == [_video_uri(0), _video_uri(1)]
     # The parent video goes to Omni inline, as the model's previous output.
     for call in create.call_args_list:
-        parent_video = call.kwargs["input"][1]["content"][1]
-        assert parent_video["data"] == b"parent-video-bytes"
+        assert _parent_video(call) == (b"parent-video-bytes", "sig-0")
 
 
-def test_follow_up_turn_fails_when_the_parent_video_cannot_be_downloaded():
-    parent = _parent_item()
+def test_follow_up_turn_continues_the_take_that_was_picked():
+    update, create = _run(
+        _dto(
+            1,
+            parent_media_item_id=99,
+            parent_media_index=1,
+            # What Edit with Omni sends: the picked take is also the reference.
+            reference_video={"id": 99, "type": "media_item", "index": 1},
+        ),
+        [VIDEO],
+        parent=_parent_item(),
+    )
+
+    assert update["status"] == JobStatusEnum.COMPLETED
+    create.assert_called_once()
+    kwargs = create.call_args.kwargs
+    assert kwargs["previous_interaction_id"] == "interaction-take-1"
+    assert _parent_video(create.call_args) == (
+        f"bytes of {_video_uri_of_parent(1)}".encode(),
+        "sig-1",
+    )
+
+
+# A request that cannot continue runs as an ordinary one: it sends no
+# previous_interaction_id and keeps every input it carries.
+@pytest.mark.parametrize(
+    "parent_kwargs, dto_kwargs, kept_uri",
+    [
+        (
+            {"raw_data": {}},
+            {},
+            None,
+        ),
+        (
+            {
+                "raw_data": {
+                    "interactions": [
+                        {"interaction_id": "interaction-take-0"},
+                        {"interaction_id": "interaction-take-1"},
+                    ]
+                }
+            },
+            {},
+            None,
+        ),
+        # Take 2 of a two-take item: the user's pick, not take 0.
+        ({}, {"parent_media_index": 2}, None),
+        # Context for one take, but only one video to continue from.
+        (
+            {
+                "raw_data": {
+                    "interaction_id": "interaction-flat",
+                    "signature": "sig-flat",
+                }
+            },
+            {"parent_media_index": 2},
+            None,
+        ),
+        (
+            {"model": GenerationModelEnum.GEMINI_OMNI_FLASH_PREVIEW},
+            {},
+            None,
+        ),
+        (
+            {},
+            {"reference_video": {"id": 98, "type": "media_item", "index": 0}},
+            _video_uri_of_parent(0),
+        ),
+        (
+            {},
+            {"reference_video": {"id": 99, "type": "media_item", "index": 1}},
+            _video_uri_of_parent(1),
+        ),
+        (
+            {},
+            {"reference_audio": {"id": 98, "type": "media_item", "index": 1}},
+            _video_uri_of_parent(1),
+        ),
+        (
+            {},
+            {"start_image_asset_id": {"id": 98, "type": "media_item"}},
+            _video_uri_of_parent(0),
+        ),
+        (
+            {},
+            {"end_image_asset_id": {"id": 98, "type": "media_item"}},
+            _video_uri_of_parent(0),
+        ),
+        (
+            {},
+            {"source_video_asset_id": {"id": 98, "type": "media_item"}},
+            _video_uri_of_parent(0),
+        ),
+        (
+            {},
+            {
+                "source_media_items": [
+                    {
+                        "media_item_id": 98,
+                        "media_index": 1,
+                        "role": "image_reference_asset",
+                    }
+                ]
+            },
+            _video_uri_of_parent(1),
+        ),
+    ],
+    ids=[
+        "no_context",
+        "context_without_signature",
+        "take_past_the_end",
+        "take_past_the_only_video",
+        "parent_made_by_another_model",
+        "other_item_as_reference_video",
+        "other_take_as_reference_video",
+        "reference_audio",
+        "start_frame",
+        "end_frame",
+        "source_video",
+        "reference_image",
+    ],
+)
+def test_follow_up_turn_runs_as_an_ordinary_request_when_it_cannot_continue(
+    parent_kwargs, dto_kwargs, kept_uri
+):
+    # The request's own model is 1.1; the model case has a parent from
+    # another version.
+    parent = _parent_item(**parent_kwargs)
+    # The flat keys only describe one take, so only one video is held.
+    if "interaction_id" in parent_kwargs.get("raw_data", {}):
+        parent.gcs_uris = parent.gcs_uris[:1]
 
     update, create = _run(
-        _dto(2, parent_media_item_id=99),
-        [VIDEO],
-        parent=parent,
-        parent_bytes=None,
+        _dto(1, parent_media_item_id=99, **dto_kwargs), [VIDEO], parent=parent
     )
 
-    # Omni is never asked to continue from a video it was not given.
-    create.assert_not_called()
-    assert update["status"] == JobStatusEnum.FAILED
-    assert update["error_message"] == (
-        "Failed to download parent video: "
-        f"gs://{config_service.GENMEDIA_BUCKET}/videos/99_0.mp4"
+    assert update["status"] == JobStatusEnum.COMPLETED
+    create.assert_called_once()
+    kwargs = create.call_args.kwargs
+    assert "previous_interaction_id" not in kwargs
+    assert kwargs["input"][0]["type"] == "text"
+    if kept_uri:
+        assert kept_uri in [part.get("uri") for part in kwargs["input"]]
+
+
+def test_follow_up_turn_needs_the_same_model_as_the_parent():
+    update, create = _run(
+        _dto(
+            1,
+            parent_media_item_id=99,
+            generation_model=GenerationModelEnum.GEMINI_OMNI_1_2_FLASH,
+        ),
+        [VIDEO],
+        parent=_parent_item(),
     )
+
+    assert update["status"] == JobStatusEnum.COMPLETED
+    assert "previous_interaction_id" not in create.call_args.kwargs
+    assert create.call_args.kwargs["model"] == "gemini-omni-1.2-flash"
+
+
+def test_follow_up_turn_continues_on_the_parents_own_newer_model():
+    parent = _parent_item(model=GenerationModelEnum.GEMINI_OMNI_1_2_FLASH)
+
+    _, create = _run(
+        _dto(
+            1,
+            parent_media_item_id=99,
+            generation_model=GenerationModelEnum.GEMINI_OMNI_1_2_FLASH,
+        ),
+        [VIDEO],
+        parent=parent,
+    )
+
+    assert create.call_args.kwargs["model"] == "gemini-omni-1.2-flash"
+    assert create.call_args.kwargs["previous_interaction_id"] == (
+        "interaction-take-0"
+    )
+
+
+@pytest.mark.parametrize(
+    "raw_data, take, expected",
+    [
+        (
+            {
+                "interaction_id": "flat",
+                "signature": "flat-sig",
+                "interactions": [{"interaction_id": "a", "signature": "b"}],
+            },
+            0,
+            ("flat", "flat-sig"),
+        ),
+        (
+            {"interaction_id": "flat"},
+            1,
+            None,
+        ),
+        (
+            {
+                "interactions": [
+                    {"interaction_id": "a", "signature": "b"},
+                    "not-an-entry",
+                ]
+            },
+            1,
+            None,
+        ),
+        (
+            {"interactions": [{"interaction_id": "a", "signature": "b"}]},
+            0,
+            ("a", "b"),
+        ),
+        (None, 0, None),
+    ],
+    ids=[
+        "flat_keys_win",
+        "half_a_flat_pair",
+        "malformed_entry",
+        "listed_take",
+        "no_raw_data",
+    ],
+)
+def test_parent_interaction_context(raw_data, take, expected):
+    assert _parent_interaction_context(raw_data, take) == expected
+
+
+def test_follow_up_turn_runs_as_an_ordinary_request_without_the_parent_video(
+    caplog,
+):
+    with caplog.at_level(logging.WARNING):
+        update, create = _run(
+            _dto(
+                1,
+                parent_media_item_id=99,
+                reference_video={"id": 99, "type": "media_item", "index": 0},
+            ),
+            [VIDEO],
+            parent=_parent_item(),
+            parent_bytes=None,
+        )
+
+    # Omni is never asked to continue from a video it was not given, and the
+    # edit still happens, from the parent as a reference video.
+    assert update["status"] == JobStatusEnum.COMPLETED
+    create.assert_called_once()
+    assert "previous_interaction_id" not in create.call_args.kwargs
+    assert _video_uri_of_parent(0) in [
+        part.get("uri") for part in create.call_args.kwargs["input"]
+    ]
+    assert "could not be downloaded" in caplog.text
+
+
+class _Rejected(Exception):
+    """An API refusal as the Interactions client raises it."""
+
+    status_code = 400
+
+
+# The edit must not fail where an ordinary request would have worked.
+@pytest.mark.parametrize(
+    "error, attempts",
+    [
+        (errors.ClientError(400, {"error": {"message": "bad input"}}), 1),
+        (errors.ClientError(404, {"error": {"message": "no such id"}}), 1),
+        (_Rejected("rejected"), 1),
+        (errors.ServerError(503, {"error": {"message": "unavailable"}}), 3),
+        (errors.ClientError(429, {"error": {"message": "slow down"}}), 3),
+        (TimeoutError("timed out"), 3),
+    ],
+    ids=[
+        "invalid_argument",
+        "not_found",
+        "rejection_with_status_code",
+        "server_error",
+        "rate_limited",
+        "timeout",
+    ],
+)
+def test_follow_up_turn_falls_back_to_an_ordinary_request(
+    error, attempts, caplog
+):
+    with caplog.at_level(logging.WARNING):
+        update, create = _run(
+            _dto(
+                1,
+                parent_media_item_id=99,
+                parent_media_index=1,
+                reference_video={"id": 99, "type": "media_item", "index": 1},
+            ),
+            [VIDEO],
+            parent=_parent_item(),
+            continuation_error=error,
+        )
+
+    continuations = [
+        call
+        for call in create.call_args_list
+        if "previous_interaction_id" in call.kwargs
+    ]
+    ordinary = create.call_args_list[-1]
+    # A refusal is not retried; anything that may pass is, before giving up.
+    assert len(continuations) == attempts
+    assert create.call_count == attempts + 1
+    assert "previous_interaction_id" not in ordinary.kwargs
+    assert ordinary.kwargs["input"][0]["type"] == "text"
+    assert _video_uri_of_parent(1) in [
+        part.get("uri") for part in ordinary.kwargs["input"]
+    ]
+    assert update["status"] == JobStatusEnum.COMPLETED
+    assert update["gcs_uris"] == [_video_uri(0)]
+    # The take stores what the ordinary request returned.
+    assert update["raw_data"]["interactions"] == [
+        {"interaction_id": "interaction-new", "signature": "sig"}
+    ]
+    warning = next(
+        record.getMessage()
+        for record in caplog.records
+        if OMNI_CONTINUATION_FALLBACK in record.getMessage()
+    )
+    assert "parent_media_item=99 parent_take=1 take=0" in warning
+    assert "model=gemini-omni-1.1-flash-preview" in warning
+
+
+def test_follow_up_turn_that_continues_makes_no_ordinary_call(caplog):
+    with caplog.at_level(logging.WARNING):
+        update, create = _run(
+            _dto(2, parent_media_item_id=99), [VIDEO], parent=_parent_item()
+        )
+
+    assert update["status"] == JobStatusEnum.COMPLETED
+    assert [
+        "previous_interaction_id" in call.kwargs
+        for call in create.call_args_list
+    ] == [True, True]
+    assert OMNI_CONTINUATION_FALLBACK not in caplog.text
+
+
+def test_follow_up_turn_fails_when_the_ordinary_request_fails_too():
+    update, create = _run(
+        _dto(1, parent_media_item_id=99),
+        [VIDEO],
+        parent=_parent_item(),
+        continuation_error=_Rejected("rejected"),
+        ordinary_error=RuntimeError("ordinary failed"),
+    )
+
+    # One refused continuation, then the ordinary request's own three tries.
+    assert create.call_count == 4
+    assert update["status"] == JobStatusEnum.FAILED
+    assert update["error_message"] == "ordinary failed"
+
+
+def test_one_take_falls_back_while_the_other_continues():
+    parent = _parent_item()
+    calls = itertools.count()
+    lock = threading.Lock()
+
+    def reply(**kwargs):
+        with lock:
+            first_continuation = (
+                "previous_interaction_id" in kwargs and next(calls) == 0
+            )
+        if first_continuation:
+            raise _Rejected("rejected")
+        return _interaction([VIDEO])
+
+    update, create = _run(
+        _dto(2, parent_media_item_id=99), [VIDEO], parent=parent, answer=reply
+    )
+
+    assert update["status"] == JobStatusEnum.COMPLETED
+    assert update["num_media"] == 2
+    # One take was refused and re-ran as an ordinary request; the other did
+    # not need one.
+    kinds = [
+        "previous_interaction_id" in c.kwargs for c in create.call_args_list
+    ]
+    assert sorted(kinds) == [False, True, True]
