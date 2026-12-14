@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 from src.common.base_dto import AspectRatioEnum, GenerationModelEnum
 from src.common.schema.media_item_model import (
@@ -648,6 +649,7 @@ def test_process_image_in_background_sync(
         GenerationModelEnum.GEMINI_3_PRO_IMAGE_PREVIEW,
         # Left out of is_gemini_image_model it would go to Imagen instead.
         GenerationModelEnum.GEMINI_NANO_BANANA_2_1,
+        GenerationModelEnum.GEMINI_NANO_BANANA_3,
     ],
 )
 def test_process_image_in_background_sync_gemini_model(
@@ -1492,10 +1494,11 @@ def test_gemini_generate_image_forwards_temperature_image_to_image():
         # The API errors on temperature for this model, and old clients and
         # persisted UI state still send one.
         (GenerationModelEnum.GEMINI_NANO_BANANA_2_1, None),
+        (GenerationModelEnum.GEMINI_NANO_BANANA_3, None),
     ],
 )
 def test_gemini_generate_image_temperature_depends_on_model(model, expected):
-    """Nano Banana 2 gets the temperature; 2.1 never does."""
+    """Nano Banana 2 gets the temperature; 2.1 and 3 never do."""
     mock_client = MagicMock()
     mock_client.models.generate_content.return_value = MagicMock(candidates=[])
 
@@ -1512,14 +1515,33 @@ def test_gemini_generate_image_temperature_depends_on_model(model, expected):
     assert config.temperature == expected
 
 
-def test_create_imagen_dto_accepts_nano_banana_2_1_edit_with_14_inputs():
-    """2.1 takes what Nano Banana 2 takes: 14 inputs and the wide ratios."""
+NANO_BANANA_NO_SAMPLING_MODELS = [
+    GenerationModelEnum.GEMINI_NANO_BANANA_2_1,
+    GenerationModelEnum.GEMINI_NANO_BANANA_3,
+]
+
+
+@pytest.mark.parametrize("model", NANO_BANANA_NO_SAMPLING_MODELS)
+def test_create_imagen_dto_accepts_nano_banana_edit_with_14_inputs(model):
+    """2.1 and 3 take what Nano Banana 2 takes: 14 inputs, the wide ratios."""
     dto = CreateImagenDto(
         prompt="Blend these",
         workspace_id=1,
-        generation_model=GenerationModelEnum.GEMINI_NANO_BANANA_2_1,
+        generation_model=model,
         source_asset_ids=list(range(1, 15)),
         aspect_ratio=AspectRatioEnum.RATIO_1_8,
         resolution="4K",
     )
-    assert dto.generation_model == GenerationModelEnum.GEMINI_NANO_BANANA_2_1
+    assert dto.generation_model == model
+
+
+@pytest.mark.parametrize("model", NANO_BANANA_NO_SAMPLING_MODELS)
+def test_create_imagen_dto_rejects_8k_for_nano_banana(model):
+    """Nano Banana 3 can do 8K, but our request path and UI stop at 4K."""
+    with pytest.raises(ValidationError, match="resolution"):
+        CreateImagenDto(
+            prompt="A cat",
+            workspace_id=1,
+            generation_model=model,
+            resolution="8K",
+        )
