@@ -735,6 +735,75 @@ describe('VideoComponent', () => {
       expect(sentRequest().durationSeconds).toBe(10);
     });
 
+    // The backend continues a take's interaction only on the model that made
+    // it, and only for the take the request names.
+    it('should send the take and open on 1.2 for an item made by 1.2, still capped at 10s', () => {
+      component.selectModel(veo);
+
+      component.handleEditWithOmni({
+        mediaItem: {
+          id: 5,
+          model: omni12.value,
+          presignedThumbnailUrls: ['t0', 't1'],
+        } as never,
+        selectedIndex: 1,
+      });
+      component.onDurationChanged(15);
+      submit();
+
+      expect(sentRequest().generationModel).toBe(omni12.value);
+      expect(sentRequest().parentMediaItemId).toBe(5);
+      expect(sentRequest().parentMediaIndex).toBe(1);
+      expect(sentRequest().referenceVideo.index).toBe(1);
+      expect(sentRequest().durationSeconds).toBe(10);
+    });
+
+    it('should open on 1.1 for an item made by 1.1', () => {
+      component.handleEditWithOmni({
+        mediaItem: {id: 5, model: omni11.value} as never,
+        selectedIndex: 0,
+      });
+      submit();
+
+      expect(sentRequest().generationModel).toBe(omni11.value);
+      expect(sentRequest().parentMediaIndex).toBe(0);
+    });
+
+    it('should send the take and model that a gallery remix carries', () => {
+      const remix = (state: unknown) =>
+        (
+          component as unknown as {applyRemixState(state: unknown): void}
+        ).applyRemixState(state);
+
+      remix({
+        generationModel: omni12.value,
+        isOmniMode: true,
+        parentMediaItemId: 5,
+        parentMediaIndex: 2,
+      });
+      submit();
+      expect(sentRequest().generationModel).toBe(omni12.value);
+      expect(sentRequest().parentMediaIndex).toBe(2);
+      expect(sentRequest().durationSeconds).toBe(10);
+
+      // The bare prefix still resolves to 1.1, and no take means take 0.
+      remix({
+        generationModel: 'gemini-omni',
+        isOmniMode: true,
+        parentMediaItemId: 5,
+      });
+      submit();
+      expect(sentRequest().generationModel).toBe(omni11.value);
+      expect(sentRequest().parentMediaIndex).toBe(0);
+    });
+
+    it('should send no take when there is no parent item', () => {
+      submit();
+
+      expect(sentRequest().parentMediaItemId).toBeUndefined();
+      expect(sentRequest().parentMediaIndex).toBeUndefined();
+    });
+
     it('should move a pick the new model does not offer, on a model with no cap', () => {
       component.selectModel(veo);
       expect(component.searchRequest.durationSeconds).toBe(8);
