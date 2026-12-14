@@ -559,12 +559,35 @@ export class VideoComponent implements OnInit, AfterViewInit {
   }
 
   /**
-   * A parent item (Edit with Omni) is sent in every mode, and the backend
-   * counts it as a source video: the multi-turn edit sends the parent back.
+   * Whether this is an Edit with Omni request: the parent item is sent only
+   * while its picked take is still the reference video in Ingredients to
+   * Video. The backend counts it as a source video, since the multi-turn edit
+   * sends the parent back.
    */
+  get hasParentItem(): boolean {
+    return (
+      this.currentMode === 'Ingredients to Video' &&
+      this.parentMediaItemId !== null &&
+      this.referenceIsParent()
+    );
+  }
+
+  private referenceIsParent(): boolean {
+    return (
+      this.referenceVideo?.type === 'media_item' &&
+      this.referenceVideo.id === this.parentMediaItemId &&
+      (this.referenceVideo.index ?? 0) === this.parentMediaIndex
+    );
+  }
+
+  private clearParentItem(): void {
+    this.parentMediaItemId = null;
+    this.parentMediaIndex = 0;
+  }
+
   get hasSourceVideoInput(): boolean {
     return (
-      this.parentMediaItemId !== null ||
+      this.hasParentItem ||
       this.currentMode === 'Extend Video' ||
       (this.currentMode === 'Frames to Video' && this._input1IsVideo)
     );
@@ -750,6 +773,10 @@ export class VideoComponent implements OnInit, AfterViewInit {
     }
 
     this.currentMode = mode;
+    // The edit ends with the mode it was made in.
+    if (mode !== 'Ingredients to Video') {
+      this.clearParentItem();
+    }
 
     if (mode === 'Extend Video') {
       this.isExtensionMode = true;
@@ -981,9 +1008,10 @@ export class VideoComponent implements OnInit, AfterViewInit {
               index: this.referenceAudio.index,
             }
           : undefined,
-      parentMediaItemId: this.parentMediaItemId ?? undefined,
-      parentMediaIndex:
-        this.parentMediaItemId === null ? undefined : this.parentMediaIndex,
+      parentMediaItemId: this.hasParentItem
+        ? (this.parentMediaItemId ?? undefined)
+        : undefined,
+      parentMediaIndex: this.hasParentItem ? this.parentMediaIndex : undefined,
     };
 
     // TODO: Add notification when video is completed after the pooling
@@ -1460,6 +1488,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
     this.endImageAssetId = null;
     this.isExtensionMode = false;
     this.isConcatenateMode = false;
+    this.clearParentItem();
     // Note: active video jobs are intentionally NOT cleared here. Resetting the
     // inputs (e.g. for a remix/extend flow) must not wipe other in-flight or
     // finished generations the user still wants to see.
@@ -1784,6 +1813,8 @@ export class VideoComponent implements OnInit, AfterViewInit {
           };
         }
       }
+      // Another reference ends the edit of the parent.
+      if (!this.referenceIsParent()) this.clearParentItem();
       this.ensureModelTakesInputs();
       this.saveState();
     });
@@ -1792,6 +1823,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
   clearReferenceVideo(event: Event): void {
     event.stopPropagation();
     this.referenceVideo = null;
+    this.clearParentItem();
     this.saveState();
   }
 

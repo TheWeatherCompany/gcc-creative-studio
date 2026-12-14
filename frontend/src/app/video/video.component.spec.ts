@@ -714,14 +714,12 @@ describe('VideoComponent', () => {
     });
 
     // The backend sends the parent back as input on a multi-turn edit, so a
-    // parent caps 1.2 at 10s in every mode, even after its video is removed.
-    it('should cap 1.2 at 10s once Edit with Omni has set a parent item', () => {
+    // parent caps 1.2 at 10s for as long as it is sent.
+    it('should cap 1.2 at 10s while Edit with Omni has its parent as the reference', () => {
       component.handleEditWithOmni({
         mediaItem: {id: 5, presignedThumbnailUrls: ['t']} as never,
         selectedIndex: 0,
       });
-      component.clearReferenceVideo(new Event('click'));
-      component.onModeChanged('Text to Video');
       component.selectModel(omni12);
       fixture.detectChanges();
 
@@ -733,6 +731,124 @@ describe('VideoComponent', () => {
       expect(sentRequest().generationModel).toBe(omni12.value);
       expect(sentRequest().parentMediaItemId).toBe(5);
       expect(sentRequest().durationSeconds).toBe(10);
+    });
+
+    // The backend continues a parent that comes with a request, so it must
+    // go only with the edit it belongs to, not with a later generation.
+    describe('the parent item after the edit', () => {
+      beforeEach(() => {
+        component.handleEditWithOmni({
+          mediaItem: {id: 5, presignedThumbnailUrls: ['t']} as never,
+          selectedIndex: 1,
+        });
+        component.selectModel(omni12);
+        submit();
+        expect(sentRequest().parentMediaItemId).withContext('edit').toBe(5);
+        expect(sentRequest().parentMediaIndex).withContext('edit').toBe(1);
+      });
+
+      function expectNoParent(): void {
+        submit();
+        expect(sentRequest().parentMediaItemId).toBeUndefined();
+        expect(sentRequest().parentMediaIndex).toBeUndefined();
+      }
+
+      it('should not be sent once the reference video is cleared, and 15s is allowed again', () => {
+        component.clearReferenceVideo(new Event('click'));
+        component.onDurationChanged(15);
+
+        expectNoParent();
+        expect(sentRequest().durationSeconds).toBe(15);
+      });
+
+      it('should not be sent once another video replaces the reference', () => {
+        pick(asset('video/mp4'));
+        component.openVideoSelectorForReference();
+
+        expectNoParent();
+        expect(sentRequest().referenceVideo.type).toBe('source_asset');
+      });
+
+      it('should not be sent after leaving Ingredients to Video, nor when coming back', () => {
+        component.onModeChanged('Text to Video');
+        expectNoParent();
+
+        component.onModeChanged('Ingredients to Video');
+        expectNoParent();
+      });
+
+      // Picking the same take again starts a new reference, not the edit.
+      const pickParentTakeAgain = () => {
+        pick({
+          mediaItem: {id: 5, presignedThumbnailUrls: ['a', 'b']},
+          selectedIndex: 1,
+        });
+        component.openVideoSelectorForReference();
+      };
+
+      it('should not come back when the cleared reference is picked again', () => {
+        component.clearReferenceVideo(new Event('click'));
+        pickParentTakeAgain();
+
+        expect(component.referenceVideo?.id).toBe(5);
+        expectNoParent();
+      });
+
+      it('should not come back when the replaced reference is swapped back', () => {
+        pick(asset('video/mp4'));
+        component.openVideoSelectorForReference();
+        pickParentTakeAgain();
+
+        expect(component.referenceVideo?.id).toBe(5);
+        expectNoParent();
+      });
+
+      it('should not be sent when the reference is no longer the parent, however it changed', () => {
+        component.referenceVideo = {
+          id: 9,
+          type: 'media_item',
+          previewUrl: '',
+          index: 1,
+        };
+
+        expectNoParent();
+      });
+
+      it('should not be sent when the reference is another take of the parent', () => {
+        component.referenceVideo = {
+          id: 5,
+          type: 'media_item',
+          previewUrl: '',
+          index: 0,
+        };
+
+        expectNoParent();
+      });
+
+      it('should not be sent when the mode is not Ingredients to Video, however it got there', () => {
+        component.currentMode = 'Frames to Video';
+
+        expectNoParent();
+      });
+
+      it('should not cap 1.2 at 10s once the parent is not sent', () => {
+        component.currentMode = 'Text to Video';
+        fixture.detectChanges();
+
+        const box = fixture.nativeElement.querySelector('app-flow-prompt-box');
+        expect(box.hasSourceVideoInput).toBeFalse();
+        component.onDurationChanged(15);
+        expectNoParent();
+        expect(sentRequest().durationSeconds).toBe(15);
+      });
+
+      it('should not be sent after the inputs are reset', () => {
+        (
+          component as unknown as {applyRemixState(state: unknown): void}
+        ).applyRemixState({prompt: 'a remix'});
+
+        expectNoParent();
+      });
     });
 
     // The backend continues a take's interaction only on the model that made
@@ -780,6 +896,7 @@ describe('VideoComponent', () => {
         isOmniMode: true,
         parentMediaItemId: 5,
         parentMediaIndex: 2,
+        referenceVideo: {id: 5, type: 'media_item', index: 2},
       });
       submit();
       expect(sentRequest().generationModel).toBe(omni12.value);
@@ -791,6 +908,7 @@ describe('VideoComponent', () => {
         generationModel: 'gemini-omni',
         isOmniMode: true,
         parentMediaItemId: 5,
+        referenceVideo: {id: 5, type: 'media_item', index: 0},
       });
       submit();
       expect(sentRequest().generationModel).toBe(omni11.value);
