@@ -44,6 +44,7 @@ from src.videos.veo_service import (
 )
 
 MEDIA_ITEM_ID = 1234
+UPLOAD_URI = "gs://bucket/uploads/99.mp4"
 VIDEO = VideoContent(
     data=base64.b64encode(b"fake-omni-video-bytes").decode(),
     mime_type="video/mp4",
@@ -111,6 +112,9 @@ def _run(
             "src.videos.veo_service.generate_thumbnail", side_effect=_thumbnail
         ),
         patch("src.videos.veo_service.MediaRepository") as mock_repo_class,
+        patch(
+            "src.videos.veo_service.SourceAssetRepository"
+        ) as mock_asset_repo_class,
         patch("src.videos.veo_service.GcsService") as mock_gcs_class,
     ):
         mock_worker_db_class.return_value.__aenter__.return_value = MagicMock()
@@ -142,6 +146,9 @@ def _run(
             create.side_effect = reply_by_kind
         if answer is not None:
             create.side_effect = answer
+        mock_asset_repo = AsyncMock()
+        mock_asset_repo.get_by_id.return_value = MagicMock(gcs_uri=UPLOAD_URI)
+        mock_asset_repo_class.return_value = mock_asset_repo
         mock_repo = AsyncMock()
         mock_repo.get_by_id.return_value = parent
         mock_repo_class.return_value = mock_repo
@@ -371,6 +378,12 @@ def test_follow_up_turn_continues_the_take_that_was_picked():
             {"reference_video": {"id": 98, "type": "media_item", "index": 0}},
             _video_uri_of_parent(0),
         ),
+        # An upload that happens to share the parent's ID is another video.
+        (
+            {},
+            {"reference_video": {"id": 99, "type": "source_asset", "index": 0}},
+            UPLOAD_URI,
+        ),
         (
             {},
             {"reference_video": {"id": 99, "type": "media_item", "index": 1}},
@@ -417,6 +430,7 @@ def test_follow_up_turn_continues_the_take_that_was_picked():
         "take_past_the_only_video",
         "parent_made_by_another_model",
         "other_item_as_reference_video",
+        "upload_as_reference_video",
         "other_take_as_reference_video",
         "reference_audio",
         "start_frame",
