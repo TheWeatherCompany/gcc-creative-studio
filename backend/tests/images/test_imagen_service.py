@@ -1515,19 +1515,22 @@ def test_gemini_generate_image_temperature_depends_on_model(model, expected):
     assert config.temperature == expected
 
 
+# The request body carries the raw ID, which the frontend config must match.
 NANO_BANANA_NO_SAMPLING_MODELS = [
-    GenerationModelEnum.GEMINI_NANO_BANANA_2_1,
-    GenerationModelEnum.GEMINI_NANO_BANANA_3,
+    ("gemini-nano-banana-2.1", GenerationModelEnum.GEMINI_NANO_BANANA_2_1),
+    ("gemini-nano-banana-3", GenerationModelEnum.GEMINI_NANO_BANANA_3),
 ]
 
 
-@pytest.mark.parametrize("model", NANO_BANANA_NO_SAMPLING_MODELS)
-def test_create_imagen_dto_accepts_nano_banana_edit_with_14_inputs(model):
+@pytest.mark.parametrize(("model_id", "model"), NANO_BANANA_NO_SAMPLING_MODELS)
+def test_create_imagen_dto_accepts_nano_banana_edit_with_14_inputs(
+    model_id, model
+):
     """2.1 and 3 take what Nano Banana 2 takes: 14 inputs, the wide ratios."""
     dto = CreateImagenDto(
         prompt="Blend these",
         workspace_id=1,
-        generation_model=model,
+        generation_model=model_id,
         source_asset_ids=list(range(1, 15)),
         aspect_ratio=AspectRatioEnum.RATIO_1_8,
         resolution="4K",
@@ -1535,13 +1538,15 @@ def test_create_imagen_dto_accepts_nano_banana_edit_with_14_inputs(model):
     assert dto.generation_model == model
 
 
-@pytest.mark.parametrize("model", NANO_BANANA_NO_SAMPLING_MODELS)
-def test_create_imagen_dto_rejects_8k_for_nano_banana(model):
+@pytest.mark.parametrize(
+    "model_id", [model_id for model_id, _ in NANO_BANANA_NO_SAMPLING_MODELS]
+)
+def test_create_imagen_dto_rejects_8k_for_nano_banana(model_id):
     """Nano Banana 3 can do 8K, but our request path and UI stop at 4K."""
     with pytest.raises(ValidationError, match="resolution"):
         CreateImagenDto(
             prompt="A cat",
             workspace_id=1,
-            generation_model=model,
+            generation_model=model_id,
             resolution="8K",
         )
