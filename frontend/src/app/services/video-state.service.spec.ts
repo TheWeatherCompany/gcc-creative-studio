@@ -53,7 +53,7 @@ describe('VideoStateService', () => {
     const state = service.getState();
     expect(state.prompt).toBe('');
     expect(state.aspectRatio).toBe('16:9');
-    expect(state.model).toBe('gemini-omni-1.1-flash-preview');
+    expect(state.model).toBe('gemini-omni-1.2-flash');
     expect(state.numberOfMedia).toBe(1);
   });
 
@@ -70,6 +70,66 @@ describe('VideoStateService', () => {
     expect(state.prompt).toBe('a cinematic shot of a forest');
     expect(state.aspectRatio).toBe('9:16');
     expect(state.model).toBe('veo-3.1-generate-001');
+  });
+
+  describe('Omni 1.2 default', () => {
+    const OMNI_11 = 'gemini-omni-1.1-flash-preview';
+    const OMNI_12 = 'gemini-omni-1.2-flash';
+
+    /** A new page load: the service is a root singleton read at startup. */
+    function reload() {
+      TestBed.resetTestingModule();
+      initService();
+    }
+
+    it('should move a saved Omni 1.1 pick with no marker to 1.2 and stamp the saved state', () => {
+      localStorage.setItem(
+        'video_state',
+        JSON.stringify({prompt: 'kept', model: OMNI_11, durationSeconds: 6}),
+      );
+
+      initService();
+
+      expect(service.getState().model).toBe(OMNI_12);
+      expect(service.getState().prompt).toBe('kept');
+      const saved = JSON.parse(localStorage.getItem('video_state')!);
+      expect(saved.model).toBe(OMNI_12);
+      expect(saved.omniDefaultMigrated).toBeTrue();
+    });
+
+    it('should keep an Omni 1.1 pick made after the migration across reloads', () => {
+      localStorage.setItem('video_state', JSON.stringify({model: OMNI_11}));
+      initService();
+      expect(service.getState().model).toBe(OMNI_12);
+
+      service.updateState({model: OMNI_11});
+      reload();
+
+      expect(service.getState().model).toBe(OMNI_11);
+    });
+
+    it('should keep an Omni 1.1 pick a new user makes across reloads', () => {
+      initService();
+      service.updateState({model: OMNI_11});
+
+      reload();
+
+      expect(service.getState().model).toBe(OMNI_11);
+    });
+
+    it('should keep another model saved before the marker existed, and stamp it', () => {
+      localStorage.setItem(
+        'video_state',
+        JSON.stringify({model: 'veo-3.1-generate-001'}),
+      );
+
+      initService();
+
+      expect(service.getState().model).toBe('veo-3.1-generate-001');
+      expect(
+        JSON.parse(localStorage.getItem('video_state')!).omniDefaultMigrated,
+      ).toBeTrue();
+    });
   });
 
   it('should update state and save to localStorage when updateState is called', () => {
