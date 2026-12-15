@@ -21,11 +21,15 @@ the real verifier against a local JWKS server, so PyJWT's own fetch and
 error wrapping are what get classified.
 """
 
+import json
 import time
 
 import pytest
 
 from src.auth import identity_provider
+from src.config.config_service import config_service
+from src.users.user_model import UserRoleEnum
+from tests.auth.conftest import GROUP_ADMIN, GROUP_USER
 
 
 class TestVerifyClassification:
@@ -77,3 +81,34 @@ class TestVerifyClassification:
 
         with pytest.raises(identity_provider.IdentityExpired):
             identity_provider.verify(mint_token(iat=now - 7200, exp=now - 3600))
+
+
+class TestRolesFromClaims:
+    """The seam's role contract, which the guard and Phase 2 rely on."""
+
+    def test_roles_are_user_role_enum_members(self):
+        """Plain strings compare equal to members, so check the type."""
+        roles = identity_provider.roles_from_claims(
+            {"groups": [GROUP_USER, GROUP_ADMIN]}
+        )
+
+        assert roles == [UserRoleEnum.ADMIN, UserRoleEnum.USER]
+        assert all(
+            type(role) is UserRoleEnum  # pylint: disable=unidiomatic-typecheck
+            for role in roles
+        )
+
+    def test_an_unknown_role_name_in_the_map_fails_closed(self):
+        """OKTA_GROUP_ROLE_MAP is hand-written JSON in a .tfvars string.
+
+        Dropping a misspelt role would quietly grant whatever else the
+        user's groups confer; raising keeps the typo visible.
+        """
+        config_service.OKTA_GROUP_ROLE_MAP_STR = json.dumps(
+            {GROUP_USER: "user", GROUP_ADMIN: "admn"}
+        )
+
+        with pytest.raises(ValueError):
+            identity_provider.roles_from_claims(
+                {"groups": [GROUP_USER, GROUP_ADMIN]}
+            )

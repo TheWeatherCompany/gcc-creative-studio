@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import time
 from unittest.mock import AsyncMock
 
@@ -349,6 +350,28 @@ class TestUnexpectedFailures:
             )
 
         assert exc_info.value.status_code == 500
+
+    @pytest.mark.anyio
+    async def test_an_unknown_role_name_never_reaches_provisioning(
+        self, mint_token, mock_user_service
+    ):
+        """A misspelt role in the group map must not grant the rest.
+
+        The user is in a correctly mapped group too, so a lookup that
+        skipped the bad name would provision them with "user".
+        """
+        config_service.OKTA_GROUP_ROLE_MAP_STR = json.dumps(
+            {GROUP_USER: "user", GROUP_ADMIN: "admn"}
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(
+                token=mint_token(groups=[GROUP_USER, GROUP_ADMIN]),
+                user_service=mock_user_service,
+            )
+
+        assert exc_info.value.status_code == 500
+        mock_user_service.create_or_sync_user.assert_not_called()
 
     @pytest.mark.anyio
     async def test_missing_okta_config_does_not_leak_the_setting_names(
