@@ -17,7 +17,9 @@ Upstream calls executor.submit(job, ...) and an upstream sync keeps that text,
 so the executor itself must recognise a job and track the row(s) it names.
 """
 
+import ast
 import threading
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -28,9 +30,11 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from main import lifespan
 from src.common import generation_executor
 from src.common.generation_executor import INTERRUPTED_ERROR_MESSAGE
+from src.jobs.job_registry import ALLOWED_JOBS, resolve_job, tracked_ids
 from tests.jobs.test_job_registry import register_jobs
 from tests.jobs.test_job_rows import _CREATE_MEDIA_ITEMS
 
+SRC = Path(__file__).resolve().parents[2] / "src"
 runs = []
 
 
@@ -97,3 +101,35 @@ async def test_an_in_process_job_runs_once_and_is_failed_on_shutdown(
         for i in (1, 2, 3)
     }
     assert runs == [kwargs.get("media_item_ids", 1)]
+
+
+def _registered_submit_calls():
+    """Yields (job name, call node) for each executor.submit(job, ...)."""
+    for path in sorted(SRC.rglob("*.py")):
+        module = ".".join(path.relative_to(SRC.parent).with_suffix("").parts)
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "submit"
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and f"{module}:{node.args[0].id}" in ALLOWED_JOBS
+            ):
+                yield f"{module}:{node.args[0].id}", node
+
+
+def test_every_job_is_submitted_with_upstreams_call_text_and_binds_its_rows():
+    # A call that binds no media_item_id raises TypeError at submit time, which
+    # the services' mocked executors never see. Checks our call sites now and
+    # upstream's after a sync.
+    calls = list(_registered_submit_calls())
+    assert {name for name, _ in calls} == ALLOWED_JOBS
+    for name, call in calls:
+        assert not any(isinstance(a, ast.Starred) for a in call.args), name
+        assert all(kw.arg for kw in call.keywords), name
+        tracked_ids(
+            resolve_job(name),
+            tuple([1] for _ in call.args[1:]),
+            {kw.arg: [1] for kw in call.keywords},
+        )
