@@ -57,6 +57,14 @@ resource "google_project_iam_member" "logging_writer" {
   member  = "serviceAccount:${google_service_account.trigger_sa.email}"
 }
 
+# 5b. Let the deploy guard (scripts/ci/deploy_guard.py) describe its own build
+# and list newer builds of the same trigger. Read-only.
+resource "google_project_iam_member" "cloudbuild_viewer" {
+  project = var.gcp_project_id
+  role    = "roles/cloudbuild.builds.viewer"
+  member  = "serviceAccount:${google_service_account.trigger_sa.email}"
+}
+
 # 6. Optionally serve the site from a vanity hostname.
 #
 # Creating this resource does not make the domain live. Firebase responds with

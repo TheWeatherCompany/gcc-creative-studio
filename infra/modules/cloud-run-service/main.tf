@@ -177,6 +177,14 @@ resource "google_project_iam_member" "logging_writer_binding" {
   member  = "serviceAccount:${google_service_account.trigger_sa.email}"
 }
 
+# The deploy guard (scripts/ci/deploy_guard.py) describes its own build and
+# lists newer builds of the same trigger. Read-only.
+resource "google_project_iam_member" "cloudbuild_viewer_binding" {
+  project = var.gcp_project_id
+  role    = "roles/cloudbuild.builds.viewer"
+  member  = "serviceAccount:${google_service_account.trigger_sa.email}"
+}
+
 resource "google_artifact_registry_repository_iam_member" "ar_writer_binding" {
   location   = var.gcp_region
   repository = google_artifact_registry_repository.repo.name
