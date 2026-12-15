@@ -26,7 +26,7 @@ import logging
 from functools import partial
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -57,8 +57,11 @@ router = APIRouter(
 
 
 class RunJobRequest(BaseModel):
+    """A single-ID job sends media_item_id; a batch job, media_item_ids."""
+
     job: str
-    media_item_id: int
+    media_item_id: int | None = None
+    media_item_ids: list[int] | None = None
     kwargs: dict[str, Any]
 
 
@@ -75,11 +78,19 @@ async def run_job(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
-    log_fields = {
-        "json_fields": {"media_id": body.media_item_id, "job": body.job}
-    }
-    if not await is_processing(db, body.media_item_id):
-        # Finished, failed, swept, or a duplicate delivery.
+    if (body.media_item_id is None) == (not body.media_item_ids):
+        raise HTTPException(
+            status_code=400,
+            detail="Send exactly one of media_item_id or media_item_ids.",
+        )
+    if body.media_item_ids:
+        ids, id_log = body.media_item_ids, {"media_ids": body.media_item_ids}
+    else:
+        ids, id_log = [body.media_item_id], {"media_id": body.media_item_id}
+    log_fields = {"json_fields": {**id_log, "job": body.job}}
+    if not [i for i in ids if await is_processing(db, i)]:
+        # Finished, failed, swept, or a duplicate delivery. A batch runs
+        # while any of its rows is still PROCESSING.
         return {"status": "skipped"}
     # End the read transaction now: the job below can run for minutes.
     await db.rollback()
@@ -96,16 +107,20 @@ async def run_job(
         inspect.signature(fn).bind(**kwargs)
     except Exception:  # UnknownJobError, bad arguments, a missing blob
         logger.exception("Rejected a job delivery.", extra=log_fields)
-        await fail_processing_job(db, body.media_item_id, JOB_REJECTED_MESSAGE)
+        for rejected_id in ids:
+            await fail_processing_job(db, rejected_id, JOB_REJECTED_MESSAGE)
         return {"status": "rejected"}
 
-    # Plain .submit, deliberately NOT .submit_job: PR #43's shutdown handler
-    # fails every job the executor tracks. A job running here must stay
-    # PROCESSING when its instance dies, so the Cloud Tasks retry (which skips
+    # run_local, deliberately NOT .submit: that would track the job, and on a
+    # cloud_tasks executor enqueue it again. PR #43's shutdown handler fails
+    # every job the executor tracks. A job running here must stay PROCESSING
+    # when its instance dies, so the Cloud Tasks retry (which skips
     # non-PROCESSING rows) can run it again. The app's pool, not to_thread,
     # keeps long jobs bounded by GENERATION_MAX_WORKERS and out of the default
     # pool that token checks and GCS calls share.
-    await asyncio.wrap_future(request.app.state.executor.submit(fn, **kwargs))
+    await asyncio.wrap_future(
+        request.app.state.executor.run_local(fn, **kwargs)
+    )
 
     # Only after success: a crash leaves the bytes for the retry, and the
     # bucket's lifecycle rule removes anything left behind.

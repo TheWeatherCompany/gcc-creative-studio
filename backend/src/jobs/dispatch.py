@@ -15,10 +15,11 @@
 """Chooses where generation jobs run, and hands them to Cloud Tasks.
 
 CloudTasksExecutor is a GenerationExecutor, so the services keep calling
-executor.submit_job(media_item_id, fn, ...) exactly as before. Only the
-enqueue runs on this process's pool, so a shutdown mid-enqueue is still
-caught by fail_inflight_jobs; the job itself runs on the worker. Plain
-.submit (brand guidelines) still runs in-process.
+executor.submit(fn, ...) exactly as upstream does, and a registered job comes
+here through submit_job. Only the enqueue runs on this process's pool, so a
+shutdown mid-enqueue is still caught by fail_inflight_jobs; the job itself
+runs on the worker. Anything unregistered (brand guidelines) still runs
+in-process.
 """
 
 import asyncio
@@ -90,7 +91,7 @@ class CloudTasksExecutor(GenerationExecutor):
         self._fail_job = fail_job
 
     def submit_job(
-        self, media_item_id: int, fn: Callable, /, *args, **kwargs
+        self, media_item_id: int | list[int], fn: Callable, /, *args, **kwargs
     ) -> Future:
         """Enqueues the job; the returned future covers the enqueue only."""
         return super().submit_job(
@@ -119,12 +120,23 @@ class CloudTasksExecutor(GenerationExecutor):
         return uri
 
     def _enqueue(
-        self, media_item_id: int, fn: Callable, args: tuple, kwargs: dict
+        self,
+        media_item_id: int | list[int],
+        fn: Callable,
+        args: tuple,
+        kwargs: dict,
     ) -> None:
+        # A single-ID body keeps the exact shape older workers read.
+        if isinstance(media_item_id, list):
+            ids, id_field = media_item_id, {"media_item_ids": media_item_id}
+            log_fields = {"json_fields": {"media_ids": media_item_id}}
+        else:
+            ids, id_field = [media_item_id], {"media_item_id": media_item_id}
+            log_fields = {"json_fields": {"media_id": media_item_id}}
         try:
             body = {
                 "job": job_name(fn),
-                "media_item_id": media_item_id,
+                **id_field,
                 "kwargs": encode_call(
                     fn, args, kwargs, stage_bytes=self._stage_bytes
                 ),
@@ -145,16 +157,13 @@ class CloudTasksExecutor(GenerationExecutor):
                 ),
             )
             self._client().create_task(parent=self._queue_path, task=task)
-            logger.info(
-                "Enqueued generation job.",
-                extra={"json_fields": {"media_id": media_item_id}},
-            )
+            logger.info("Enqueued generation job.", extra=log_fields)
         except Exception:
             logger.exception(
-                "Could not enqueue generation job.",
-                extra={"json_fields": {"media_id": media_item_id}},
+                "Could not enqueue generation job.", extra=log_fields
             )
-            self._fail_job(media_item_id, ENQUEUE_FAILED_MESSAGE)
+            for failed_id in ids:
+                self._fail_job(failed_id, ENQUEUE_FAILED_MESSAGE)
 
 
 def build_executor() -> GenerationExecutor:

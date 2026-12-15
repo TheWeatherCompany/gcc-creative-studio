@@ -14,6 +14,7 @@
 
 """Guards what the API sends to Cloud Tasks, and what happens when it can't."""
 
+import functools
 import json
 import sqlite3
 import threading
@@ -28,7 +29,11 @@ from src.audios.dto.create_audio_dto import CreateAudioDto
 from src.common.base_dto import GenerationModelEnum
 from src.common.generation_executor import GenerationExecutor
 from src.config.config_service import config_service
-from src.images.imagen_service import _process_upload_upscale_in_background
+from src.images.dto.create_imagen_dto import CreateImagenDto
+from src.images.imagen_service import (
+    _process_image_in_background,
+    _process_upload_upscale_in_background,
+)
 from src.jobs.dispatch import (
     ENQUEUE_FAILED_MESSAGE,
     CloudTasksExecutor,
@@ -37,6 +42,9 @@ from src.jobs.dispatch import (
 )
 from src.jobs.job_codec import STAGED_BYTES_KEY, decode_call
 from src.users.user_model import UserModel, UserRoleEnum
+from src.videos.dto.create_veo_dto import CreateVeoDto
+from src.videos.veo_service import _process_video_in_background
+from tests.jobs.test_job_registry import register_jobs
 from tests.jobs.test_job_rows import _CREATE_MEDIA_ITEMS
 
 QUEUE = "projects/p/locations/us-central1/queues/q"
@@ -51,6 +59,27 @@ AUDIO_DTO = CreateAudioDto(
     model=GenerationModelEnum.LYRIA_002,
     sample_count=1,
 )
+IMAGEN_DTO = CreateImagenDto(
+    workspace_id=1,
+    prompt="A sunset on a beach",
+    generation_model=GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE_PREVIEW,
+    aspect_ratio="1:1",
+)
+VEO_DTO = CreateVeoDto(
+    workspace_id=1,
+    prompt="A cute cat running",
+    generation_model=GenerationModelEnum.VEO_3_QUALITY,
+    aspect_ratio="16:9",
+    duration_seconds=5,
+)
+
+
+def _batch_job(media_item_ids: list[int], prompt: str):
+    """Stands in for upstream's Nano Banana 3 jobs, which take a list."""
+
+
+def _job_without_ids(prompt: str):
+    """A registered job that names no row to track."""
 
 
 class _RecordingTasksClient:
@@ -81,8 +110,8 @@ def test_enqueue_sends_an_oidc_task_the_worker_can_decode():
     client = _RecordingTasksClient()
     executor = _executor(client, fail_job=MagicMock())
 
-    executor.submit_job(
-        7, _process_audio_in_background, 7, AUDIO_DTO, "u@example.com", 3
+    executor.submit(
+        _process_audio_in_background, 7, AUDIO_DTO, "u@example.com", 3
     ).result(timeout=5)
     executor.shutdown()
 
@@ -94,6 +123,9 @@ def test_enqueue_sends_an_oidc_task_the_worker_can_decode():
     assert request.oidc_token.audience == WORKER
     assert tasks_v2.Task.pb(task).dispatch_deadline.seconds == 900
     body = json.loads(request.body)
+    # Exactly what workers before list jobs read, so either side can deploy
+    # first and tasks already queued still run.
+    assert set(body) == {"job", "media_item_id", "kwargs"}
     assert (
         body["job"] == "src.audios.audio_service:_process_audio_in_background"
     )
@@ -120,8 +152,7 @@ def test_upload_bytes_go_to_gcs_not_into_the_task():
     client = _RecordingTasksClient()
     executor = _executor(client, fail_job=MagicMock(), gcs=gcs)
 
-    executor.submit_job(
-        9,
+    executor.submit(
         _process_upload_upscale_in_background,
         media_item_id=9,
         workspace_id=1,
@@ -144,23 +175,118 @@ def test_upload_bytes_go_to_gcs_not_into_the_task():
     }
 
 
-def test_an_enqueue_in_progress_is_in_flight_for_shutdown():
-    # main.py's shutdown hook fails whatever inflight_job_ids() lists, so a
-    # SIGTERM mid-enqueue must still see the job, and a sent one must not.
+@pytest.mark.parametrize(
+    "fn,args,kwargs,id_field",
+    [
+        (
+            _process_image_in_background,
+            (),
+            {
+                "media_item_id": 7,
+                "request_dto": IMAGEN_DTO,
+                "current_user": USER,
+            },
+            {"media_item_id": 7},
+        ),
+        (
+            _process_video_in_background,
+            (),
+            {"media_item_id": 7, "request_dto": VEO_DTO, "user_email": "u@x"},
+            {"media_item_id": 7},
+        ),
+        (
+            _process_audio_in_background,
+            (7, AUDIO_DTO, "u@example.com", 3),
+            {},
+            {"media_item_id": 7},
+        ),
+        (
+            _batch_job,
+            (),
+            {"media_item_ids": [7, 8], "prompt": "p"},
+            {"media_item_ids": [7, 8]},
+        ),
+    ],
+    ids=["imagen by keyword", "veo by keyword", "audio positional", "batch"],
+)
+def test_a_submitted_job_is_one_task_in_flight_until_sent(
+    monkeypatch, fn, args, kwargs, id_field
+):
+    # Upstream's call shapes. main.py's shutdown hook fails whatever
+    # inflight_job_ids() lists, so a SIGTERM mid-enqueue must still see every
+    # row of the job, and a sent one must not.
+    register_jobs(monkeypatch, _batch_job)
+    [tracked] = id_field.values()
     release = threading.Event()
     client = MagicMock()
     client.create_task.side_effect = lambda **_: release.wait(timeout=5)
     executor = _executor(client, fail_job=MagicMock())
 
-    future = executor.submit_job(
-        7, _process_audio_in_background, 7, AUDIO_DTO, "u@example.com", 3
+    future = executor.submit(fn, *args, **kwargs)
+    assert sorted(executor.inflight_job_ids()) == sorted(
+        tracked if isinstance(tracked, list) else [tracked]
     )
-    assert executor.inflight_job_ids() == [7]
     release.set()
     future.result(timeout=5)
     executor.shutdown()
 
     assert executor.inflight_job_ids() == []
+    [call] = client.create_task.call_args_list
+    body = json.loads(call.kwargs["task"].http_request.body)
+    assert set(body) == {"job", "kwargs", *id_field}
+    assert {k: body[k] for k in id_field} == id_field
+
+
+@pytest.mark.parametrize(
+    "fn,kwargs",
+    [
+        (_job_without_ids, {"prompt": "p"}),
+        (_batch_job, {"media_item_ids": [], "prompt": "p"}),
+    ],
+    ids=["no media_item_id", "empty media_item_ids"],
+)
+def test_a_job_call_that_names_no_row_is_refused_before_queueing(
+    monkeypatch, fn, kwargs
+):
+    # Nothing could track it or fail it, so the row would spin until the sweep.
+    register_jobs(monkeypatch, _job_without_ids, _batch_job)
+    client = _RecordingTasksClient()
+    executor = _executor(client, fail_job=MagicMock())
+
+    with pytest.raises(TypeError):
+        executor.submit(fn, **kwargs)
+    executor.shutdown()
+
+    assert client.calls == []
+    assert executor.inflight_job_ids() == []
+
+
+def _unregistered_with_an_id(media_item_id: int, release: threading.Event):
+    """Takes media_item_id like a job, but is not in ALLOWED_JOBS."""
+    release.wait(timeout=5)
+    return media_item_id
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [_unregistered_with_an_id, functools.partial(_unregistered_with_an_id)],
+    ids=["function", "partial"],
+)
+def test_an_unregistered_callable_runs_here_untracked(fn):
+    # Brand guidelines take this path, as does anything asyncio's
+    # run_in_executor hands over, which may have no __qualname__. Only
+    # registration routes a job, not having a media_item_id.
+    client = _RecordingTasksClient()
+    executor = _executor(client, fail_job=MagicMock())
+    release = threading.Event()
+
+    future = executor.submit(fn, 5, release)
+    assert executor.inflight_job_ids() == []
+    release.set()
+    assert future.result(timeout=5) == 5
+    executor.shutdown()
+
+    assert client.calls == []
 
 
 def _not_a_registered_job(media_item_id: int):
@@ -168,26 +294,39 @@ def _not_a_registered_job(media_item_id: int):
 
 
 @pytest.mark.parametrize(
-    "client,fn,args",
+    "client,fn,tracked,args",
     [
         (
             _RecordingTasksClient(error=RuntimeError("queue down")),
             _process_audio_in_background,
+            5,
             (5, AUDIO_DTO, "u@example.com", 3),
         ),
-        (_RecordingTasksClient(), _not_a_registered_job, (5,)),
+        (_RecordingTasksClient(), _not_a_registered_job, 5, (5,)),
+        (
+            _RecordingTasksClient(error=RuntimeError("queue down")),
+            _batch_job,
+            [5, 6],
+            ([5, 6], "p"),
+        ),
     ],
-    ids=["enqueue fails", "job not registered"],
+    ids=["enqueue fails", "job not registered", "batch enqueue fails"],
 )
-def test_a_job_that_cannot_be_enqueued_is_failed_not_stranded(client, fn, args):
+def test_a_job_that_cannot_be_enqueued_is_failed_not_stranded(
+    monkeypatch, client, fn, tracked, args
+):
+    register_jobs(monkeypatch, _batch_job)
     fail_job = MagicMock()
     executor = _executor(client, fail_job=fail_job)
 
-    executor.submit_job(5, fn, *args).result(timeout=5)
+    executor.submit_job(tracked, fn, *args).result(timeout=5)
     executor.shutdown()
 
     assert client.calls == []
-    fail_job.assert_called_once_with(5, ENQUEUE_FAILED_MESSAGE)
+    assert [c.args for c in fail_job.call_args_list] == [
+        (i, ENQUEUE_FAILED_MESSAGE)
+        for i in (tracked if isinstance(tracked, list) else [tracked])
+    ]
 
 
 @pytest.mark.parametrize(

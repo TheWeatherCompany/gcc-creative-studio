@@ -21,7 +21,9 @@ worker must never import something a request body names unless it is listed.
 """
 
 import importlib
+import inspect
 from collections.abc import Callable
+from typing import Any
 
 ALLOWED_JOBS = frozenset(
     {
@@ -34,6 +36,11 @@ ALLOWED_JOBS = frozenset(
     }
 )
 
+# A job names the row it works on with media_item_id, or the rows of a batch
+# with media_item_ids. Those IDs are what gets tracked and failed.
+MEDIA_ITEM_ID_PARAM = "media_item_id"
+MEDIA_ITEM_IDS_PARAM = "media_item_ids"
+
 
 class UnknownJobError(ValueError):
     """A job name or function that is not in ALLOWED_JOBS."""
@@ -45,6 +52,35 @@ def job_name(fn: Callable) -> str:
     if name not in ALLOWED_JOBS:
         raise UnknownJobError(name)
     return name
+
+
+def is_registered(fn: Callable) -> bool:
+    """Whether fn is one of the ALLOWED_JOBS functions."""
+    # Partials and other callables without a __qualname__ reach submit too.
+    module = getattr(fn, "__module__", None)
+    qualname = getattr(fn, "__qualname__", None)
+    return f"{module}:{qualname}" in ALLOWED_JOBS
+
+
+def tracked_ids(
+    fn: Callable, args: tuple, kwargs: dict[str, Any]
+) -> int | list[int]:
+    """Returns the media item ID, or list of IDs, a job call works on.
+
+    Read from the bound arguments, since upstream passes media_item_id by
+    keyword at some call sites and positionally at others. Raises TypeError
+    when the call does not bind one, before anything is queued.
+    """
+    signature = inspect.signature(fn)
+    bound = signature.bind(*args, **kwargs).arguments
+    if MEDIA_ITEM_IDS_PARAM in signature.parameters:
+        ids = list(bound.get(MEDIA_ITEM_IDS_PARAM) or [])
+        if not ids:
+            raise TypeError(f"{fn.__qualname__} was given no media_item_ids")
+        return ids
+    if MEDIA_ITEM_ID_PARAM not in bound:
+        raise TypeError(f"{fn.__qualname__} was given no media_item_id")
+    return bound[MEDIA_ITEM_ID_PARAM]
 
 
 def resolve_job(name: str) -> Callable:
