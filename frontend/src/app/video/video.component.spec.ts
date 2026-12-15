@@ -792,6 +792,18 @@ describe('VideoComponent', () => {
         expect(sentRequest().durationSeconds).toBe(4);
       });
 
+      it('should read the item when the lightbox hands over one with no duration', () => {
+        getVeoMediaItem.and.returnValue(of({durationSeconds: 12}));
+
+        component.handleEditWithOmni({
+          mediaItem: {id: 5, model: omni12.value} as never,
+          selectedIndex: 0,
+        });
+
+        expect(getVeoMediaItem).toHaveBeenCalledOnceWith(5);
+        expect(locked()).toBe(12);
+      });
+
       // The feed and the detail page navigate with no duration.
       describe('read from the item when only its ID is known', () => {
         let answer: Subject<{durationSeconds?: number}>;

@@ -1747,7 +1747,6 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
       if (remixState.parentMediaItemId !== undefined) {
         this.parentMediaItemId = remixState.parentMediaItemId;
         this.parentMediaIndex = remixState.parentMediaIndex ?? 0;
-        this.forgetParentDuration();
       }
     }
 
