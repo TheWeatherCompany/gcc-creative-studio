@@ -16,15 +16,19 @@
 import logging
 from typing import Any
 
-from fastapi import Depends
+from fastapi import Depends, HTTPException, status
 
 from src.common.dto.pagination_response_dto import PaginationResponseDto
 from src.users.dto.user_create_dto import UserCreateDto
 from src.users.dto.user_search_dto import UserSearchDto
 from src.users.repository.user_repository import UserRepository
-from src.users.user_model import UserModel
+from src.users.user_model import UserModel, UserRoleEnum
 
 logger = logging.getLogger(__name__)
+
+DISABLED_ACCOUNT_DETAIL = (
+    "Your account has been disabled. Please contact an administrator."
+)
 
 
 class UserService:
@@ -38,7 +42,7 @@ class UserService:
         email: str,
         name: str,
         picture: str | None,
-        roles: list[str],
+        roles: list[UserRoleEnum] | list[str],
     ) -> UserModel:
         """Provisions the user on first sight, or reconciles their roles.
 
@@ -50,8 +54,24 @@ class UserService:
         This runs on every authenticated request across every controller, so
         it only issues an UPDATE when something actually differs. A naive
         reconcile here would cost one write per API call.
+
+        A soft-deleted row is a 403, not a fresh account: the soft-delete
+        filter would hide it, and the create would hit the unique index on
+        users.email and surface as a 500.
         """
-        existing_user = await self.user_repo.get_by_email(email)
+        existing_user = await self.user_repo.get_by_email(
+            email, include_deleted=True
+        )
+
+        if existing_user and existing_user.deleted_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=DISABLED_ACCOUNT_DETAIL,
+            )
+
+        # Roles arrive as UserRoleEnum members; compare and store their plain
+        # values as before, since str() of a member is "UserRoleEnum.ADMIN".
+        roles = [getattr(role, "value", role) for role in roles]
 
         if not existing_user:
             new_user_dto = UserCreateDto(

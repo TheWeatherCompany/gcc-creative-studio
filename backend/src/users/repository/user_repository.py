@@ -35,7 +35,11 @@ class UserRepository(BaseRepository[User, UserModel]):
     def __init__(self, db: AsyncSession = Depends(get_db)):
         super().__init__(model=User, schema=UserModel, db=db)
 
-    async def get_by_email(self, email: str) -> UserModel | None:
+    async def get_by_email(
+        self,
+        email: str,
+        include_deleted: bool = False,
+    ) -> UserModel | None:
         """Finds a single user by their email address, ignoring case.
 
         Case-insensitive on purpose. Addresses are not case-sensitive in
@@ -47,16 +51,22 @@ class UserRepository(BaseRepository[User, UserModel]):
         Duplicates that already exist are reported rather than raised on:
         MultipleResultsFound during a login would read as a total outage,
         when the correct response is to merge two rows out of hours.
+
+        include_deleted lets the soft-deleted row through the global filter
+        (src/common/events.py). Live rows sort first, so a deleted spelling
+        never shadows an active account, and only a second live row counts
+        as a duplicate.
         """
         result = await self.db.execute(
             select(self.model)
             .where(func.lower(self.model.email) == email.strip().lower())
-            .order_by(self.model.id),
+            .order_by(self.model.deleted_at.is_(None).desc(), self.model.id)
+            .execution_options(include_deleted=include_deleted),
         )
         users = result.scalars().all()
         if not users:
             return None
-        if len(users) > 1:
+        if len(users) > 1 and users[1].deleted_at is None:
             logger.warning(
                 "%d rows share the address %s under different spellings. "
                 "Using the oldest, id=%s; the duplicates need merging.",

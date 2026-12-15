@@ -14,12 +14,14 @@
 """Tests for User Service."""
 
 
+import datetime
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import HTTPException
 
 from src.users.user_model import UserRoleEnum
-from src.users.user_service import UserService
+from src.users.user_service import DISABLED_ACCOUNT_DETAIL, UserService
 
 
 @pytest.fixture(name="mock_user_repo")
@@ -54,7 +56,9 @@ class TestCreateOrSyncUser:
         )
 
         assert result == mock_user
-        mock_user_repo.get_by_email.assert_called_once_with("new@example.com")
+        mock_user_repo.get_by_email.assert_called_once_with(
+            "new@example.com", include_deleted=True
+        )
         created = mock_user_repo.create.call_args[0][0]
         assert created["email"] == "new@example.com"
         assert created["name"] == "New User"
@@ -184,6 +188,61 @@ class TestCreateOrSyncUser:
             roles=["user"],
         )
 
+        mock_user_repo.update.assert_not_called()
+
+    @pytest.mark.anyio
+    async def test_roles_from_the_token_are_stored_as_plain_strings(
+        self, user_service, mock_user_repo, mock_user
+    ):
+        """The guard now passes UserRoleEnum members.
+
+        str() of a member is "UserRoleEnum.ADMIN", so the text[] column has
+        to receive the values, exactly as it did when roles were strings.
+        """
+        mock_user_repo.get_by_email.return_value = None
+        mock_user_repo.create.return_value = mock_user
+
+        await user_service.create_or_sync_user(
+            email="new@example.com",
+            name="New User",
+            picture="",
+            roles=[UserRoleEnum.ADMIN, UserRoleEnum.USER],
+        )
+
+        stored = mock_user_repo.create.call_args[0][0]["roles"]
+        assert stored == ["admin", "user"]
+        assert all(type(role) is str for role in stored)
+
+    @pytest.mark.anyio
+    async def test_a_soft_deleted_user_is_refused_without_a_create(
+        self, user_service, mock_user_repo, mock_user
+    ):
+        """The soft-delete filter hides the row from an ordinary lookup.
+
+        The create that followed hit the unique index on users.email and
+        surfaced as a 500. The fake honours include_deleted the way the real
+        repository does, so dropping it from the lookup fails here too.
+        """
+        deleted = mock_user.model_copy(
+            update={"deleted_at": datetime.datetime.now(datetime.UTC)}
+        )
+
+        async def get_by_email(_email, include_deleted=False):
+            return deleted if include_deleted else None
+
+        mock_user_repo.get_by_email.side_effect = get_by_email
+
+        with pytest.raises(HTTPException) as exc_info:
+            await user_service.create_or_sync_user(
+                email="user@example.com",
+                name="Regular User",
+                picture="",
+                roles=["user"],
+            )
+
+        assert exc_info.value.status_code == 403
+        assert exc_info.value.detail == DISABLED_ACCOUNT_DETAIL
+        mock_user_repo.create.assert_not_called()
         mock_user_repo.update.assert_not_called()
 
 
