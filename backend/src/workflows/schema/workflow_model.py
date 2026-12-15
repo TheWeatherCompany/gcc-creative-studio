@@ -299,7 +299,13 @@ WorkflowStep = Annotated[WorkflowStepUnion, Field(discriminator="type")]
 class WorkflowRunStatusEnum(str, Enum):
     """Defines the states for a long-running generation Workflow *run*."""
 
+    # QUEUED, STEP_FAILED and NEEDS_ATTENTION are written by upstream's
+    # release (its migration backfills NEEDS_ATTENTION); nothing here sets
+    # them, they only have to read back.
+    QUEUED = "queued"
     RUNNING = "running"
+    STEP_FAILED = "step_failed"
+    NEEDS_ATTENTION = "needs_attention"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELED = "canceled"
