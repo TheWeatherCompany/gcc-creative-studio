@@ -53,6 +53,8 @@ class GenerationModelEnum(str, Enum):
     GEMINI_3_PRO_PREVIEW = "gemini-3-pro-preview"
     GEMINI_3_PRO_IMAGE = "gemini-3-pro-image"
     GEMINI_3_1_FLASH_IMAGE = "gemini-3.1-flash-image"
+    GEMINI_NANO_BANANA_2_1 = "gemini-nano-banana-2.1"
+    GEMINI_NANO_BANANA_3 = "gemini-nano-banana-3"
     GEMINI_3_1_FLASH_LITE_IMAGE = "gemini-3.1-flash-lite-image"
     GEMINI_3_FLASH_PREVIEW = "gemini-3-flash-preview"
     VTO = "virtual-try-on-001"
@@ -67,6 +69,7 @@ class GenerationModelEnum(str, Enum):
     GEMINI_OMNI = "gemini-omni-generate-preview"
     GEMINI_OMNI_FLASH_PREVIEW = "gemini-omni-flash-preview"
     GEMINI_OMNI_1_1_FLASH_PREVIEW = "gemini-omni-1.1-flash-preview"
+    GEMINI_OMNI_1_2_FLASH = "gemini-omni-1.2-flash"
     VEO_3_1_FAST_GENERATE_001 = "veo-3.1-fast-generate-001"
     VEO_3_1_LITE_GENERATE_001 = "veo-3.1-lite-generate-001"
     VEO_3_1_LITE_PREVIEW = "veo-3.1-lite-generate-preview"
@@ -115,8 +118,18 @@ class GenerationModelEnum(str, Enum):
             GenerationModelEnum.GEMINI_3_PRO_IMAGE,
             GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE_PREVIEW,
             GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE,
+            GenerationModelEnum.GEMINI_NANO_BANANA_2_1,
+            GenerationModelEnum.GEMINI_NANO_BANANA_3,
             GenerationModelEnum.GEMINI_3_1_FLASH_LITE_IMAGE,
         ]
+
+    @property
+    def supports_sampling_params(self) -> bool:
+        """Returns False if the API errors on temperature, seed, topK, topP."""
+        return self not in (
+            GenerationModelEnum.GEMINI_NANO_BANANA_2_1,
+            GenerationModelEnum.GEMINI_NANO_BANANA_3,
+        )
 
     @property
     def is_omni(self) -> bool:
@@ -125,7 +138,24 @@ class GenerationModelEnum(str, Enum):
             GenerationModelEnum.GEMINI_OMNI,
             GenerationModelEnum.GEMINI_OMNI_FLASH_PREVIEW,
             GenerationModelEnum.GEMINI_OMNI_1_1_FLASH_PREVIEW,
+            GenerationModelEnum.GEMINI_OMNI_1_2_FLASH,
         ]
+
+    def max_video_duration(
+        self,
+        *,
+        has_any_references: bool = False,
+        has_source_video: bool = False,
+        has_end_frame: bool = False,
+    ) -> int:
+        """Returns the maximum clip duration in seconds for this model and input mode."""
+        if self == GenerationModelEnum.GEMINI_OMNI_1_2_FLASH:
+            if has_any_references or has_source_video or has_end_frame:
+                return 10
+            return 15
+        if self.is_omni:
+            return 10
+        return 8
 
     @property
     def valid_aspect_ratios(self) -> list["AspectRatioEnum"]:
@@ -133,6 +163,8 @@ class GenerationModelEnum(str, Enum):
         if self in [
             GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE_PREVIEW,
             GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE,
+            GenerationModelEnum.GEMINI_NANO_BANANA_2_1,
+            GenerationModelEnum.GEMINI_NANO_BANANA_3,
             GenerationModelEnum.GEMINI_3_1_FLASH_LITE_IMAGE,
         ]:
             return [
@@ -180,6 +212,8 @@ class GenerationModelEnum(str, Enum):
             GenerationModelEnum.GEMINI_3_PRO_IMAGE,
             GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE_PREVIEW,
             GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE,
+            GenerationModelEnum.GEMINI_NANO_BANANA_2_1,
+            GenerationModelEnum.GEMINI_NANO_BANANA_3,
             GenerationModelEnum.GEMINI_3_1_FLASH_LITE_IMAGE,
         ]:
             return 14

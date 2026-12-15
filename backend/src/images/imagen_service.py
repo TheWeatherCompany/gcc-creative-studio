@@ -238,6 +238,10 @@ def _process_vto_in_background(
 
                             gcs_uris_with_roles.append((gcs_uri, role))
 
+                        # End the read transaction before the downloads and
+                        # model calls so the connection isn't held meanwhile.
+                        await db.rollback()
+
                         # --- Download & Optimize all inputs in parallel ---
                         async def download_and_optimize_uri(
                             gcs_uri: str, role: AssetRoleEnum
@@ -518,8 +522,10 @@ def gemini_generate_image(
                 image_config=image_config,
                 tools=tools if tools else None,
                 # Omitted when unset so the model's own default applies rather
-                # than us pinning one.
-                temperature=temperature,
+                # than us pinning one, and for models whose API errors on it.
+                temperature=(
+                    temperature if model.supports_sampling_params else None
+                ),
             )
             response: types.GenerateContentResponse = (
                 vertexai_client.models.generate_content(
@@ -531,7 +537,7 @@ def gemini_generate_image(
 
             grounding_metadata = None
 
-            for candidate in response.candidates:
+            for candidate in response.candidates or []:
                 if (
                     candidate.grounding_metadata
                     and candidate.grounding_metadata.grounding_chunks
@@ -542,11 +548,15 @@ def gemini_generate_image(
                     )
 
                 if candidate.content and candidate.content.parts:
-                    for part in candidate.content.parts:
-                        if part.inline_data:
+                    # Thinking models also return draft images flagged as
+                    # thoughts. The result is the last image that isn't one.
+                    for part in reversed(candidate.content.parts):
+                        if part.thought is True:
+                            continue
+                        if part.inline_data and part.inline_data.data:
                             # The API returns image data as a base64 encoded
                             # string
-                            image_data_base64 = part.inline_data.data or ""
+                            image_data_base64 = part.inline_data.data
                             content_type = (
                                 part.inline_data.mime_type or "image/png"
                             )
@@ -726,6 +736,10 @@ def _process_image_in_background(
                     all_generated_images: list[types.GeneratedImage] = []
 
                     try:
+                        # End the read transaction before the model calls so
+                        # the connection isn't held (and dropped) meanwhile.
+                        await db.rollback()
+
                         # --- PATH 1: TEXT-TO-IMAGE GENERATION ---
                         if not reference_images_for_api:
                             model = request_dto.generation_model
@@ -1181,6 +1195,10 @@ def _process_upload_upscale_in_background(
                                     f"Media item {media_item_id_existing} "
                                     f"has no usable URIs",
                                 )
+
+                        # End the read transaction before the upscale call so
+                        # the connection isn't held meanwhile.
+                        await db.rollback()
 
                         # --- Perform Upscaling ---
                         if not final_original_uri and not final_upscaled_uri:
