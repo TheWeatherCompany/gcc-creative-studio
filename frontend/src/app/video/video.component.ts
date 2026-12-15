@@ -561,14 +561,32 @@ export class VideoComponent implements OnInit, AfterViewInit {
   /**
    * Whether this is an Edit with Omni request: the parent item is sent only
    * while its picked take is still the reference video in Ingredients to
-   * Video. The backend counts it as a source video, since the multi-turn edit
-   * sends the parent back.
+   * Video and nothing else is attached. The backend continues the interaction
+   * only then (a continuation sends just the parent video and the prompt),
+   * and counts the parent as a source video, since the edit sends it back.
    */
   get hasParentItem(): boolean {
     return (
       this.currentMode === 'Ingredients to Video' &&
       this.parentMediaItemId !== null &&
-      this.referenceIsParent()
+      this.referenceIsParent() &&
+      this.referenceImages.length === 0 &&
+      !this.referenceAudio
+    );
+  }
+
+  /**
+   * Tells the user whether the parent item is being edited. Reference images
+   * and audio stay attached; they keep the edit from continuing until the user
+   * removes them.
+   */
+  private notifyEditState(): void {
+    this._snackBar.open(
+      this.hasParentItem
+        ? 'Multi-turn conversational mode activated. Modifying current video!'
+        : 'Edit with Omni only continues the video with no other reference images or audio. Remove them to modify the current video.',
+      'OK',
+      {duration: 5000},
     );
   }
 
@@ -1705,6 +1723,16 @@ export class VideoComponent implements OnInit, AfterViewInit {
       );
       if (modelOption) this.selectModel(modelOption);
     }
+
+    // References restored from before keep this edit from continuing.
+    if (
+      remixState.isOmniMode &&
+      this.parentMediaItemId !== null &&
+      this.referenceIsParent() &&
+      !this.hasParentItem
+    ) {
+      this.notifyEditState();
+    }
   }
 
   handleEditWithOmni(event: {mediaItem: MediaItem; selectedIndex: number}) {
@@ -1734,11 +1762,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
 
     this.saveState();
 
-    this._snackBar.open(
-      'Multi-turn conversational mode activated. Modifying current video!',
-      'OK',
-      {duration: 5000},
-    );
+    this.notifyEditState();
   }
 
   handleExtendWithAi(event: {mediaItem: MediaItem; selectedIndex: number}) {

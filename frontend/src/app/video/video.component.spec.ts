@@ -17,7 +17,7 @@
 import {ComponentFixture, TestBed} from '@angular/core/testing';
 import {ReactiveFormsModule, FormsModule} from '@angular/forms';
 import {MatDialogModule, MatDialogRef} from '@angular/material/dialog';
-import {MatSnackBarModule} from '@angular/material/snack-bar';
+import {MatSnackBar, MatSnackBarModule} from '@angular/material/snack-bar';
 import {MatMenuModule} from '@angular/material/menu';
 import {MatButtonModule} from '@angular/material/button';
 import {MatIconModule} from '@angular/material/icon';
@@ -920,6 +920,96 @@ describe('VideoComponent', () => {
 
       expect(sentRequest().parentMediaItemId).toBeUndefined();
       expect(sentRequest().parentMediaIndex).toBeUndefined();
+    });
+
+    // The backend continues an edit only when nothing else is attached, so
+    // the page must not call it an edit, nor send the parent, until then.
+    describe('an edit with other references attached', () => {
+      const snackbar = () =>
+        spyOn(
+          (component as unknown as {_snackBar: MatSnackBar})._snackBar,
+          'open',
+        );
+      const edit = () =>
+        component.handleEditWithOmni({
+          mediaItem: {id: 5, model: omni11.value} as never,
+          selectedIndex: 0,
+        });
+
+      beforeEach(() => component.selectModel(omni11));
+
+      it('should not send the parent while a reference image is attached, and say so', () => {
+        const open = snackbar();
+        pick(asset('image/png'));
+        component.currentMode = 'Ingredients to Video';
+        component.openImageSelectorForReference();
+
+        edit();
+        submit();
+
+        expect(sentRequest().parentMediaItemId).toBeUndefined();
+        expect(sentRequest().referenceImages.length).toBe(1);
+        expect(open.calls.mostRecent().args[0]).toContain('Remove them');
+
+        component.clearReferenceImage(0, new MouseEvent('click'));
+        submit();
+        expect(sentRequest().parentMediaItemId).toBe(5);
+      });
+
+      it('should not send the parent while a reference audio is attached', () => {
+        const open = snackbar();
+        component.currentMode = 'Ingredients to Video';
+        component.referenceAudio = {id: 4, type: 'source_asset', name: 'a'};
+
+        edit();
+        submit();
+
+        expect(sentRequest().parentMediaItemId).toBeUndefined();
+        expect(sentRequest().referenceAudio.id).toBe(4);
+        expect(open.calls.mostRecent().args[0]).toContain('Remove them');
+
+        component.clearReferenceAudio(new Event('click'));
+        submit();
+        expect(sentRequest().parentMediaItemId).toBe(5);
+      });
+
+      it('should say it is an edit when nothing else is attached', () => {
+        const open = snackbar();
+
+        edit();
+
+        expect(open.calls.mostRecent().args[0]).toContain(
+          'Modifying current video',
+        );
+      });
+
+      it('should not send the parent of a remix onto references restored from before, and say so', () => {
+        const open = snackbar();
+        const saved = {
+          ...new VideoStateService().getState(),
+          model: omni11.value,
+          mode: 'Ingredients to Video',
+          referenceImages: [{previewUrl: 'x', sourceAssetId: 1}],
+        };
+        (
+          TestBed.inject(VideoStateService) as {getState: () => unknown}
+        ).getState = () => saved;
+        (component as unknown as {restoreState(): void}).restoreState();
+
+        (
+          component as unknown as {applyRemixState(state: unknown): void}
+        ).applyRemixState({
+          generationModel: omni11.value,
+          isOmniMode: true,
+          parentMediaItemId: 5,
+          parentMediaIndex: 0,
+          referenceVideo: {id: 5, type: 'media_item', index: 0},
+        });
+        submit();
+
+        expect(sentRequest().parentMediaItemId).toBeUndefined();
+        expect(open.calls.mostRecent().args[0]).toContain('Remove them');
+      });
     });
 
     it('should move a pick the new model does not offer, on a model with no cap', () => {
