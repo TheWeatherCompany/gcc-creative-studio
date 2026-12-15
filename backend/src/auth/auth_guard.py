@@ -17,11 +17,10 @@
 import asyncio
 import logging
 
-import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 
-from src.auth import okta_verifier
+from src.auth import identity_provider
 from src.users.user_model import UserModel, UserRoleEnum
 from src.users.user_service import UserService
 
@@ -40,9 +39,9 @@ async def get_current_user(
 ) -> UserModel:
     """Dependency that handles authentication and user provisioning.
 
-    1. Verifies the Okta JWT.
-    2. Extracts identity (email, name, picture) and the `groups` claim.
-    3. Maps groups to application roles.
+    1. Verifies the token with the identity provider.
+    2. Extracts identity (email, name, picture).
+    3. Maps the token's groups to application roles.
     4. Creates the user row on first sight, or syncs its roles if group
        membership has changed since the last request.
     5. Returns the user.
@@ -53,7 +52,7 @@ async def get_current_user(
     mapped group gets a 403 below.
     """
     try:
-        decoded_token = await asyncio.to_thread(okta_verifier.verify, token)
+        decoded_token = await asyncio.to_thread(identity_provider.verify, token)
 
         # Normalised once, here, so every lookup and insert downstream agrees
         # on a single spelling. Okta can hand back a different case to what is
@@ -63,7 +62,6 @@ async def get_current_user(
         email = raw_email.strip().lower() if raw_email else None
         name = decoded_token.get("name") or ""
         picture = decoded_token.get("picture", "")
-        groups = decoded_token.get("groups") or []
 
         if not email:
             raise HTTPException(
@@ -74,7 +72,7 @@ async def get_current_user(
                 ),
             )
 
-        roles = okta_verifier.roles_from_groups(groups)
+        roles = identity_provider.roles_from_claims(decoded_token)
 
         # The backstop that replaces the old hosted-domain check. Reachable
         # when the Okta app is assigned to an individual directly instead of
@@ -84,22 +82,11 @@ async def get_current_user(
             logger.warning(
                 "Rejecting %s: no role-conferring group in token groups %s",
                 email,
-                groups,
-            )
-            known = okta_verifier.mapped_group_names()
-            groups_hint = (
-                f" Access is granted through membership of: "
-                f"{', '.join(known)}."
-                if known
-                else ""
+                decoded_token.get("groups") or [],
             )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail=(
-                    "You are not a member of an Okta group that grants access "
-                    "to this application. Ask an administrator to add you."
-                    + groups_hint
-                ),
+                detail=identity_provider.rejection_detail(decoded_token),
             )
 
         user_doc = await user_service.create_or_sync_user(
@@ -117,14 +104,27 @@ async def get_current_user(
 
         return user_doc
 
-    except jwt.ExpiredSignatureError as exc:
-        logger.error("[get_current_user] Okta token expired.")
+    except identity_provider.IdentityUnavailable as exc:
+        # Not a 401: the frontend answers a 401 by signing in again, and the
+        # token was never judged, so an outage would become a login loop.
+        # The exception names the JWKS URL, so it stays in the log.
+        logger.error(
+            "[get_current_user] Identity provider unreachable: %s", exc
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "The sign-in service could not be reached. Try again shortly."
+            ),
+        ) from exc
+    except identity_provider.IdentityExpired as exc:
+        logger.error("[get_current_user] Identity token expired.")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication token has expired.",
         ) from exc
-    except jwt.PyJWTError as exc:
-        logger.error("[get_current_user] Invalid Okta token: %s", exc)
+    except identity_provider.InvalidIdentity as exc:
+        logger.error("[get_current_user] Invalid identity token: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=f"Invalid authentication token: {exc}",

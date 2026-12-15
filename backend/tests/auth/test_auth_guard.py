@@ -179,7 +179,29 @@ class TestGetCurrentUser:
             await get_current_user(token=token, user_service=mock_user_service)
 
         assert exc_info.value.status_code == 401
-        assert "expired" in exc_info.value.detail
+        assert exc_info.value.detail == "Authentication token has expired."
+
+    @pytest.mark.anyio
+    async def test_unreachable_key_set_returns_503_not_401(
+        self, jwks_endpoint, mint_token, mock_user_service
+    ):
+        """The frontend answers a 401 by signing in again.
+
+        A JWKS outage answered with a 401 sends every user round the login
+        loop for as long as it lasts. The response must not carry the JWKS
+        URL either: this path is reachable without credentials.
+        """
+        jwks_endpoint.behave("status_503")
+
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(
+                token=mint_token(),
+                user_service=mock_user_service,
+            )
+
+        assert exc_info.value.status_code == 503
+        assert "127.0.0.1" not in exc_info.value.detail
+        mock_user_service.create_or_sync_user.assert_not_called()
 
     @pytest.mark.anyio
     async def test_wrong_audience_returns_401(
