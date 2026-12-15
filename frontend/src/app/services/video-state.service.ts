@@ -120,7 +120,6 @@ export class VideoStateService {
               referenceVideo: null,
               referenceAudio: null,
               referenceImages: [],
-              omniDefaultMigrated: true,
             };
             if (needsMigration) {
               this.stampMigrated(parsed, loadedModel);
