@@ -112,8 +112,10 @@ class OmniRequestError(Exception):
 def _is_request_bug(error: Exception) -> bool:
     """True for a type or value error: the SDK failed to build the request.
 
-    An API answer carries a status code and a network failure is an OSError;
-    neither is a TypeError or ValueError (which includes pydantic's errors).
+    That is what the SDK raises before sending (for example a TypeError from
+    its create() or a pydantic validation error, which is a ValueError). Its
+    HTTP and response errors derive from GenAiError, and httpx's transport
+    errors from Exception, so none of them match.
     """
     return isinstance(error, (TypeError, ValueError))
 
@@ -912,25 +914,41 @@ def _process_video_in_background(
                                         )
                                     except Exception as e:
                                         last_err = e
-                                        worker_logger.warning(
-                                            f"Gemini Omni interactions API call attempt {attempt + 1} failed: {e}. Retrying..."
+                                        # A request the API rejected will be
+                                        # rejected again, and one the SDK
+                                        # could not build was never sent.
+                                        bug = continuation and _is_request_bug(
+                                            e
                                         )
-                                        if continuation and _is_request_bug(e):
+                                        gives_up = bug or (
+                                            continuation and _is_rejection(e)
+                                        )
+                                        retrying = (
+                                            not gives_up
+                                            and attempt < max_retries - 1
+                                        )
+                                        worker_logger.warning(
+                                            f"Gemini Omni interactions API call attempt {attempt + 1} failed: {e}."
+                                            + (
+                                                " Retrying..."
+                                                if retrying
+                                                else ""
+                                            )
+                                        )
+                                        if bug:
                                             raise OmniRequestError(
                                                 str(e)
                                             ) from e
-                                        # A request the API rejected will be
-                                        # rejected again.
-                                        if continuation and _is_rejection(e):
+                                        if gives_up:
                                             break
-                                        if attempt < max_retries - 1:
+                                        if retrying:
                                             await asyncio.sleep(2)
 
                                 raise last_err or Exception(
                                     "Failed to generate video after multiple attempts."
                                 )
 
-                            async def create_and_read(continuation: bool):
+                            async def create_and_pick(continuation: bool):
                                 interaction = await create_interaction(
                                     continuation
                                 )
@@ -963,27 +981,25 @@ def _process_video_in_background(
                                 video_part = _pick_omni_video_part(
                                     contents, worker_logger
                                 )
-                                raw_video_bytes = await asyncio.to_thread(
-                                    _read_omni_video_bytes,
-                                    video_part,
-                                    gcs_service,
-                                )
                                 return (
                                     interaction_id,
                                     thought_signature,
-                                    raw_video_bytes,
+                                    video_part,
                                 )
 
                             async def generate_single_omni_output(i: int):
                                 result = None
                                 if is_turn_2:
                                     try:
-                                        result = await create_and_read(True)
+                                        result = await create_and_pick(True)
                                     except Exception as e:
                                         # An edit must not fail where the
                                         # ordinary request would work, so the
                                         # take runs as one, whether the call
                                         # failed or came back with no video.
+                                        # Reading a video that came back is
+                                        # not part of it: that interaction
+                                        # already ran, so it is not run twice.
                                         # Nothing else shows that continuing
                                         # is broken.
                                         is_bug = isinstance(e, OmniRequestError)
@@ -1000,12 +1016,17 @@ def _process_video_in_background(
                                             f"error={sanitize_for_log(e)}"
                                         )
                                 if result is None:
-                                    result = await create_and_read(False)
+                                    result = await create_and_pick(False)
                                 (
                                     interaction_id,
                                     thought_signature,
-                                    raw_video_bytes,
+                                    video_part,
                                 ) = result
+                                raw_video_bytes = await asyncio.to_thread(
+                                    _read_omni_video_bytes,
+                                    video_part,
+                                    gcs_service,
+                                )
 
                                 # Write the video to scratch space, upload it
                                 # and make its thumbnail. Not under the working
