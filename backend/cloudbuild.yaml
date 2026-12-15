@@ -37,12 +37,26 @@ steps:
         '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO_NAME}/${_SERVICE_NAME}:$SHORT_SHA',
       ]
 
+  # Deploy guard: only the newest build of this trigger may deploy. Writes a
+  # decision that scripts/ci/deploy_gate.sh checks in the deploy step.
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'Deploy guard'
+    entrypoint: 'python3'
+    args: ['/workspace/scripts/ci/deploy_guard.py']
+    env:
+      - 'BUILD_ID=$BUILD_ID'
+      - 'LOCATION=$LOCATION'
+      - 'PROJECT_ID=$PROJECT_ID'
+      - 'SHORT_SHA=$SHORT_SHA'
+
   # Step 3: Deploy to Cloud Run using the gcloud CLI builder.
   # This command updates the service with the new image, creating a new revision.
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     id: 'Deploy'
-    entrypoint: gcloud
+    entrypoint: 'sh'
     args:
+      - '/workspace/scripts/ci/deploy_gate.sh' # Runs the rest only if the guard allowed it
+      - 'gcloud'
       - 'run'
       - 'deploy'
       - '${_SERVICE_NAME}'

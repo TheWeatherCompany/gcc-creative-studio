@@ -91,17 +91,32 @@ steps:
     waitFor: ['Inject Environment Variables']
     dir: frontend
 
+  # Deploy guard: only the newest build of this trigger may deploy. Writes a
+  # decision that scripts/ci/deploy_gate.sh checks in the deploy step.
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'Deploy guard'
+    entrypoint: 'python3'
+    args: ['/workspace/scripts/ci/deploy_guard.py']
+    env:
+      - 'BUILD_ID=$BUILD_ID'
+      - 'LOCATION=$LOCATION'
+      - 'PROJECT_ID=$PROJECT_ID'
+      - 'SHORT_SHA=$SHORT_SHA'
+    waitFor: ['Build Angular App']
+
   # 4. Deploy to Firebase Hosting
   - name: 'node:24-alpine' # Use the same version
     id: 'Deploy to Firebase Hosting'
-    entrypoint: 'npx'
+    entrypoint: 'sh'
     args:
+      - '/workspace/scripts/ci/deploy_gate.sh' # Runs the rest only if the guard allowed it
+      - 'npx'
       - 'firebase'
       - 'deploy'
       - '--project=${PROJECT_ID}'
       - '--only=hosting:${_FIREBASE_SITE_ID}'
       - '--non-interactive'
-    waitFor: ['Build Angular App']
+    waitFor: ['Deploy guard']
     dir: frontend
     env:
       - '_FIREBASE_SITE_ID=${_FIREBASE_SITE_ID}'
