@@ -870,6 +870,7 @@ def test_a_continuation_the_sdk_cannot_build_is_logged_as_an_error(
     assert [level for level, _ in logged] == [logging.ERROR]
     assert "parent_media_item=99 parent_take=0 take=0" in logged[0][1]
     assert OMNI_CONTINUATION_FALLBACK not in caplog.text
+    assert "Retrying..." not in caplog.text
 
 
 def test_a_continuation_that_returns_no_video_falls_back(caplog):
