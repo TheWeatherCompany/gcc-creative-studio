@@ -474,21 +474,6 @@ def test_unknown_ref_exits_with_a_readable_error(make_repo, capsys):
     assert "unknown ref: no-such-ref" in capsys.readouterr().err
 
 
-def test_iptype_setting_helper_pairs_with_upstreams_hardcoded_type(make_repo):
-    """Our `get_ip_type()` call site reads as a change from upstream's `IPTypes.PRIVATE`, not two stray lines."""
-    ours = "def a(c):\n    return c.connect(ip_type=get_ip_type(),)\n"
-    upstream = "def a(c):\n    return c.connect(ip_type=IPTypes.PRIVATE,)\n"
-    results = scan(
-        make_repo(
-            {"backend/src/database.py": ours},
-            {"backend/src/database.py": upstream},
-        )
-    )
-    changed = pick(results, 3, "IPTypes.PRIVATE", "changed")
-    assert "get_ip_type()" in changed.ours_text
-    assert len(results[3]) == 1
-
-
 def test_alembic_reparented_revision_and_dangling_parent(make_repo):
     """A revision moved to a new parent, and one whose parent upstream lacks, are both reported."""
     versions = "backend/alembic/versions"

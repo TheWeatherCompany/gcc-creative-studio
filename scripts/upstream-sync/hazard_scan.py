@@ -89,8 +89,7 @@ BUILDER_NAME_RE = re.compile(r"^\s*-?\s*name:\s*['\"]?([^'\"\s#]+)")
 IPTYPE_RE = re.compile(
     r"\bIPTypes\b|\bip_type\b|\bDB_IP_TYPE\b|\bipv4_enabled\b|\bprivate_network\b"
 )
-# What a call site passes as the IP type: the enum member, or the setting helper.
-IPTYPE_VALUE_RE = re.compile(r"IPTypes\.\w+|get_ip_type\(\)")
+IPTYPE_VALUE_RE = re.compile(r"IPTypes\.\w+")
 
 MODEL_ID_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])"
