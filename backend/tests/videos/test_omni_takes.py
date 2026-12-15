@@ -274,10 +274,11 @@ def _video_uri_of_parent(take):
     return f"gs://{config_service.GENMEDIA_BUCKET}/videos/99_{take}.mp4"
 
 
-def _parent_item(raw_data=None, model=None):
+def _parent_item(raw_data=None, model=None, duration_seconds=None):
     """A finished Omni video with two takes that a follow-up turn continues.
 
     raw_data defaults to what generation stores: one entry per take.
+    duration_seconds is the duration that was requested when it was made.
     """
     if raw_data is None:
         raw_data = {
@@ -297,6 +298,7 @@ def _parent_item(raw_data=None, model=None):
         gcs_uris=[_video_uri_of_parent(0), _video_uri_of_parent(1)],
         thumbnail_uris=[],
         raw_data=raw_data,
+        duration_seconds=duration_seconds,
     )
 
 
@@ -307,6 +309,143 @@ def _parent_video(call):
         base64.b64decode(model_output["content"][0]["data"]),
         thought["signature"],
     )
+
+
+OMNI_1_1 = GenerationModelEnum.GEMINI_OMNI_1_1_FLASH_PREVIEW
+OMNI_1_2 = GenerationModelEnum.GEMINI_OMNI_1_2_FLASH
+
+
+def _durations(create):
+    """The duration every Interactions call asked for."""
+    return [
+        call.kwargs["response_format"]["duration"]
+        for call in create.call_args_list
+    ]
+
+
+# Vertex refuses an edit whose duration differs from the video it edits.
+@pytest.mark.parametrize(
+    "model, parent_duration, requested",
+    [(OMNI_1_2, 15.0, 10), (OMNI_1_1, 4.0, 8)],
+    ids=["15s item on Omni 1.2", "4s item on Omni 1.1"],
+)
+def test_an_edit_takes_the_duration_of_its_parent(
+    model, parent_duration, requested, caplog
+):
+    with caplog.at_level(logging.INFO):
+        update, create = _run(
+            _dto(
+                2,
+                parent_media_item_id=99,
+                generation_model=model,
+                duration_seconds=requested,
+            ),
+            [VIDEO],
+            parent=_parent_item(model=model, duration_seconds=parent_duration),
+        )
+
+    expected = f"{int(parent_duration)}s"
+    assert [
+        "previous_interaction_id" in call.kwargs
+        for call in create.call_args_list
+    ] == [True, True]
+    assert _durations(create) == [expected, expected]
+    # The new item stores what it was made at, not what the request carried.
+    assert update["duration_seconds"] == int(parent_duration)
+    assert (
+        f"Edit of parent MediaItem 99: using its {expected} "
+        f"instead of the requested {requested}s"
+    ) in caplog.text
+
+
+def test_the_fallback_request_of_an_edit_takes_its_parents_duration():
+    update, create = _run(
+        _dto(
+            1,
+            parent_media_item_id=99,
+            generation_model=OMNI_1_2,
+            duration_seconds=10,
+        ),
+        [VIDEO],
+        parent=_parent_item(model=OMNI_1_2, duration_seconds=15.0),
+        continuation_error=_Rejected("rejected"),
+    )
+
+    # The refused continuation, then the ordinary request that replaces it.
+    assert [
+        "previous_interaction_id" in call.kwargs
+        for call in create.call_args_list
+    ] == [True, False]
+    assert _durations(create) == ["15s", "15s"]
+    assert update["duration_seconds"] == 15
+
+
+def test_an_edit_that_cannot_continue_still_takes_its_parents_duration():
+    # Another model's interaction cannot be continued, but the request is
+    # still an edit of that video.
+    update, create = _run(
+        _dto(
+            1,
+            parent_media_item_id=99,
+            generation_model=OMNI_1_2,
+            duration_seconds=10,
+        ),
+        [VIDEO],
+        parent=_parent_item(model=OMNI_1_1, duration_seconds=8.0),
+    )
+
+    assert "previous_interaction_id" not in create.call_args.kwargs
+    assert _durations(create) == ["8s"]
+    assert update["duration_seconds"] == 8
+
+
+# The parent's duration is not forced where it cannot be trusted or made.
+# logged is the level of the line about the parent, None for no such line.
+@pytest.mark.parametrize(
+    "parent_duration, model, request_kwargs, logged, text",
+    [
+        (None, OMNI_1_2, {}, logging.INFO, "has no stored duration"),
+        (15.0, OMNI_1_1, {}, logging.WARNING, "longer than the 10s"),
+        (15.0, OMNI_1_2, {"reference_video": None}, None, None),
+        (15.0, OMNI_1_2, {"parent_media_item_id": None}, None, None),
+    ],
+    ids=[
+        "no stored duration",
+        "longer than the model's longest",
+        "parent item without its video as the reference",
+        "no parent item",
+    ],
+)
+def test_the_request_keeps_its_duration_where_the_parents_cannot_be_used(
+    parent_duration, model, request_kwargs, logged, text, caplog
+):
+    request_kwargs = {"parent_media_item_id": 99, **request_kwargs}
+    with caplog.at_level(logging.INFO):
+        update, create = _run(
+            _dto(
+                1,
+                generation_model=model,
+                duration_seconds=7,
+                **request_kwargs,
+            ),
+            [VIDEO],
+            parent=_parent_item(model=model, duration_seconds=parent_duration),
+        )
+
+    assert update["status"] == JobStatusEnum.COMPLETED
+    assert _durations(create) == ["7s"]
+    assert "duration_seconds" not in update
+    about_parent = [
+        record
+        for record in caplog.records
+        if "Parent MediaItem 99" in record.getMessage()
+    ]
+    if logged is None:
+        assert not about_parent
+    else:
+        assert [record.levelno for record in about_parent] == [logged]
+        assert text in about_parent[0].getMessage()
+        assert "keeping the requested 7s" in about_parent[0].getMessage()
 
 
 def test_follow_up_turn_takes_each_continue_the_parent():

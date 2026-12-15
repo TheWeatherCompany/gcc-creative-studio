@@ -232,13 +232,37 @@ def test_validate_duration_seconds():
 
 OMNI_1_2 = GenerationModelEnum.GEMINI_OMNI_1_2_FLASH
 ASSET = {"id": 1, "type": "source_asset"}
+# What Edit with Omni sends: the picked take of the parent is the reference.
+PARENT_VIDEO = {"id": 1, "type": "media_item"}
 
 # Inputs that cap Omni 1.2 at 10s. A start frame is deliberately absent.
 CAPPING_INPUTS = {
     "reference image": {"reference_images": [ReferenceImageDto(asset_id=1)]},
     "reference video": {"reference_video": ASSET},
     "source video": {"source_video_asset_id": ASSET},
-    "parent media item": {"parent_media_item_id": 1},
+    # A parent item lifts no cap, but it does not lift one either: only the
+    # parent's own video as the reference video is the edit (see below).
+    "parent item with a reference image": {
+        "parent_media_item_id": 1,
+        "reference_video": PARENT_VIDEO,
+        "reference_images": [ReferenceImageDto(asset_id=1)],
+    },
+    "parent item with an end frame": {
+        "parent_media_item_id": 1,
+        "end_image_asset_id": ASSET,
+    },
+    "parent item with a source video": {
+        "parent_media_item_id": 1,
+        "source_video_asset_id": ASSET,
+    },
+    "reference video that is another media item": {
+        "parent_media_item_id": 1,
+        "reference_video": {"id": 2, "type": "media_item"},
+    },
+    "upload sharing the parent's id": {
+        "parent_media_item_id": 1,
+        "reference_video": {"id": 1, "type": "source_asset"},
+    },
     "end frame": {"end_image_asset_id": ASSET},
     "end frame role": {
         "source_media_items": [
@@ -307,6 +331,49 @@ def test_omni_1_2_caps_duration_at_10s_for_capping_inputs(inputs):
                 **inputs,
             )
         assert "Maximum supported duration: 10s" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "inputs",
+    [
+        {"parent_media_item_id": 1, "reference_video": PARENT_VIDEO},
+        # A stale parent (its video no longer attached) is no capping input.
+        {"parent_media_item_id": 1},
+    ],
+    ids=["edit of the parent", "parent item alone"],
+)
+def test_omni_1_2_parent_item_keeps_the_longest_duration(inputs):
+    dto = CreateVeoDto(
+        prompt="Test",
+        workspace_id=1,
+        generation_model=OMNI_1_2,
+        duration_seconds=15,
+        **inputs,
+    )
+    assert dto.duration_seconds == 15
+
+    with pytest.raises(ValidationError):
+        CreateVeoDto(
+            prompt="Test",
+            workspace_id=1,
+            generation_model=OMNI_1_2,
+            duration_seconds=16,
+            **inputs,
+        )
+
+
+def test_older_omni_edit_of_the_parent_stays_capped_at_10s():
+    kwargs = {
+        "prompt": "Test",
+        "workspace_id": 1,
+        "generation_model": GenerationModelEnum.GEMINI_OMNI_1_1_FLASH_PREVIEW,
+        "parent_media_item_id": 1,
+        "reference_video": PARENT_VIDEO,
+    }
+    assert CreateVeoDto(**kwargs, duration_seconds=10).duration_seconds == 10
+    with pytest.raises(ValidationError) as exc_info:
+        CreateVeoDto(**kwargs, duration_seconds=11)
+    assert "Maximum supported duration: 10s" in str(exc_info.value)
 
 
 @pytest.mark.parametrize(
