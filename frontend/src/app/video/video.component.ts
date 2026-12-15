@@ -69,7 +69,10 @@ import {
   ConcatenationInput,
   SearchService,
 } from '../services/search/search.service';
-import {VideoStateService} from '../services/video-state.service';
+import {
+  DEFAULT_OMNI_MODEL,
+  VideoStateService,
+} from '../services/video-state.service';
 import {WorkspaceStateService} from '../services/workspace/workspace-state.service';
 import {GalleryService} from '../gallery/gallery.service';
 
@@ -154,7 +157,7 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
 
   searchRequest: VeoRequest = {
     prompt: '',
-    generationModel: 'gemini-omni-1.1-flash-preview',
+    generationModel: DEFAULT_OMNI_MODEL,
     aspectRatio: '16:9',
     numberOfMedia: DEFAULT_OUTPUTS,
     style: null,
@@ -261,11 +264,10 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
     @Inject(PLATFORM_ID) private platformId: Object,
   ) {
     this.generationModels = MODEL_CONFIGS.filter(m => m.type === 'VIDEO');
-    this.searchRequest.generationModel = 'gemini-omni-1.1-flash-preview';
+    this.searchRequest.generationModel = DEFAULT_OMNI_MODEL;
     this.selectedGenerationModel =
-      this.generationModels.find(
-        m => m.value === 'gemini-omni-1.1-flash-preview',
-      )?.viewValue || this.generationModels[0].viewValue;
+      this.generationModels.find(m => m.value === DEFAULT_OMNI_MODEL)
+        ?.viewValue || this.generationModels[0].viewValue;
 
     this.isBrowser = isPlatformBrowser(this.platformId);
     this.activeVideoJobs$ = this.service.activeVideoJobs$.pipe(
@@ -983,7 +985,7 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
       !this.isConcatenateMode
     ) {
       const omniModel = this.generationModels.find(
-        m => m.value === 'gemini-omni-1.1-flash-preview',
+        m => m.value === DEFAULT_OMNI_MODEL,
       );
       if (omniModel) {
         this.selectModel(omniModel);
@@ -1288,7 +1290,7 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
 
       if (isVeo30) {
         const omniModel = this.generationModels.find(
-          m => m.value === 'gemini-omni-1.1-flash-preview',
+          m => m.value === DEFAULT_OMNI_MODEL,
         );
         if (omniModel) {
           this.selectModel(omniModel);
@@ -1812,9 +1814,7 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
     const itemModel = editWithOmniModel(event.mediaItem.model);
     const omniModel =
       this.generationModels.find(m => m.value === itemModel) ??
-      this.generationModels.find(
-        m => m.value === 'gemini-omni-1.1-flash-preview',
-      );
+      this.generationModels.find(m => m.value === DEFAULT_OMNI_MODEL);
     if (omniModel) {
       this.selectModel(omniModel);
     }

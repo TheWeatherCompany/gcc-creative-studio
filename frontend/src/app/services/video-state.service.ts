@@ -26,6 +26,9 @@ import {DEFAULT_OUTPUTS, MODEL_CONFIGS} from '../common/config/model-config';
 
 const STORAGE_KEY = 'video_state';
 
+export const DEFAULT_OMNI_MODEL = 'gemini-omni-1.2-flash';
+const OMNI_1_1_MODEL = 'gemini-omni-1.1-flash-preview';
+
 // Fork: exported so the feed's prompt bar can type the state it shares with
 // the video page.
 export interface VideoState {
@@ -48,6 +51,9 @@ export interface VideoState {
   referenceImagesType: 'ASSET' | 'STYLE';
   referenceVideo: ReferenceVideo | null;
   referenceAudio: ReferenceAudio | null;
+  // Set once a saved Omni 1.1 pick has been moved to the current default, so
+  // a later pick of 1.1 survives reloads.
+  omniDefaultMigrated?: boolean;
 }
 
 @Injectable({
@@ -63,7 +69,8 @@ export class VideoStateService {
       prompt: '',
       aspectRatio: '16:9',
       resolution: '1K',
-      model: 'gemini-omni-1.1-flash-preview',
+      model: DEFAULT_OMNI_MODEL,
+      omniDefaultMigrated: true,
       style: null,
       colorAndTone: null,
       lighting: null,
@@ -89,6 +96,10 @@ export class VideoStateService {
           const parsed = JSON.parse(saved);
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
             let loadedModel = parsed.model ?? this.initialState.model;
+            const needsMigration = parsed.omniDefaultMigrated !== true;
+            if (needsMigration && loadedModel === OMNI_1_1_MODEL) {
+              loadedModel = DEFAULT_OMNI_MODEL;
+            }
             let loadedNumMedia =
               parsed.numberOfMedia ?? this.initialState.numberOfMedia;
 
@@ -109,7 +120,11 @@ export class VideoStateService {
               referenceVideo: null,
               referenceAudio: null,
               referenceImages: [],
+              omniDefaultMigrated: true,
             };
+            if (needsMigration) {
+              this.stampMigrated(parsed, loadedModel);
+            }
           }
         }
       } catch (e) {
@@ -122,6 +137,18 @@ export class VideoStateService {
       this.state = new BehaviorSubject<VideoState>({...this.initialState});
     }
     this.state$ = this.state.asObservable();
+  }
+
+  // Stamp now so the pick is not migrated again if the page never saves.
+  private stampMigrated(parsed: object, model: string) {
+    try {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({...parsed, model, omniDefaultMigrated: true}),
+      );
+    } catch (e) {
+      console.error('Failed to save video state to localStorage', e);
+    }
   }
 
   updateState(newState: Partial<VideoState>) {
