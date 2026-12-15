@@ -646,6 +646,14 @@ def test_follow_up_turn_falls_back_to_an_ordinary_request(
     assert _video_uri_of_parent(1) in [
         part.get("uri") for part in ordinary.kwargs["input"]
     ]
+    # The log says "Retrying..." only for the attempts that are followed by one.
+    assert (
+        sum(
+            "API call attempt" in message and "Retrying..." in message
+            for message in caplog.messages
+        )
+        == attempts - 1
+    )
     assert update["status"] == JobStatusEnum.COMPLETED
     assert update["gcs_uris"] == [_video_uri(0)]
     # The take stores what the ordinary request returned.
@@ -904,3 +912,19 @@ def test_a_take_fails_when_the_continuation_and_the_ordinary_request_return_no_v
     assert update["error_message"] == (
         "The model returned no video: I can't edit that."
     )
+
+
+def test_a_continuation_whose_video_cannot_be_read_is_not_generated_again():
+    answer_uri = "gs://bucket/answers/take-0.mp4"
+
+    update, create = _run(
+        _dto(1, parent_media_item_id=99),
+        [VideoContent(uri=answer_uri, mime_type="video/mp4")],
+        parent=_parent_item(),
+    )
+
+    # The interaction ran and was paid for; only reading its video failed.
+    create.assert_called_once()
+    assert "previous_interaction_id" in create.call_args.kwargs
+    assert update["status"] == JobStatusEnum.FAILED
+    assert answer_uri in update["error_message"]
