@@ -27,8 +27,8 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[3]
 GUARD_ARG = "/workspace/scripts/ci/deploy_guard.sh"
-# deploy_guard.sh finds gcloud's bundled Python, which this image documents
-# (and which its Dockerfile asserts); it has no python3 on PATH.
+# deploy_guard.sh runs gcloud's bundled Python. This image's Dockerfile
+# asserts that interpreter's path and that no python3 is on PATH.
 GUARD_IMAGE = "gcr.io/google.com/cloudsdktool/cloud-sdk"
 GATE_ARG = "/workspace/scripts/ci/deploy_gate.sh"
 

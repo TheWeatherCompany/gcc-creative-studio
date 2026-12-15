@@ -14,6 +14,7 @@
 # limitations under the License.
 
 # Sourced by deploy_guard.sh and deploy_gate.sh so the guard writes its
-# decision where the gate reads it. /workspace persists between build steps.
-DEPLOY_GUARD_DECISION_FILE="${DEPLOY_GUARD_DECISION_FILE:-/workspace/.deploy-guard-decision}"
+# decision where the gate reads it. /workspace persists between build steps;
+# DEPLOY_GUARD_WORKSPACE only exists so tests can point it elsewhere.
+DEPLOY_GUARD_DECISION_FILE="${DEPLOY_GUARD_DECISION_FILE:-${DEPLOY_GUARD_WORKSPACE:-/workspace}/.deploy-guard-decision}"
 export DEPLOY_GUARD_DECISION_FILE

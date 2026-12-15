@@ -38,8 +38,8 @@ WORKER_TRIGGER = "trigger-worker"
 # project, so a guard that drops --region sees nothing. `builds list` fails
 # unless --filter is exactly STUB_FILTER, the same-trigger, newer-than-me
 # server filter that keeps the default --limit from hiding newer builds.
+# `gcloud info` names STUB_PYTHON as gcloud's bundled interpreter.
 STUB_GCLOUD = textwrap.dedent("""\
-    #!/usr/bin/env python3
     import json, os, sys
     args = sys.argv[1:]
     stub = os.environ["STUB_DIR"]
@@ -108,15 +108,24 @@ class GuardTestCase(unittest.TestCase):
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
         stub = bin_dir / "gcloud"
-        stub.write_text(STUB_GCLOUD)
+        stub.write_text(f"#!{sys.executable}\n{STUB_GCLOUD}")
         stub.chmod(0o755)
+        # The cloud-sdk image has no python3 on PATH; any python3 the guard
+        # finds by name here fails. Only the interpreter gcloud reports works.
+        self.write_script(bin_dir / "python3", "echo 'python3 from PATH' >&2\nexit 97")
+        self.bundled_ran = self.tmp / "bundled-python-ran"
+        bundled = self.tmp / "bundled" / "python3"
+        bundled.parent.mkdir()
+        self.write_script(
+            bundled, f"touch '{self.bundled_ran}'\nexec '{sys.executable}' \"$@\""
+        )
         self.decision_file = self.tmp / "decision"
         self.env = {
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
             "STUB_DIR": str(self.tmp),
             "STUB_REGION": REGION,
             "STUB_PROJECT": PROJECT,
-            "STUB_PYTHON": sys.executable,
+            "STUB_PYTHON": str(bundled),
             "LOCATION": REGION,
             "PROJECT_ID": PROJECT,
             "DEPLOY_GUARD_DECISION_FILE": str(self.decision_file),
@@ -124,6 +133,12 @@ class GuardTestCase(unittest.TestCase):
 
     def tearDown(self):
         self._tmp.cleanup()
+
+    @staticmethod
+    def write_script(path, body):
+        """Writes an executable sh script."""
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
 
     def run_guard(self, builds, me, **env):
         """Runs the guard as build `me` with `builds` in the project."""
@@ -138,6 +153,7 @@ class GuardTestCase(unittest.TestCase):
             "STUB_FILTER": list_filter(me_build),
             **env,
         }
+        run_env = {k: v for k, v in run_env.items() if v is not None}
         return subprocess.run(
             ["sh", str(GUARD)],
             env=run_env,
@@ -229,6 +245,33 @@ class DecisionTest(GuardTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.decision(), "deploy")
 
+    def test_guard_runs_with_gclouds_python(self):
+        """The guard runs on the interpreter `gcloud info` reports."""
+        builds = [build("me11111", "2026-12-15T10:00:00Z")]
+        result = self.run_guard(builds, "me11111")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.bundled_ran.exists())
+
+    def test_default_decision_path_reaches_the_gate(self):
+        """With no override, the gate reads what the guard wrote."""
+        builds = [build("me11111", "2026-12-15T10:00:00Z")]
+        workspace = {
+            "DEPLOY_GUARD_DECISION_FILE": None,
+            "DEPLOY_GUARD_WORKSPACE": str(self.tmp),
+        }
+        result = self.run_guard(builds, "me11111", **workspace)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deployed = self.tmp / "deployed"
+        gate = subprocess.run(
+            ["sh", str(GATE), "touch", str(deployed)],
+            env={"PATH": os.environ["PATH"], "DEPLOY_GUARD_WORKSPACE": str(self.tmp)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(gate.returncode, 0, gate.stderr)
+        self.assertTrue(deployed.exists())
+
     def test_build_without_trigger_deploys(self):
         """A manual `gcloud builds submit` has no trigger to order against."""
         builds = [build("manual1", "2026-12-15T10:00:00Z", trigger=None)]
@@ -268,6 +311,13 @@ class RefusalTest(GuardTestCase):
                 self.assert_refused(
                     self.run_guard(self.BUILDS, "me00000", STUB_FAIL=fail)
                 )
+
+    def test_own_unparseable_create_time_refuses(self):
+        """This build's createTime can't be read: refuse before listing."""
+        builds = [build("me00000", "15 Dec 2026 10:00")]
+        result = self.run_guard(builds, "me00000")
+        self.assert_refused(result)
+        self.assertIn("unparseable createTime", result.stderr)
 
     def test_unparseable_create_time_refuses(self):
         """A listed build the guard can't order fails the step."""
