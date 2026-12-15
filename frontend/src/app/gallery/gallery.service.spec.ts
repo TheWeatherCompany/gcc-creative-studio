@@ -299,6 +299,34 @@ describe('GalleryService list mapping folderId', () => {
   });
 });
 
+describe('GalleryService video duration', () => {
+  // The Video page locks an Edit with Omni request to the duration the
+  // lightbox item carries, and the lightbox item comes through here.
+  it('keeps the durationSeconds the backend sends', () => {
+    TestBed.configureTestingModule({
+      providers: [
+        GalleryService,
+        provideHttpClient(),
+        provideHttpClientTesting(),
+        {
+          provide: WorkspaceStateService,
+          useValue: {
+            activeWorkspaceId$: of(1),
+            getActiveWorkspaceId: () => 1,
+          },
+        },
+      ],
+    });
+    const item = TestBed.inject(GalleryService).mapUnifiedItem({
+      id: 1,
+      itemType: 'media_item',
+      durationSeconds: 15,
+    });
+
+    expect(item.durationSeconds).toBe(15);
+  });
+});
+
 describe('GalleryService bulk copy and move', () => {
   let service: GalleryService;
   let httpMock: HttpTestingController;
