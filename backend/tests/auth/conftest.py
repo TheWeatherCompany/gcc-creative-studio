@@ -16,11 +16,14 @@
 These fixtures mint genuine RS256 tokens and stub only the network fetch of
 the JWKS document. Everything downstream of that (signature verification,
 iss/aud/exp checks) is the real implementation, so a test failure means the
-verifier is wrong rather than that a mock drifted.
+verifier is wrong rather than that a mock drifted. Tests that classify fetch
+failures use jwks_endpoint instead, which keeps the real fetch and points it
+at a local server.
 """
 
 import json
 import socket
+import struct
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -174,12 +177,23 @@ class _JwksHandler(BaseHTTPRequestHandler):
         else:
             body = json.dumps(self.server.jwks_document).encode()
 
+        if behaviour == "reset":
+            body, length = b'{"keys": [', 4096
+
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(length or len(body)))
         self.end_headers()
         self.wfile.write(body)
         self.close_connection = True
+
+        if behaviour == "reset":
+            # Linger 0 makes close() send RST rather than FIN, so the client
+            # reading the body gets ConnectionResetError, not a short read.
+            self.connection.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+            )
+            self.connection.close()
 
     def log_message(self, format, *args):  # pylint: disable=redefined-builtin
         """Keeps request lines out of the test output."""
@@ -194,8 +208,11 @@ class _JwksEndpoint:
         self._server.behaviour = "serve"
         self.port = self._server.server_port
         self.uri = f"http://127.0.0.1:{self.port}/v1/keys"
+        # A short poll keeps shutdown() from adding half a second per test.
         self._thread = threading.Thread(
-            target=self._server.serve_forever, daemon=True
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
         )
         self._thread.start()
         self._stopped = False

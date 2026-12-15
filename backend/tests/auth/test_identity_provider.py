@@ -37,6 +37,7 @@ class TestVerifyClassification:
             "status_503",
             "refused",
             "drop",
+            "reset",
             "truncated",
             "not_json",
             "no_keys",
@@ -48,8 +49,8 @@ class TestVerifyClassification:
         """None of these says anything about the token.
 
         A 5xx and a refused connection arrive wrapped by PyJWT; a dropped
-        connection, a truncated body, an HTML page and an empty key set do
-        not, and each would otherwise surface as a 401 or a 500.
+        or reset connection, a truncated body, an HTML page and an empty key
+        set do not, and each would otherwise surface as a 401 or a 500.
         """
         jwks_endpoint.behave(behaviour)
 

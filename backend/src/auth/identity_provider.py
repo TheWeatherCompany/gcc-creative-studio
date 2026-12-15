@@ -109,11 +109,9 @@ def rejection_detail(
     Okta text names the groups that would grant access, which come from
     configuration.
     """
-    known = okta_verifier.mapped_group_names()
+    known = ", ".join(okta_verifier.mapped_group_names())
     groups_hint = (
-        f" Access is granted through membership of: {', '.join(known)}."
-        if known
-        else ""
+        f" Access is granted through membership of: {known}." if known else ""
     )
     return (
         "You are not a member of an Okta group that grants access to this "

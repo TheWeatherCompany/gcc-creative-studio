@@ -211,7 +211,11 @@ class TestCreateOrSyncUser:
 
         stored = mock_user_repo.create.call_args[0][0]["roles"]
         assert stored == ["admin", "user"]
-        assert all(type(role) is str for role in stored)
+        # isinstance would pass: a str-mixin enum member is a str.
+        assert all(
+            type(role) is str  # pylint: disable=unidiomatic-typecheck
+            for role in stored
+        )
 
     @pytest.mark.anyio
     async def test_a_soft_deleted_user_is_refused_without_a_create(
@@ -227,8 +231,9 @@ class TestCreateOrSyncUser:
             update={"deleted_at": datetime.datetime.now(datetime.UTC)}
         )
 
-        async def get_by_email(_email, include_deleted=False):
-            return deleted if include_deleted else None
+        async def get_by_email(email, include_deleted=False):
+            found = email == deleted.email
+            return deleted if found and include_deleted else None
 
         mock_user_repo.get_by_email.side_effect = get_by_email
 
