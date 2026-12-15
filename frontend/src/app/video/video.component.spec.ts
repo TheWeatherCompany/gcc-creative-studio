@@ -61,9 +61,14 @@ describe('VideoComponent', () => {
   let component: VideoComponent;
   let fixture: ComponentFixture<VideoComponent>;
   let startVeoGeneration: jasmine.Spy;
+  // Reads an item with no duration unless a test says otherwise.
+  let getVeoMediaItem: jasmine.Spy;
 
   beforeEach(async () => {
     localStorage.removeItem('video_state');
+    getVeoMediaItem = jasmine
+      .createSpy('getVeoMediaItem')
+      .and.returnValue(of({}));
     startVeoGeneration = jasmine
       .createSpy('startVeoGeneration')
       .and.returnValue(of({}));
@@ -101,6 +106,7 @@ describe('VideoComponent', () => {
             trackVideoJob: jasmine.createSpy('trackVideoJob'),
             restoreActiveVideoJobs: jasmine.createSpy('restoreActiveVideoJobs'),
             startVeoGeneration,
+            getVeoMediaItem,
           },
         },
         {
@@ -731,6 +737,222 @@ describe('VideoComponent', () => {
       expect(sentRequest().generationModel).toBe(omni12.value);
       expect(sentRequest().parentMediaItemId).toBe(5);
       expect(sentRequest().durationSeconds).toBe(10);
+    });
+
+    // Vertex refuses an edit that differs in length from the video it edits,
+    // so the page shows and sends the parent's length, whichever way it got
+    // there: the lightbox here has the item, the feed and the detail page
+    // only name it.
+    describe('the duration of an edit', () => {
+      const parent = (seconds: number, model = omni12.value, id = 5) =>
+        ({
+          id,
+          model,
+          durationSeconds: seconds,
+          presignedThumbnailUrls: ['t'],
+        }) as never;
+      const remix = (model = omni12.value) =>
+        (
+          component as unknown as {applyRemixState(state: unknown): void}
+        ).applyRemixState({
+          generationModel: model,
+          isOmniMode: true,
+          parentMediaItemId: 5,
+          parentMediaIndex: 0,
+          referenceVideo: {id: 5, type: 'media_item', index: 0},
+        });
+      const locked = () => {
+        fixture.detectChanges();
+        return fixture.nativeElement.querySelector('app-flow-prompt-box')
+          .lockedDuration;
+      };
+
+      it('should show and send the length of the item the lightbox hands over', () => {
+        component.handleEditWithOmni({mediaItem: parent(15), selectedIndex: 0});
+
+        expect(getVeoMediaItem).not.toHaveBeenCalled();
+        expect(component.searchRequest.durationSeconds).toBe(15);
+        expect(locked()).toBe(15);
+        // Nothing the page does can move it while the edit lasts.
+        component.onDurationChanged(8);
+        submit();
+        expect(sentRequest().parentMediaItemId).toBe(5);
+        expect(sentRequest().durationSeconds).toBe(15);
+      });
+
+      it('should lock a 4s item on 1.1 at 4s whatever was picked', () => {
+        component.onDurationChanged(8);
+        component.handleEditWithOmni({
+          mediaItem: parent(4, omni11.value),
+          selectedIndex: 0,
+        });
+
+        expect(locked()).toBe(4);
+        submit();
+        expect(sentRequest().durationSeconds).toBe(4);
+      });
+
+      it('should read the item when the lightbox hands over one with no duration', () => {
+        getVeoMediaItem.and.returnValue(of({durationSeconds: 12}));
+
+        component.handleEditWithOmni({
+          mediaItem: {id: 5, model: omni12.value} as never,
+          selectedIndex: 0,
+        });
+
+        expect(getVeoMediaItem).toHaveBeenCalledOnceWith(5);
+        expect(locked()).toBe(12);
+      });
+
+      // The feed and the detail page navigate with no duration.
+      describe('read from the item when only its ID is known', () => {
+        let answer: Subject<{durationSeconds?: number}>;
+        beforeEach(() => {
+          answer = new Subject();
+          getVeoMediaItem.and.returnValue(answer);
+          component.onDurationChanged(8);
+        });
+
+        it('should not hold Generate back, then show and send the length when it arrives', () => {
+          remix();
+          expect(getVeoMediaItem).toHaveBeenCalledOnceWith(5);
+          expect(locked()).toBeNull();
+          submit();
+          expect(sentRequest().parentMediaItemId).toBe(5);
+          expect(sentRequest().durationSeconds).toBe(8);
+
+          answer.next({durationSeconds: 15});
+
+          expect(locked()).toBe(15);
+          expect(component.searchRequest.durationSeconds).toBe(15);
+          submit();
+          expect(sentRequest().durationSeconds).toBe(15);
+          expect(
+            TestBed.inject(VideoStateService).updateState,
+          ).toHaveBeenCalledWith(
+            jasmine.objectContaining({durationSeconds: 15}),
+          );
+        });
+
+        it('should apply over the pick restored from the saved state', () => {
+          const saved = {
+            ...new VideoStateService().getState(),
+            model: omni12.value,
+            durationSeconds: 6,
+          };
+          (
+            TestBed.inject(VideoStateService) as {getState: () => unknown}
+          ).getState = () => saved;
+          (component as unknown as {restoreState(): void}).restoreState();
+          remix();
+
+          answer.next({durationSeconds: 12});
+
+          expect(component.searchRequest.durationSeconds).toBe(12);
+          expect(locked()).toBe(12);
+        });
+
+        it('should be dropped when the edit ended before it arrived', () => {
+          remix();
+          component.clearReferenceVideo(new Event('click'));
+
+          answer.next({durationSeconds: 15});
+
+          expect(locked()).toBeNull();
+          expect(component.searchRequest.durationSeconds).toBe(8);
+          component.referenceVideo = {
+            id: 5,
+            type: 'media_item',
+            previewUrl: '',
+            index: 0,
+          };
+          component.currentMode = 'Ingredients to Video';
+          submit();
+          expect(sentRequest().parentMediaItemId).toBeUndefined();
+          expect(sentRequest().durationSeconds).toBe(8);
+        });
+
+        it('should be dropped when another item is being edited by then', () => {
+          remix();
+          component.handleEditWithOmni({
+            mediaItem: parent(6, omni12.value, 9),
+            selectedIndex: 0,
+          });
+
+          answer.next({durationSeconds: 15});
+
+          expect(locked()).toBe(6);
+          expect(component.searchRequest.durationSeconds).toBe(6);
+        });
+      });
+
+      it('should leave the edit unlocked when the read fails or has no duration', () => {
+        getVeoMediaItem.and.returnValue(throwError(() => new Error('down')));
+        remix();
+        expect(locked()).toBeNull();
+
+        getVeoMediaItem.and.returnValue(of({durationSeconds: null}));
+        remix();
+        expect(locked()).toBeNull();
+        submit();
+        expect(sentRequest().parentMediaItemId).toBe(5);
+      });
+
+      it('should not lock a length the model does not offer', () => {
+        component.handleEditWithOmni({mediaItem: parent(5), selectedIndex: 0});
+        expect(locked()).withContext('5s on 1.2').toBeNull();
+
+        component.handleEditWithOmni({
+          mediaItem: parent(15, omni11.value),
+          selectedIndex: 0,
+        });
+        expect(locked()).withContext('15s on 1.1').toBeNull();
+        expect(component.searchRequest.durationSeconds).toBe(10);
+      });
+
+      it('should unlock when a reference image ends the edit, and the ordinary cap applies', () => {
+        component.handleEditWithOmni({mediaItem: parent(15), selectedIndex: 0});
+        expect(locked()).toBe(15);
+
+        capped[0][1]();
+
+        expect(locked()).toBeNull();
+        expect(component.searchRequest.durationSeconds).toBe(10);
+        submit();
+        expect(sentRequest().parentMediaItemId).toBeUndefined();
+        expect(sentRequest().durationSeconds).toBe(10);
+      });
+
+      it('should unlock when the reference video is removed, and offer every length again', () => {
+        component.handleEditWithOmni({mediaItem: parent(15), selectedIndex: 0});
+
+        component.clearReferenceVideo(new Event('click'));
+        component.onDurationChanged(6);
+
+        expect(locked()).toBeNull();
+        submit();
+        expect(sentRequest().durationSeconds).toBe(6);
+      });
+
+      it('should read the item again for the next edit, not keep the last one', () => {
+        component.handleEditWithOmni({mediaItem: parent(15), selectedIndex: 0});
+        getVeoMediaItem.and.returnValue(of({durationSeconds: 8}));
+
+        remix();
+
+        expect(getVeoMediaItem).toHaveBeenCalledOnceWith(5);
+        expect(locked()).toBe(8);
+      });
+
+      it('should not carry a length over to the next edit of an item with none', () => {
+        component.handleEditWithOmni({mediaItem: parent(15), selectedIndex: 0});
+        component.handleEditWithOmni({
+          mediaItem: {id: 9, model: omni12.value} as never,
+          selectedIndex: 0,
+        });
+
+        expect(locked()).toBeNull();
+      });
     });
 
     // The backend continues a parent that comes with a request, so it must

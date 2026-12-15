@@ -399,6 +399,7 @@ export class GalleryService implements OnDestroy {
       seed: item.seed || metadata.seed,
       numMedia: item.numMedia || metadata.numMedia || metadata.num_media,
       duration: item.duration || metadata.duration,
+      durationSeconds: item.durationSeconds,
       resolution: item.resolution || metadata.resolution,
       googleSearch:
         item.googleSearch ?? metadata.googleSearch ?? metadata.google_search,

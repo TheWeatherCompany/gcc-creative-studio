@@ -301,6 +301,16 @@ describe('FlowPromptBoxComponent', () => {
       });
     }
 
+    // Edit with Omni keeps the length of the video it edits.
+    it('should offer only the locked duration, whatever the inputs', () => {
+      component.lockedDuration = 15;
+      component.hasReferenceInputs = true;
+      expect(component.getSelectedModelDurations()).toEqual([15]);
+
+      component.lockedDuration = null;
+      expect(component.getSelectedModelDurations()).toEqual([4, 6, 8, 10]);
+    });
+
     it('should keep the cap when a resolution above 1K collapses the list', () => {
       component.selectedResolution.set('2K');
       component.hasReferenceInputs = true;

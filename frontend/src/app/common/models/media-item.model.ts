@@ -77,6 +77,8 @@ export interface MediaItem {
   // Video specific
   aspect?: string; // Note: 'aspect' is used for video, 'aspectRatio' for image
   duration?: number;
+  /** The duration that was requested when the video was made. */
+  durationSeconds?: number;
   referenceImage?: string;
   lastReferenceImage?: string;
   enhancedPromptUsed?: boolean;
