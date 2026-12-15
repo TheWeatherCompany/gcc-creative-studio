@@ -51,8 +51,8 @@ export interface VideoState {
   referenceImagesType: 'ASSET' | 'STYLE';
   referenceVideo: ReferenceVideo | null;
   referenceAudio: ReferenceAudio | null;
-  // Set once a saved Omni 1.1 pick has been moved to the current default, so
-  // a later pick of 1.1 survives reloads.
+  // The one-time move off Omni 1.1 has run, or was never needed (a new user,
+  // or a saved state on another model). A later pick of 1.1 survives reloads.
   omniDefaultMigrated?: boolean;
 }
 
