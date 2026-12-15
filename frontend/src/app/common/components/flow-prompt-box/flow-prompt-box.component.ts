@@ -191,6 +191,11 @@ export class FlowPromptBoxComponent implements OnInit, OnDestroy {
   @Input() hasReferenceInputs = false;
   @Input() hasSourceVideoInput = false;
   @Input() hasEndFrameInput = false;
+  /**
+   * Set while the request must take this duration (Edit with Omni keeps the
+   * length of the video it edits). It becomes the only option.
+   */
+  @Input() lockedDuration: number | null = null;
   /** null means "use the model's default" rather than a chosen value. */
   @Input() temperature: number | null = null;
 
@@ -566,6 +571,7 @@ export class FlowPromptBoxComponent implements OnInit, OnDestroy {
   }
 
   getSelectedModelDurations(model?: any): number[] {
+    if (this.lockedDuration !== null) return [this.lockedDuration];
     const activeModel = model || this.getSelectedModelObject();
     const durations = durationsFor(activeModel, {
       hasReferences: this.hasReferenceInputs,

@@ -20,6 +20,7 @@ import {
   Component,
   HostListener,
   Inject,
+  OnDestroy,
   OnInit,
   PLATFORM_ID,
   signal,
@@ -31,7 +32,7 @@ import {MatSnackBar} from '@angular/material/snack-bar';
 import {DomSanitizer, SafeResourceUrl} from '@angular/platform-browser';
 import {Router} from '@angular/router';
 import {isPlatformBrowser} from '@angular/common';
-import {finalize, map, Observable} from 'rxjs';
+import {finalize, map, Observable, Subscription} from 'rxjs';
 import {AssetTypeEnum} from '../admin/source-assets-management/source-asset.model';
 import {ImageCropperDialogComponent} from '../common/components/image-cropper-dialog/image-cropper-dialog.component';
 import {ConfirmationDialogComponent} from '../common/components/confirmation-dialog/confirmation-dialog.component';
@@ -89,7 +90,7 @@ import {
   styleUrl: './video.component.scss',
   standalone: false,
 })
-export class VideoComponent implements OnInit, AfterViewInit {
+export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
   // Emits the list of the user's in-flight and finished video jobs. Multiple
   // generations can run at once, each rendered as its own card.
   activeVideoJobs$: Observable<MediaItem[]>;
@@ -129,6 +130,9 @@ export class VideoComponent implements OnInit, AfterViewInit {
   referenceAudio: ReferenceAudio | null = null;
   parentMediaItemId: number | null = null;
   parentMediaIndex = 0;
+  /** The parent item's duration, once known. An edit takes it. */
+  private parentDurationSeconds: number | null = null;
+  private parentDurationLookup: Subscription | null = null;
   currentMode = 'Text to Video';
   modes = [
     {value: 'Text to Video', icon: 'description', label: 'Text to Video'},
@@ -314,6 +318,10 @@ export class VideoComponent implements OnInit, AfterViewInit {
 
     // Load persisted prompt
     this.searchRequest.prompt = this.service.videoPrompt;
+  }
+
+  ngOnDestroy(): void {
+    this.forgetParentDuration();
   }
 
   ngOnInit(): void {
@@ -601,6 +609,55 @@ export class VideoComponent implements OnInit, AfterViewInit {
   private clearParentItem(): void {
     this.parentMediaItemId = null;
     this.parentMediaIndex = 0;
+    this.forgetParentDuration();
+  }
+
+  private forgetParentDuration(): void {
+    this.parentDurationSeconds = null;
+    this.parentDurationLookup?.unsubscribe();
+    this.parentDurationLookup = null;
+  }
+
+  /**
+   * The duration an Edit with Omni request must take: Vertex refuses an edit
+   * that differs in length from the video it edits. Null (no lock) unless the
+   * parent's duration is known and the selected model offers it.
+   */
+  get editDuration(): number | null {
+    if (!this.hasParentItem || this.parentDurationSeconds === null) {
+      return null;
+    }
+    const offered = durationsFor(this.currentModelConfig());
+    return offered.includes(this.parentDurationSeconds)
+      ? this.parentDurationSeconds
+      : null;
+  }
+
+  /**
+   * Reads the parent item's duration unless it is already known. The feed and
+   * the detail page navigate here without it. A failure, or an item with no
+   * duration, leaves the edit unlocked: the backend takes the parent's
+   * duration either way. Ending the edit or moving to another item cancels
+   * the read (forgetParentDuration), so a late answer never applies.
+   */
+  private lookUpParentDuration(): void {
+    const parentId = this.parentMediaItemId;
+    if (parentId === null || this.parentDurationSeconds !== null) return;
+    this.parentDurationLookup?.unsubscribe();
+    this.parentDurationLookup = this.service
+      .getVeoMediaItem(parentId)
+      .subscribe({
+        next: item => {
+          this.setParentDuration(item.durationSeconds);
+          this.saveState();
+        },
+        error: () => {},
+      });
+  }
+
+  private setParentDuration(seconds: number | null | undefined): void {
+    const whole = Math.round(seconds ?? 0);
+    this.parentDurationSeconds = whole >= 1 ? whole : null;
   }
 
   get hasSourceVideoInput(): boolean {
@@ -631,6 +688,12 @@ export class VideoComponent implements OnInit, AfterViewInit {
   private applyDurationLimit(): void {
     const config = this.currentModelConfig();
     if (!config) return;
+    // An edit is as long as the video it edits, whatever the limits say.
+    const locked = this.editDuration;
+    if (locked !== null) {
+      this.searchRequest.durationSeconds = locked;
+      return;
+    }
     const allowed = durationsFor(config, {
       hasReferences: this.hasReferenceInputs,
       hasSourceVideo: this.hasSourceVideoInput,
@@ -1684,6 +1747,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
       if (remixState.parentMediaItemId !== undefined) {
         this.parentMediaItemId = remixState.parentMediaItemId;
         this.parentMediaIndex = remixState.parentMediaIndex ?? 0;
+        this.forgetParentDuration();
       }
     }
 
@@ -1724,6 +1788,8 @@ export class VideoComponent implements OnInit, AfterViewInit {
       if (modelOption) this.selectModel(modelOption);
     }
 
+    this.lookUpParentDuration();
+
     // References restored from before keep this edit from continuing.
     if (
       remixState.isOmniMode &&
@@ -1738,6 +1804,8 @@ export class VideoComponent implements OnInit, AfterViewInit {
   handleEditWithOmni(event: {mediaItem: MediaItem; selectedIndex: number}) {
     this.parentMediaItemId = event.mediaItem.id;
     this.parentMediaIndex = event.selectedIndex;
+    this.forgetParentDuration();
+    this.setParentDuration(event.mediaItem.durationSeconds);
     this.currentMode = 'Ingredients to Video';
     this.selectedMode.set('Ingredients to Video');
 
@@ -1761,6 +1829,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
     };
 
     this.saveState();
+    this.lookUpParentDuration();
 
     this.notifyEditState();
   }
