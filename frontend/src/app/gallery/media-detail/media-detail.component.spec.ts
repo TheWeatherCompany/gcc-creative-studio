@@ -15,7 +15,7 @@
  */
 
 import {ComponentFixture, TestBed} from '@angular/core/testing';
-import {provideRouter} from '@angular/router';
+import {provideRouter, Router} from '@angular/router';
 import {provideHttpClient} from '@angular/common/http';
 import {provideHttpClientTesting} from '@angular/common/http/testing';
 import {MatSnackBarModule} from '@angular/material/snack-bar';
@@ -78,5 +78,32 @@ describe('MediaDetailComponent', () => {
 
   it('should create', () => {
     expect(component).toBeTruthy();
+  });
+
+  it('should open Edit with Omni on the take and model of the item', () => {
+    const navigate = spyOn(TestBed.inject(Router), 'navigate').and.resolveTo(
+      true,
+    );
+    component.mediaItem = {
+      id: 7,
+      itemType: 'media_item',
+      mimeType: 'video/mp4',
+      model: 'gemini-omni-1.2-flash',
+    } as unknown as MediaDetailComponent['mediaItem'];
+
+    component.handleEditWithOmni({
+      mediaItem: component.mediaItem,
+      selectedIndex: 1,
+    });
+
+    const state = navigate.calls.mostRecent().args[1]!.state!;
+    expect(state['remixState']).toEqual(
+      jasmine.objectContaining({
+        parentMediaItemId: 7,
+        parentMediaIndex: 1,
+        generationModel: 'gemini-omni-1.2-flash',
+        isOmniMode: true,
+      }),
+    );
   });
 });

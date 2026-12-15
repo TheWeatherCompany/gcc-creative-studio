@@ -17,6 +17,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
+from google.genai import types
+from pydantic import ValidationError
 
 from src.common.base_dto import AspectRatioEnum, GenerationModelEnum
 from src.common.schema.media_item_model import (
@@ -642,20 +644,27 @@ def test_process_image_in_background_sync(
 @patch("src.common.media_utils.generate_image_thumbnail_from_gcs")
 @patch("src.database.WorkerDatabase")
 @patch("src.images.imagen_service.GenAIModelSetup.init")
+@pytest.mark.parametrize(
+    "model",
+    [
+        GenerationModelEnum.GEMINI_3_PRO_IMAGE_PREVIEW,
+        # Left out of is_gemini_image_model it would go to Imagen instead.
+        GenerationModelEnum.GEMINI_NANO_BANANA_2_1,
+        GenerationModelEnum.GEMINI_NANO_BANANA_3,
+    ],
+)
 def test_process_image_in_background_sync_gemini_model(
     mock_genai_init,
     mock_worker_db_class,
     mock_thumb_mu,
     mock_thumb_is,
+    model,
     sample_create_imagen_dto,
     sample_user,
 ):
     _ = (mock_thumb_mu, mock_thumb_is)
-    from src.common.base_dto import GenerationModelEnum
 
-    sample_create_imagen_dto.generation_model = (
-        GenerationModelEnum.GEMINI_3_PRO_IMAGE_PREVIEW
-    )
+    sample_create_imagen_dto.generation_model = model
     sample_create_imagen_dto.google_search = False
     sample_create_imagen_dto.resolution = "1024x1024"
 
@@ -1477,3 +1486,156 @@ def test_gemini_generate_image_forwards_temperature_image_to_image():
     # genuinely on the image-to-image branch and not just text-to-image.
     parts = call.kwargs["contents"][0].parts
     assert any(getattr(p, "file_data", None) is not None for p in parts)
+
+
+def _image_part(data: bytes, thought: bool | None = None) -> types.Part:
+    return types.Part(
+        inline_data=types.Blob(data=data, mime_type="image/png"),
+        thought=thought,
+    )
+
+
+def _generate_from_parts(parts, mock_gcs_service):
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = (
+        types.GenerateContentResponse(
+            candidates=[types.Candidate(content=types.Content(parts=parts))]
+        )
+    )
+    mock_gcs_service.store_to_gcs.return_value = "gs://bucket/out.png"
+    return gemini_generate_image(
+        gcs_service=mock_gcs_service,
+        vertexai_client=mock_client,
+        prompt="A cat",
+        model=GenerationModelEnum.GEMINI_NANO_BANANA_3,
+        bucket_name="bucket",
+    )
+
+
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        # A thinking model sends its draft before the final image.
+        (
+            [_image_part(b"draft", thought=True), _image_part(b"final")],
+            b"final",
+        ),
+        (
+            [_image_part(b"final"), _image_part(b"draft", thought=True)],
+            b"final",
+        ),
+        # With several finished images the last one wins, as upstream's does.
+        ([_image_part(b"first"), _image_part(b"last")], b"last"),
+        # An image part with no bytes is not an image.
+        ([_image_part(b"final"), _image_part(b"")], b"final"),
+    ],
+    ids=["draft-first", "draft-last", "last-wins", "empty-ignored"],
+)
+def test_gemini_generate_image_picks_the_final_image(
+    parts, expected, mock_gcs_service
+):
+    """Thought images and empty parts are never stored as the result."""
+    image_obj, _ = _generate_from_parts(parts, mock_gcs_service)
+
+    assert image_obj.image.gcs_uri == "gs://bucket/out.png"
+    assert (
+        mock_gcs_service.store_to_gcs.call_args.kwargs["contents"] == expected
+    )
+
+
+def test_gemini_generate_image_returns_none_without_candidates(
+    mock_gcs_service,
+):
+    """Vertex can answer with candidates unset; that is no image, not a crash."""
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = (
+        types.GenerateContentResponse(candidates=None)
+    )
+
+    result = gemini_generate_image(
+        gcs_service=mock_gcs_service,
+        vertexai_client=mock_client,
+        prompt="A cat",
+        model=GenerationModelEnum.GEMINI_NANO_BANANA_3,
+        bucket_name="bucket",
+    )
+
+    assert result == (None, None)
+    mock_gcs_service.store_to_gcs.assert_not_called()
+
+
+def test_gemini_generate_image_returns_none_when_only_thought_images(
+    mock_gcs_service,
+):
+    """If every image is a thought there is no result to store."""
+    result = _generate_from_parts(
+        [_image_part(b"draft", thought=True)], mock_gcs_service
+    )
+
+    assert result == (None, None)
+    mock_gcs_service.store_to_gcs.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        (GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE, 0.2),
+        # The API errors on temperature for this model, and old clients and
+        # persisted UI state still send one.
+        (GenerationModelEnum.GEMINI_NANO_BANANA_2_1, None),
+        (GenerationModelEnum.GEMINI_NANO_BANANA_3, None),
+    ],
+)
+def test_gemini_generate_image_temperature_depends_on_model(model, expected):
+    """Nano Banana 2 gets the temperature; 2.1 and 3 never do."""
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = MagicMock(candidates=[])
+
+    gemini_generate_image(
+        gcs_service=MagicMock(),
+        vertexai_client=mock_client,
+        prompt="A cat",
+        model=model,
+        bucket_name="bucket",
+        temperature=0.2,
+    )
+
+    config = mock_client.models.generate_content.call_args.kwargs["config"]
+    assert config.temperature == expected
+
+
+# The request body carries the raw ID, which the frontend config must match.
+NANO_BANANA_NO_SAMPLING_MODELS = [
+    ("gemini-nano-banana-2.1", GenerationModelEnum.GEMINI_NANO_BANANA_2_1),
+    ("gemini-nano-banana-3", GenerationModelEnum.GEMINI_NANO_BANANA_3),
+]
+
+
+@pytest.mark.parametrize(("model_id", "model"), NANO_BANANA_NO_SAMPLING_MODELS)
+def test_create_imagen_dto_accepts_nano_banana_edit_with_14_inputs(
+    model_id, model
+):
+    """2.1 and 3 take what Nano Banana 2 takes: 14 inputs, the wide ratios."""
+    dto = CreateImagenDto(
+        prompt="Blend these",
+        workspace_id=1,
+        generation_model=model_id,
+        source_asset_ids=list(range(1, 15)),
+        aspect_ratio=AspectRatioEnum.RATIO_1_8,
+        resolution="4K",
+    )
+    assert dto.generation_model == model
+
+
+@pytest.mark.parametrize(
+    "model_id", [model_id for model_id, _ in NANO_BANANA_NO_SAMPLING_MODELS]
+)
+def test_create_imagen_dto_rejects_8k_for_nano_banana(model_id):
+    """Nano Banana 3 can do 8K, but our request path and UI stop at 4K."""
+    with pytest.raises(ValidationError, match="resolution"):
+        CreateImagenDto(
+            prompt="A cat",
+            workspace_id=1,
+            generation_model=model_id,
+            resolution="8K",
+        )

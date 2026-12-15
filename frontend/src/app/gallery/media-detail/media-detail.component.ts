@@ -29,6 +29,7 @@ import {CreatePromptMediaDto} from '../../common/models/prompt.model';
 import {SourceMediaItemLink} from '../../common/models/search.model';
 import {AuthService} from '../../common/services/auth.service';
 import {LoadingService} from '../../common/services/loading.service';
+import {editWithOmniModel} from '../../common/config/model-config';
 import {MimeTypeEnum} from '../../fun-templates/media-template.model';
 import {
   handleErrorSnackbar,
@@ -375,7 +376,7 @@ export class MediaDetailComponent implements OnDestroy {
     const remixState: any = {
       parentMediaItemId: this.mediaItem.id,
       parentMediaIndex: index,
-      generationModel: 'gemini-omni',
+      generationModel: editWithOmniModel(this.mediaItem.model),
       isOmniMode: true,
     };
 
