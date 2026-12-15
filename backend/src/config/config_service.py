@@ -127,6 +127,9 @@ class ConfigService(BaseSettings):
     USE_CLOUD_SQL_AUTH_PROXY: bool = False
     DB_HOST: str = "localhost"
     DB_PORT: str = "5432"
+    # Which Cloud SQL address the connector dials. PRIVATE needs the service
+    # to be on a VPC that can reach the instance's private IP.
+    DB_IP_TYPE: Literal["PUBLIC", "PRIVATE"] = "PUBLIC"
 
     # --- Veo ---
     VEO_MODEL_ID: str = "veo-3.1-generate-001"
@@ -179,6 +182,14 @@ class ConfigService(BaseSettings):
         if v is None or not str(v).strip():
             return "development"
         return str(v).strip()
+
+    @field_validator("DB_IP_TYPE", mode="before")
+    @classmethod
+    def normalize_db_ip_type(cls, v: Any) -> Any:
+        """Accepts any case, and an empty value as the PUBLIC default."""
+        if isinstance(v, str):
+            return v.strip().upper() or "PUBLIC"
+        return v
 
     @field_validator("JOB_WORKER_URL", mode="before")
     @classmethod

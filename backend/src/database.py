@@ -29,6 +29,11 @@ from sqlalchemy.orm import DeclarativeBase
 from src.config.config_service import config_service
 
 
+def get_ip_type() -> IPTypes:
+    """The Cloud SQL IP type every connector call site dials with."""
+    return IPTypes[config_service.DB_IP_TYPE]
+
+
 # Define the base class for all SQLAlchemy models
 class Base(DeclarativeBase):
     pass
@@ -131,7 +136,7 @@ async def get_connection():
         user=config_service.DB_USER,
         password=config_service.DB_PASS,
         db=config_service.DB_NAME,
-        ip_type=IPTypes.PUBLIC,  # Adjust if using Private IP
+        ip_type=get_ip_type(),
     )
 
     return conn
@@ -204,7 +209,7 @@ class WorkerDatabase:
                     user=config_service.DB_USER,
                     password=config_service.DB_PASS,
                     db=config_service.DB_NAME,
-                    ip_type=IPTypes.PUBLIC,
+                    ip_type=get_ip_type(),
                 )
 
             self.engine = create_async_engine(

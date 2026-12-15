@@ -14,9 +14,14 @@
 """Tests for Database."""
 
 
+import importlib.util
+import os
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import alembic
 import pytest
+from google.cloud.sql.connector import IPTypes
 
 from src.config.config_service import config_service
 from src.database import (
@@ -201,3 +206,78 @@ def test_get_db_yields():
     # get_db is AsyncGenerator
     gen = get_db()
     assert gen is not None
+
+
+# Each connector call site reads DB_IP_TYPE on its own, so each gets its own
+# test: hardcoding an IP type again at any one of them turns only its test red.
+_IP_TYPES = [("PUBLIC", IPTypes.PUBLIC), ("PRIVATE", IPTypes.PRIVATE)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("setting", "expected"), _IP_TYPES)
+async def test_get_connection_dials_the_configured_ip_type(setting, expected):
+    mock_connector = MagicMock()
+    mock_connector.connect_async = AsyncMock(return_value="cloud_conn")
+    with (
+        patch.object(config_service, "USE_CLOUD_SQL_AUTH_PROXY", False),
+        patch.object(config_service, "INSTANCE_CONNECTION_NAME", "p:r:i"),
+        patch.object(config_service, "DB_IP_TYPE", setting),
+        patch.object(DatabaseConnector, "get_instance") as mock_inst,
+    ):
+        mock_inst.return_value.get_connector.return_value = mock_connector
+        await get_connection()
+
+    assert mock_connector.connect_async.call_args.kwargs["ip_type"] is expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("setting", "expected"), _IP_TYPES)
+async def test_worker_database_dials_the_configured_ip_type(setting, expected):
+    mock_connector = MagicMock()
+    mock_connector.connect_async = AsyncMock(return_value="cloud_conn")
+    mock_connector.close_async = AsyncMock()
+    with (
+        patch.object(config_service, "USE_CLOUD_SQL_AUTH_PROXY", False),
+        patch.object(config_service, "INSTANCE_CONNECTION_NAME", "p:r:i"),
+        patch.object(config_service, "DB_IP_TYPE", setting),
+        patch("src.database.Connector", return_value=mock_connector),
+        patch(
+            "src.database.create_async_engine", return_value=AsyncMock()
+        ) as mock_create_engine,
+    ):
+        async with WorkerDatabase():
+            creator = mock_create_engine.call_args.kwargs["async_creator"]
+            await creator()
+
+    assert mock_connector.connect_async.call_args.kwargs["ip_type"] is expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("setting", "expected"), _IP_TYPES)
+async def test_alembic_connection_dials_the_configured_ip_type(
+    setting, expected
+):
+    """alembic/env.py is a script that runs its migrations on import, so load
+    it in offline mode against a stand-in alembic context and call the
+    connection helper it defines.
+    """
+    env_path = Path(__file__).parents[1] / "alembic" / "env.py"
+    fake_context = MagicMock()
+    fake_context.is_offline_mode.return_value = True
+    fake_context.config.config_file_name = None
+    mock_connector = MagicMock()
+    mock_connector.connect_async = AsyncMock(return_value="cloud_conn")
+
+    with (
+        patch.object(alembic, "context", fake_context),
+        patch.dict(os.environ),
+        patch.object(config_service, "INSTANCE_CONNECTION_NAME", "p:r:i"),
+        patch.object(config_service, "DB_IP_TYPE", setting),
+    ):
+        spec = importlib.util.spec_from_file_location("alembic_env", env_path)
+        env = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(env)
+        with patch.object(env, "Connector", return_value=mock_connector):
+            await env.alembic_get_connection()
+
+    assert mock_connector.connect_async.call_args.kwargs["ip_type"] is expected
