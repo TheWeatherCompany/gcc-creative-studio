@@ -50,3 +50,10 @@ def test_default_effective_cap_leaves_a_worker_for_other_users():
     assert (
         config.GENERATION_EFFECTIVE_MAX_PER_USER < config.GENERATION_MAX_WORKERS
     )
+
+
+def test_text_model_defaults_are_not_the_retired_models():
+    """The shipped defaults must not name a retired Gemini 2.5 text model."""
+    config = ConfigService(PROJECT_ID="dummy-project-id")
+    assert config.GEMINI_MODEL_ID == "gemini-4-argon"
+    assert config.GEMINI_AUDIO_ANALYSIS_MODEL_ID == "gemini-4-argon"
