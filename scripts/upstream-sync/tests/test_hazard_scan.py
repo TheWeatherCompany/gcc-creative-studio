@@ -472,3 +472,66 @@ def test_unknown_ref_exits_with_a_readable_error(make_repo, capsys):
     repo = make_repo({"a.txt": "x\n"}, {"a.txt": "y\n"})
     assert hazard_scan.main(["ours", "no-such-ref", "--repo", str(repo)]) == 2
     assert "unknown ref: no-such-ref" in capsys.readouterr().err
+
+
+def test_iptype_setting_helper_pairs_with_upstreams_hardcoded_type(make_repo):
+    """Our `get_ip_type()` call site reads as a change from upstream's `IPTypes.PRIVATE`, not two stray lines."""
+    ours = "def a(c):\n    return c.connect(ip_type=get_ip_type(),)\n"
+    upstream = "def a(c):\n    return c.connect(ip_type=IPTypes.PRIVATE,)\n"
+    results = scan(
+        make_repo(
+            {"backend/src/database.py": ours},
+            {"backend/src/database.py": upstream},
+        )
+    )
+    changed = pick(results, 3, "IPTypes.PRIVATE", "changed")
+    assert "get_ip_type()" in changed.ours_text
+    assert len(results[3]) == 1
+
+
+def test_alembic_reparented_revision_and_dangling_parent(make_repo):
+    """A revision moved to a new parent, and one whose parent upstream lacks, are both reported."""
+    versions = "backend/alembic/versions"
+    ours = {
+        f"{versions}/aaa111_root.py": revision("aaa111", "None"),
+        f"{versions}/fff666_moved.py": revision("fff666", '"aaa111"'),
+    }
+    upstream = {
+        f"{versions}/aaa111_root.py": revision("aaa111", "None"),
+        f"{versions}/ccc333_mid.py": revision("ccc333", '"aaa111"'),
+        f"{versions}/fff666_moved.py": revision("fff666", '"ccc333"'),
+        f"{versions}/ggg777_dangling.py": revision("ggg777", '"missing000"'),
+    }
+    results = scan(make_repo(ours, upstream))
+    moved = pick(results, 9, "revision fff666 down_revision", "changed")
+    assert "down_revision ccc333" in moved.upstream_text
+    assert "down_revision aaa111" in moved.ours_text
+    assert (
+        "down_revision missing upstream"
+        in pick(results, 9, "revision ggg777", "added").note
+    )
+
+
+def test_submit_signatures_are_compared_across_changed_files(make_repo):
+    """A job defined in another changed file is compared by signature; one in an untouched file is noted."""
+    ours = {
+        "backend/src/jobs_impl.py": "def _process_a(media_item_id, request_dto): pass\n",
+        "backend/src/svc.py": "def go(executor, x):\n    executor.submit(_process_a, media_item_id=x)\n    # ours\n",
+        "backend/src/stable.py": "def _process_b(media_item_id): pass\n",
+        "backend/src/other.py": "def go(executor, x):\n    executor.submit(_process_b, media_item_id=x)\n# ours\n",
+    }
+    upstream = {
+        "backend/src/jobs_impl.py": "def _process_a(item_id, request_dto): pass\n",
+        "backend/src/svc.py": "def go(executor, x):\n    executor.submit(_process_a, media_item_id=x)\n    # upstream\n",
+        "backend/src/stable.py": "def _process_b(media_item_id): pass\n",
+        "backend/src/other.py": "def go(executor, x):\n    executor.submit(_process_b, media_item_id=x)\n# upstream\n",
+    }
+    results = scan(make_repo(ours, upstream))
+    changed = pick(results, 7, "_process_a", "changed")
+    assert "def _process_a(item_id, request_dto)" in changed.upstream_text
+    assert "def _process_a(media_item_id, request_dto)" in changed.ours_text
+    assert "_process_b" not in {f.title for f in results[7]}
+    assert any(
+        f.kind == "note" and "no signature to compare" in f.title
+        for f in results[7]
+    )

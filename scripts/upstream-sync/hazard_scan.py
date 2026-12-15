@@ -16,6 +16,7 @@
 
 Usage:
     hazard_scan.py <ours-ref> <upstream-ref> [--out report.md] [--repo PATH]
+                   [--rename-threshold PCT]
 
 A clean `git merge` says nothing about a changed default, a renamed Cloud Build
 substitution or a call shape that no longer matches the job seam. This script
@@ -88,10 +89,8 @@ BUILDER_NAME_RE = re.compile(r"^\s*-?\s*name:\s*['\"]?([^'\"\s#]+)")
 IPTYPE_RE = re.compile(
     r"\bIPTypes\b|\bip_type\b|\bDB_IP_TYPE\b|\bipv4_enabled\b|\bprivate_network\b"
 )
-IPTYPE_VALUE_RE = re.compile(r"IPTypes\.\w+")
-IPTYPE_SETTING_RE = re.compile(
-    r"DB_IP_TYPE|ip_type|ipv4_enabled|private_network"
-)
+# What a call site passes as the IP type: the enum member, or the setting helper.
+IPTYPE_VALUE_RE = re.compile(r"IPTypes\.\w+|get_ip_type\(\)")
 
 MODEL_ID_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])"
@@ -756,7 +755,7 @@ def masker(regex: re.Pattern[str], token: str) -> Callable[[str], str]:
 
 def detect_iptypes(scan: Scan) -> list[Finding]:
     findings = []
-    label = label_from(IPTYPE_VALUE_RE, IPTYPE_SETTING_RE, fallback="ip type")
+    label = label_from(IPTYPE_VALUE_RE, IPTYPE_RE, fallback="ip type")
     mask = masker(IPTYPE_VALUE_RE, "<IPType>")
     for path in scan.changed_paths(lambda p: suffix(p) in TEXT_EXTENSIONS):
         if is_test_path(path):
@@ -996,16 +995,34 @@ def id_shape(call: ast.Call, method: str) -> str:
     return f"{method}: " + "; ".join(parts)
 
 
-def submit_sites(path: str, text: str | None) -> list[SubmitSite]:
-    """Calls to `<executor>.submit(fn, ...)` and `<executor>.submit_job(id, fn, ...)`."""
+UNRESOLVED_SIGNATURE = (
+    "defined outside the changed files, signature not compared"
+)
+
+
+def function_signatures(text: str | None) -> dict[str, str]:
+    """`def name(args)` for every function in a module, by name."""
+    if not text:
+        return {}
+    return {
+        n.name: f"def {n.name}({ast.unparse(n.args)})"
+        for n in ast.walk(ast.parse(text))
+        if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
+    }
+
+
+def submit_sites(
+    path: str, text: str | None, known: dict[str, str] | None = None
+) -> list[SubmitSite]:
+    """Calls to `<executor>.submit(fn, ...)` and `<executor>.submit_job(id, fn, ...)`.
+
+    `known` holds signatures of functions defined in other changed files; a
+    function defined in the calling file takes precedence.
+    """
     if not text:
         return []
     tree = ast.parse(text)
-    defs = {
-        n.name: n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
-    }
+    defs = {**(known or {}), **function_signatures(text)}
     sites = []
     for node in ast.walk(tree):
         if not (
@@ -1022,12 +1039,7 @@ def submit_sites(path: str, text: str | None) -> list[SubmitSite]:
             if len(node.args) > fn_index
             else "?"
         )
-        fn = defs.get(name)
-        signature = (
-            f"def {name}({ast.unparse(fn.args)})"
-            if fn
-            else f"{name} (defined elsewhere)"
-        )
+        signature = defs.get(name) or f"{name} ({UNRESOLVED_SIGNATURE})"
         sites.append(
             SubmitSite(
                 path,
@@ -1048,14 +1060,25 @@ def detect_submits(scan: Scan) -> list[Finding]:
     paths = scan.changed_paths(
         lambda p: suffix(p) == ".py" and not is_test_path(p)
     )
+    known: dict[str, dict[str, str]] = {OURS: {}, UPSTREAM: {}}
     for path in paths:
-        ours, upstream = scan.texts(path)
-        for text, bucket in ((ours, ours_sites), (upstream, upstream_sites)):
+        for side, text in zip((OURS, UPSTREAM), scan.texts(path)):
             try:
-                for site in submit_sites(path, text):
-                    bucket[site.function].append(site)
+                for name, signature in function_signatures(text).items():
+                    known[side].setdefault(name, signature)
             except SyntaxError:
                 findings.append(Finding(7, "note", f"{path} did not parse"))
+    for path in paths:
+        ours, upstream = scan.texts(path)
+        for side, text, bucket in (
+            (OURS, ours, ours_sites),
+            (UPSTREAM, upstream, upstream_sites),
+        ):
+            try:
+                for site in submit_sites(path, text, known[side]):
+                    bucket[site.function].append(site)
+            except SyntaxError:
+                pass  # already noted above
     for name in sorted(set(ours_sites) | set(upstream_sites)):
         o_list, u_list = ours_sites.get(name, []), upstream_sites.get(name, [])
         for index in range(max(len(o_list), len(u_list))):
@@ -1064,6 +1087,21 @@ def detect_submits(scan: Scan) -> list[Finding]:
             if o and u and (o.shape, o.signature) == (u.shape, u.signature):
                 continue
             findings.append(submit_finding(name, o, u))
+    if any(
+        UNRESOLVED_SIGNATURE in site.signature
+        for sites in (*ours_sites.values(), *upstream_sites.values())
+        for site in sites
+    ):
+        findings.insert(
+            0,
+            Finding(
+                7,
+                "note",
+                "a submitted function defined in a file that does not differ "
+                "between the refs has no signature to compare; only its call "
+                "shape is checked",
+            ),
+        )
     return findings
 
 

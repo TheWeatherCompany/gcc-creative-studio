@@ -265,3 +265,112 @@ def test_ambiguous_unresolved_name_is_left_alone_and_reported(tmp_path):
     changed, warnings = standalone_codemod.run(tmp_path)
     assert changed == []
     assert any("DupComponent" in w and "not unique" in w for w in warnings)
+
+
+def write_module(root: Path, declarations: str, imports: str = "") -> None:
+    """An AppModule declaring the given expression."""
+    (root / "app.module.ts").write_text(
+        "import {NgModule} from '@angular/core';\n"
+        f"{imports}"
+        f"@NgModule({{declarations: {declarations}}})\n"
+        "export class AppModule {}\n"
+    )
+
+
+def write_component(path: Path, name: str, decorator_arg: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "import {Component} from '@angular/core';\n"
+        f"@Component({decorator_arg})\n"
+        f"export class {name} {{}}\n"
+    )
+
+
+def test_empty_decorator_object_gets_the_key(tmp_path):
+    """`@Component({})` becomes `@Component({standalone: false})`."""
+    write_module(
+        tmp_path,
+        "[EmptyComponent]",
+        "import {EmptyComponent} from './empty';\n",
+    )
+    write_component(tmp_path / "empty.ts", "EmptyComponent", "{}")
+    standalone_codemod.run(tmp_path)
+    assert (
+        "@Component({standalone: false})" in (tmp_path / "empty.ts").read_text()
+    )
+
+
+def test_decorator_spreading_another_object_is_left_alone_and_reported(
+    tmp_path,
+):
+    """A spread may carry `standalone`, so the decorator is not edited and the user is told."""
+    write_module(
+        tmp_path,
+        "[SpreadComponent]",
+        "import {SpreadComponent} from './spread';\n",
+    )
+    write_component(
+        tmp_path / "spread.ts",
+        "SpreadComponent",
+        "{...BASE, selector: 'app-s'}",
+    )
+    before = (tmp_path / "spread.ts").read_text()
+    changed, warnings = standalone_codemod.run(tmp_path)
+    assert changed == []
+    assert (tmp_path / "spread.ts").read_text() == before
+    assert any("SpreadComponent" in w and "spreads" in w for w in warnings)
+
+
+def test_spec_files_and_node_modules_are_never_edited(tmp_path):
+    """Declared-looking classes in specs and dependencies are outside the codemod's reach."""
+    write_module(
+        tmp_path,
+        "[SpecHostComponent, LibComponent]",
+        "import {SpecHostComponent} from './host.spec';\n"
+        "import {LibComponent} from './node_modules/pkg/lib.component';\n",
+    )
+    write_component(
+        tmp_path / "host.spec.ts", "SpecHostComponent", "{selector: 'a'}"
+    )
+    write_component(
+        tmp_path / "node_modules/pkg/lib.component.ts",
+        "LibComponent",
+        "{selector: 'b'}",
+    )
+    changed, _ = standalone_codemod.run(tmp_path)
+    assert changed == []
+
+
+def test_cyclic_const_spreads_terminate(tmp_path):
+    """Two arrays that spread each other do not loop forever, and still yield their classes."""
+    write_module(
+        tmp_path,
+        "[...A]",
+        "import {LoopComponent} from './loop';\n"
+        "const A = [...B, LoopComponent];\nconst B = [...A];\n",
+    )
+    write_component(tmp_path / "loop.ts", "LoopComponent", "{selector: 'l'}")
+    changed, _ = standalone_codemod.run(tmp_path)
+    assert [p.name for p in changed] == ["loop.ts"]
+
+
+def test_unresolvable_spread_warns_and_fails_check(tmp_path):
+    """A declarations spread the codemod cannot follow must not pass --check silently."""
+    write_module(
+        tmp_path, "[...SHARED]", "import {SHARED} from '@app/shared-list';\n"
+    )
+    changed, warnings = standalone_codemod.run(tmp_path)
+    assert changed == []
+    assert any("SHARED" in w and "could not be resolved" in w for w in warnings)
+    assert standalone_codemod.main([str(tmp_path), "--check"]) == 1
+
+
+def test_bad_root_and_unbalanced_source_exit_2(tmp_path, capsys):
+    """A mistyped root or unreadable source is an error, never a clean pass."""
+    assert standalone_codemod.main([str(tmp_path / "missing"), "--check"]) == 2
+    assert "is not a directory" in capsys.readouterr().err
+    (tmp_path / "broken.ts").write_text(
+        "@Component({selector: 'a'\nexport class X {}\n"
+    )
+    assert standalone_codemod.main([str(tmp_path), "--check"]) == 2
+    assert "unbalanced brackets" in capsys.readouterr().err

@@ -27,7 +27,7 @@ The codemod finds the classes named in `declarations` (following spreads of
 decorator of each class that lacks a `standalone` key. It edits only that
 object literal, so formatting elsewhere is untouched and prettier stays clean.
 A second run changes nothing. With --check it writes nothing and exits 1 when a
-change is pending.
+change is pending or a warning is raised (a spread or decorator it cannot read).
 
 Pure Python 3.12 standard library.
 """
@@ -234,6 +234,7 @@ class Project:
         )
         self._sources: dict[Path, Source] = {}
         self._by_real_path = {p.resolve(): p for p in self.paths}
+        self.unresolved_spreads: list[str] = []
 
     def source(self, path: Path) -> Source:
         if path not in self._sources:
@@ -280,14 +281,14 @@ class Project:
 
     def const_array(
         self, origin: Path, name: str
-    ) -> tuple[Path, Source, int, int] | None:
+    ) -> tuple[Path, int, int] | None:
         """Find `const NAME = [...]` in the file or the file it is imported from."""
         src = self.source(origin)
         found = re.search(
             rf"\b(?:const|let|var)\s+{re.escape(name)}\b[^=;]*=\s*", src.masked
         )
         if found:
-            return origin, src, found.end(), len(src.masked)
+            return origin, found.end(), len(src.masked)
         entry = imports_of(src).get(name)
         if entry:
             target = self.resolve_import(origin, entry[1])
@@ -312,11 +313,17 @@ class Project:
             if (origin, ident) in seen:
                 continue
             found = self.const_array(origin, ident)
-            if found:
-                target, target_src, value_start, value_end = found
-                names += self.declared_names(
-                    target, value_start, value_end, seen | {(origin, ident)}
+            if found is None:
+                self.unresolved_spreads.append(
+                    f"{origin}: declarations spread {ident} could not be "
+                    "resolved, so the classes it names are not marked; check "
+                    "them by hand"
                 )
+                continue
+            target, value_start, value_end = found
+            names += self.declared_names(
+                target, value_start, value_end, seen | {(origin, ident)}
+            )
         return names
 
     def declared_classes(self) -> tuple[set[tuple[Path, str]], set[str]]:
@@ -464,7 +471,7 @@ def run(root: Path, check: bool = False) -> tuple[list[Path], list[str]]:
     """Update files under `root`; return (changed files, warnings)."""
     project = Project(root)
     resolved, unresolved = project.declared_classes()
-    warnings: list[str] = []
+    warnings: list[str] = list(project.unresolved_spreads)
     decorated: dict[Path, list[Decorated]] = {
         path: decorated_classes(project.source(path), warnings)
         for path in project.paths
@@ -504,7 +511,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="write nothing; exit 1 if a change is pending",
+        help="write nothing; exit 1 if a change is pending or a warning is raised",
     )
     args = parser.parse_args(argv)
     if not args.root.is_dir():
@@ -526,7 +533,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"{len(changed)} file(s) {verb.replace('would update', 'need changes')}"
     )
-    return 1 if (args.check and changed) else 0
+    return 1 if (args.check and (changed or warnings)) else 0
 
 
 if __name__ == "__main__":
