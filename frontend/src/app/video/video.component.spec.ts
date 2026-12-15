@@ -934,6 +934,16 @@ describe('VideoComponent', () => {
         expect(sentRequest().durationSeconds).toBe(6);
       });
 
+      it('should read the item again for the next edit, not keep the last one', () => {
+        component.handleEditWithOmni({mediaItem: parent(15), selectedIndex: 0});
+        getVeoMediaItem.and.returnValue(of({durationSeconds: 8}));
+
+        remix();
+
+        expect(getVeoMediaItem).toHaveBeenCalledOnceWith(5);
+        expect(locked()).toBe(8);
+      });
+
       it('should not carry a length over to the next edit of an item with none', () => {
         component.handleEditWithOmni({mediaItem: parent(15), selectedIndex: 0});
         component.handleEditWithOmni({
