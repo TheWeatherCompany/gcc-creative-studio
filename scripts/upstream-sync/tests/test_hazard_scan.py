@@ -193,7 +193,7 @@ def test_model_ids_pair_default_changes_and_list_new_ids(make_repo):
             "class GenerationModelEnum(str, Enum):\n"
             '    VEO = "veo-3.1-generate-001"\n'
         ),
-        "backend/tests/test_models.py": 'MODEL = "gemini-9-only-in-tests"\n',
+        "backend/tests/helpers.py": 'MODEL = "gemini-9-only-in-tests"\n',
     }
     upstream = {
         "backend/src/config/config_service.py": (
@@ -205,7 +205,7 @@ def test_model_ids_pair_default_changes_and_list_new_ids(make_repo):
             '    VEO = "veo-3.1-generate-001"\n'
             '    GEMINI_4 = "gemini-4-argon"\n'
         ),
-        "backend/tests/test_models.py": 'MODEL = "gemini-8-only-in-tests"\n',
+        "backend/tests/helpers.py": 'MODEL = "gemini-8-only-in-tests"\n',
     }
     results = scan(make_repo(ours, upstream))
     changed = pick(results, 5, "gemini-4-argon", "changed")

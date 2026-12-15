@@ -344,7 +344,7 @@ class Scan:
 
 def clean(text: str) -> str:
     """Strip characters the project bans from prose (em and en dashes)."""
-    return text.replace("—", "-").replace("–", "-")
+    return text.replace("\u2014", "-").replace("\u2013", "-")
 
 
 def snippet(text: str, width: int = SNIPPET_WIDTH) -> str:
