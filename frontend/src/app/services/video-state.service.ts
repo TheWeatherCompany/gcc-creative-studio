@@ -22,11 +22,13 @@ import {
   ReferenceVideo,
   ReferenceAudio,
 } from '../common/models/search.model';
-import {MODEL_CONFIGS} from '../common/config/model-config';
+import {DEFAULT_OUTPUTS, MODEL_CONFIGS} from '../common/config/model-config';
 
 const STORAGE_KEY = 'video_state';
 
-interface VideoState {
+// Fork: exported so the feed's prompt bar can type the state it shares with
+// the video page.
+export interface VideoState {
   prompt: string;
   aspectRatio: string;
   resolution: '1K' | '2K' | '4K';
@@ -65,7 +67,7 @@ export class VideoStateService {
       style: null,
       colorAndTone: null,
       lighting: null,
-      numberOfMedia: 1,
+      numberOfMedia: DEFAULT_OUTPUTS,
       durationSeconds: 8,
       composition: null,
       generateAudio: true,

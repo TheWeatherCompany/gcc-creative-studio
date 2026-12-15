@@ -50,6 +50,7 @@ export enum JobStatus {
 export interface MediaItem {
   id: number;
   userEmail?: string;
+  folderId?: number | null;
   isFavorite?: boolean;
   createdAt?: string; // ISO 8601 date string
   updatedAt?: string; // ISO 8601 date string
@@ -76,6 +77,8 @@ export interface MediaItem {
   // Video specific
   aspect?: string; // Note: 'aspect' is used for video, 'aspectRatio' for image
   duration?: number;
+  /** The duration that was requested when the video was made. */
+  durationSeconds?: number;
   referenceImage?: string;
   lastReferenceImage?: string;
   enhancedPromptUsed?: boolean;

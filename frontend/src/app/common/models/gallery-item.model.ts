@@ -20,6 +20,7 @@ import {TagModel} from '../services/tags.service';
 export interface BaseGalleryItem {
   id: number;
   workspaceId: number;
+  folderId?: number;
   userId?: number;
   createdAt: string;
   status?: string;
@@ -58,6 +59,8 @@ export interface BaseGalleryItem {
   seed?: number;
   numMedia?: number;
   duration?: number;
+  /** The duration that was requested when the video was made. */
+  durationSeconds?: number;
   resolution?: string;
   googleSearch?: boolean;
   groundingMetadata?: any;

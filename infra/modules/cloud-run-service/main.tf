@@ -35,9 +35,16 @@ resource "google_cloud_run_v2_service" "this" {
   name             = var.service_name
   location         = var.gcp_region
   deletion_protection = false
+  ingress             = var.ingress
 
   template {
     service_account = google_service_account.run_sa.email
+
+    # Null leaves the live value alone: both attributes are Optional+Computed
+    # in the provider, so an unset value keeps whatever the service has.
+    max_instance_request_concurrency = var.max_instance_request_concurrency
+    timeout                          = var.request_timeout
+
     volumes {
       name = "cloudsql"
       cloud_sql_instance {
@@ -51,6 +58,7 @@ resource "google_cloud_run_v2_service" "this" {
           cpu    = var.cpu
           memory = var.memory
         }
+        cpu_idle = var.cpu_idle
       }
 
       env {
@@ -111,6 +119,25 @@ resource "google_cloud_run_v2_service" "this" {
       volume_mounts {
         name = "cloudsql"
         mount_path = "/cloudsql"
+      }
+
+      # Hold traffic until the app answers. The default TCP probe passes as
+      # soon as gunicorn binds 8080, minutes before the lifespan (migrations
+      # under an advisory lock) finishes, so requests hung on new revisions.
+      # GET / is unauthenticated and touches no external service; backend and
+      # worker run the same image, so both serve it. Hardcoded for that reason.
+      # Window: 30 + 54 * 10 = 570s. Normal boot is about 60s; 5 minutes has
+      # been seen. Cloud Run caps failure_threshold * period_seconds at 600s.
+      # Past the window the container is shut down, the revision fails, and
+      # traffic stays on the previous revision.
+      startup_probe {
+        initial_delay_seconds = 30
+        period_seconds        = 10
+        timeout_seconds       = 5
+        failure_threshold     = 54
+        http_get {
+          path = "/"
+        }
       }
     }
     scaling {
@@ -229,9 +256,16 @@ resource "google_service_account_iam_member" "run_sa_act_as_self" {
 # credentials, so this service must accept unauthenticated invocations.
 # Authorization is enforced in the application by backend/src/auth/auth_guard.py,
 # which verifies the Okta token and derives roles from its `groups` claim.
+# The worker sets allow_unauthenticated = false; only the job invoker may call it.
 resource "google_cloud_run_v2_service_iam_member" "public_invoker" {
+  count    = var.allow_unauthenticated ? 1 : 0
   name     = google_cloud_run_v2_service.this.name
   location = google_cloud_run_v2_service.this.location
   role     = "roles/run.invoker"
   member   = "allUsers"
+}
+
+moved {
+  from = google_cloud_run_v2_service_iam_member.public_invoker
+  to   = google_cloud_run_v2_service_iam_member.public_invoker[0]
 }

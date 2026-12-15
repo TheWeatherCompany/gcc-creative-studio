@@ -20,6 +20,7 @@ import {
   Component,
   HostListener,
   Inject,
+  OnDestroy,
   OnInit,
   PLATFORM_ID,
   signal,
@@ -31,7 +32,7 @@ import {MatSnackBar} from '@angular/material/snack-bar';
 import {DomSanitizer, SafeResourceUrl} from '@angular/platform-browser';
 import {Router} from '@angular/router';
 import {isPlatformBrowser} from '@angular/common';
-import {finalize, map, Observable} from 'rxjs';
+import {finalize, map, Observable, Subscription} from 'rxjs';
 import {AssetTypeEnum} from '../admin/source-assets-management/source-asset.model';
 import {ImageCropperDialogComponent} from '../common/components/image-cropper-dialog/image-cropper-dialog.component';
 import {ConfirmationDialogComponent} from '../common/components/confirmation-dialog/confirmation-dialog.component';
@@ -42,7 +43,11 @@ import {
 import {
   GenerationModelConfig,
   MODEL_CONFIGS,
-  isOmniModelValue,
+  DEFAULT_OUTPUTS,
+  clampOutputs,
+  durationsFor,
+  editWithOmniModel,
+  maxOutputsFor,
 } from '../common/config/model-config';
 import {JobStatus, MediaItem} from '../common/models/media-item.model';
 import {
@@ -74,6 +79,10 @@ import {
   handleSuccessSnackbar,
 } from '../utils/handleMessageSnackbar';
 import {NumPos} from '../common/components/flow-prompt-box/flow-prompt-box.component';
+import {
+  PendingUploads,
+  uploadReferenceFiles,
+} from '../common/components/flow-prompt-box/prompt-box-uploads';
 
 @Component({
   selector: 'app-video',
@@ -81,7 +90,7 @@ import {NumPos} from '../common/components/flow-prompt-box/flow-prompt-box.compo
   styleUrl: './video.component.scss',
   standalone: false,
 })
-export class VideoComponent implements OnInit, AfterViewInit {
+export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
   // Emits the list of the user's in-flight and finished video jobs. Multiple
   // generations can run at once, each rendered as its own card.
   activeVideoJobs$: Observable<MediaItem[]>;
@@ -104,6 +113,8 @@ export class VideoComponent implements OnInit, AfterViewInit {
   // --- Component State ---
   videoDocuments: MediaItem | null = null;
   isLoading = false;
+  /** Slot and reference uploads from a drop or paste; Generate waits for them. */
+  private uploads = new PendingUploads();
   isAudioGenerationDisabled = false;
   startImageAssetId: number | null = null;
   endImageAssetId: number | null = null;
@@ -118,6 +129,10 @@ export class VideoComponent implements OnInit, AfterViewInit {
   referenceVideo: ReferenceVideo | null = null;
   referenceAudio: ReferenceAudio | null = null;
   parentMediaItemId: number | null = null;
+  parentMediaIndex = 0;
+  /** The parent item's duration, once known. An edit takes it. */
+  private parentDurationSeconds: number | null = null;
+  private parentDurationLookup: Subscription | null = null;
   currentMode = 'Text to Video';
   modes = [
     {value: 'Text to Video', icon: 'description', label: 'Text to Video'},
@@ -141,7 +156,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
     prompt: '',
     generationModel: 'gemini-omni-1.1-flash-preview',
     aspectRatio: '16:9',
-    numberOfMedia: 1,
+    numberOfMedia: DEFAULT_OUTPUTS,
     style: null,
     lighting: null,
     colorAndTone: null,
@@ -154,6 +169,20 @@ export class VideoComponent implements OnInit, AfterViewInit {
     referenceImages: [],
     resolution: '1K',
   };
+
+  /**
+   * The takes per prompt the user picked. searchRequest.numberOfMedia is this
+   * clamped to the current model, so passing through a model with a lower
+   * limit and back does not lose the choice.
+   */
+  preferredOutputs = DEFAULT_OUTPUTS;
+
+  /**
+   * Set when an input forced a model change, and shown by the model picker
+   * until the user picks a model or dismisses it. A snackbar alone was easy
+   * to miss, and the switch can change the resolution.
+   */
+  modelSwitchNotice: string | null = null;
 
   // --- Negative Prompt Chips ---
   negativePhrases: string[] = [];
@@ -291,6 +320,10 @@ export class VideoComponent implements OnInit, AfterViewInit {
     this.searchRequest.prompt = this.service.videoPrompt;
   }
 
+  ngOnDestroy(): void {
+    this.forgetParentDuration();
+  }
+
   ngOnInit(): void {
     this.restoreState();
     if (this.pendingRemixState) {
@@ -313,6 +346,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
   }
 
   public saveState() {
+    this.applyDurationLimit();
     this.videoStateService.updateState({
       prompt: this.searchRequest.prompt,
       aspectRatio: this.searchRequest.aspectRatio,
@@ -321,7 +355,8 @@ export class VideoComponent implements OnInit, AfterViewInit {
       style: this.searchRequest.style,
       colorAndTone: this.searchRequest.colorAndTone,
       lighting: this.searchRequest.lighting,
-      numberOfMedia: this.searchRequest.numberOfMedia,
+      // The picked count, not the clamped one, so it survives Omni.
+      numberOfMedia: this.preferredOutputs,
       durationSeconds: this.searchRequest.durationSeconds,
       composition: this.searchRequest.composition,
       generateAudio: this.searchRequest.generateAudio,
@@ -345,10 +380,8 @@ export class VideoComponent implements OnInit, AfterViewInit {
     this.searchRequest.style = state.style;
     this.searchRequest.colorAndTone = state.colorAndTone;
     this.searchRequest.lighting = state.lighting;
-    this.searchRequest.numberOfMedia = isOmniModelValue(state.model)
-      ? 1
-      : state.numberOfMedia;
-    this.selectedOutputs.set(this.searchRequest.numberOfMedia || 1);
+    this.preferredOutputs = state.numberOfMedia;
+    this.applyOutputsLimit();
     this.searchRequest.durationSeconds = state.durationSeconds;
     this.searchRequest.composition = state.composition;
     this.searchRequest.generateAudio = state.generateAudio;
@@ -360,6 +393,9 @@ export class VideoComponent implements OnInit, AfterViewInit {
     this.referenceImagesType = state.referenceImagesType || 'ASSET';
     this.referenceVideo = state.referenceVideo || null;
     this.referenceAudio = state.referenceAudio || null;
+    // The feed composer shares this state and offers 15s, which the restored
+    // inputs here may not allow; clamp now so the chip matches what is sent.
+    this.applyDurationLimit();
 
     this.negativePhrases = state.negativePrompt
       ? state.negativePrompt.split(', ').filter(Boolean)
@@ -399,6 +435,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
   }
 
   selectModel(model: {value: string; viewValue: string}): void {
+    this.modelSwitchNotice = null;
     this.searchRequest.generationModel = model.value;
     this.selectedGenerationModel = model.viewValue;
 
@@ -418,10 +455,8 @@ export class VideoComponent implements OnInit, AfterViewInit {
       this.selectedAspectRatio = landscapeOption.viewValue;
     }
 
-    if (isOmniModelValue(model.value)) {
-      this.searchRequest.numberOfMedia = 1;
-      this.selectedOutputs.set(1);
-    }
+    this.applyOutputsLimit();
+    this.applyResolutionLimit();
 
     this.aspectRatioOptions.forEach(opt => {
       opt.disabled = !supportedRatios.includes(opt.value);
@@ -478,8 +513,269 @@ export class VideoComponent implements OnInit, AfterViewInit {
   }
 
   selectNumberOfVideos(num: number): void {
-    this.searchRequest.numberOfMedia = num;
+    this.preferredOutputs = num;
+    this.applyOutputsLimit();
     this.saveState();
+  }
+
+  /** Largest count the picker offers for the current model. */
+  get maxOutputs(): number {
+    return maxOutputsFor(this.currentModelConfig());
+  }
+
+  private currentModelConfig(): GenerationModelConfig | undefined {
+    return this.generationModels.find(
+      m => m.value === this.searchRequest.generationModel,
+    );
+  }
+
+  /** Re-derives the request's count after the model changes. */
+  private applyOutputsLimit(): void {
+    this.searchRequest.numberOfMedia = clampOutputs(
+      this.preferredOutputs,
+      this.currentModelConfig(),
+    );
+  }
+
+  /**
+   * Drops a resolution the current model can't render. Omni has no picker and
+   * renders at 1K only, so a 2K or 4K pick carried over from Veo would be
+   * rejected by the backend.
+   */
+  private applyResolutionLimit(): void {
+    const config = this.currentModelConfig();
+    if (!config) return;
+    const supported = config.capabilities.supportedResolutions;
+    const resolution = this.searchRequest.resolution;
+    if (!resolution || !supported.includes(resolution)) {
+      this.searchRequest.resolution = supported[0] ?? '1K';
+    }
+  }
+
+  /**
+   * The three inputs below mirror what searchTerm sends in the current mode;
+   * an input that is attached but not sent (a reference left over from another
+   * mode) does not count.
+   */
+  get hasReferenceInputs(): boolean {
+    return (
+      this.currentMode === 'Ingredients to Video' &&
+      (this.referenceImages.length > 0 ||
+        !!this.referenceVideo ||
+        !!this.referenceAudio)
+    );
+  }
+
+  /**
+   * Whether this is an Edit with Omni request: the parent item is sent only
+   * while its picked take is still the reference video in Ingredients to
+   * Video and nothing else is attached. The backend continues the interaction
+   * only then (a continuation sends just the parent video and the prompt),
+   * and counts the parent as a source video, since the edit sends it back.
+   */
+  get hasParentItem(): boolean {
+    return (
+      this.currentMode === 'Ingredients to Video' &&
+      this.parentMediaItemId !== null &&
+      this.referenceIsParent() &&
+      this.referenceImages.length === 0 &&
+      !this.referenceAudio
+    );
+  }
+
+  /**
+   * Tells the user whether the parent item is being edited. Reference images
+   * and audio stay attached; they keep the edit from continuing until the user
+   * removes them.
+   */
+  private notifyEditState(): void {
+    this._snackBar.open(
+      this.hasParentItem
+        ? 'Multi-turn conversational mode activated. Modifying current video!'
+        : 'Edit with Omni only continues the video with no other reference images or audio. Remove them to modify the current video.',
+      'OK',
+      {duration: 5000},
+    );
+  }
+
+  private referenceIsParent(): boolean {
+    return (
+      this.referenceVideo?.type === 'media_item' &&
+      this.referenceVideo.id === this.parentMediaItemId &&
+      (this.referenceVideo.index ?? 0) === this.parentMediaIndex
+    );
+  }
+
+  private clearParentItem(): void {
+    this.parentMediaItemId = null;
+    this.parentMediaIndex = 0;
+    this.forgetParentDuration();
+  }
+
+  private forgetParentDuration(): void {
+    this.parentDurationSeconds = null;
+    this.parentDurationLookup?.unsubscribe();
+    this.parentDurationLookup = null;
+  }
+
+  /**
+   * The duration an Edit with Omni request must take: Vertex refuses an edit
+   * that differs in length from the video it edits. Null (no lock) unless the
+   * parent's duration is known and the selected model offers it.
+   */
+  get editDuration(): number | null {
+    if (!this.hasParentItem || this.parentDurationSeconds === null) {
+      return null;
+    }
+    const offered = durationsFor(this.currentModelConfig());
+    return offered.includes(this.parentDurationSeconds)
+      ? this.parentDurationSeconds
+      : null;
+  }
+
+  /**
+   * Reads the parent item's duration unless it is already known. The feed and
+   * the detail page navigate here without it. A failure, or an item with no
+   * duration, leaves the edit unlocked: the backend takes the parent's
+   * duration either way. Ending the edit or moving to another item cancels
+   * the read (forgetParentDuration), so a late answer never applies.
+   */
+  private lookUpParentDuration(): void {
+    const parentId = this.parentMediaItemId;
+    if (parentId === null || this.parentDurationSeconds !== null) return;
+    this.parentDurationLookup?.unsubscribe();
+    this.parentDurationLookup = this.service
+      .getVeoMediaItem(parentId)
+      .subscribe({
+        next: item => {
+          this.setParentDuration(item.durationSeconds);
+          this.saveState();
+        },
+        error: () => {},
+      });
+  }
+
+  private setParentDuration(seconds: number | null | undefined): void {
+    const whole = Math.round(seconds ?? 0);
+    this.parentDurationSeconds = whole >= 1 ? whole : null;
+  }
+
+  get hasSourceVideoInput(): boolean {
+    return (
+      this.hasParentItem ||
+      this.currentMode === 'Extend Video' ||
+      (this.currentMode === 'Frames to Video' && this._input1IsVideo)
+    );
+  }
+
+  get hasEndFrameInput(): boolean {
+    return (
+      this.currentMode === 'Frames to Video' &&
+      (this.endImageAssetId !== null || !!this.sourceMediaItems[1])
+    );
+  }
+
+  /**
+   * Moves a duration the API would reject for this request to the longest one
+   * the model takes. Two things shorten the list: Omni 1.2 allows 15s only for
+   * plain text or a start frame, so a 15s pick drops to 10s once a reference,
+   * an end frame or a source video is added; and a switch to a model with a
+   * shorter list (Edit with Omni, a remix, the picker) leaves the old pick
+   * behind. Runs from saveState (every attach, clear, mode and model change),
+   * from restoreState so a restored pick is what the chip shows, and again
+   * when the request is built, for paths that set the model directly.
+   */
+  private applyDurationLimit(): void {
+    const config = this.currentModelConfig();
+    if (!config) return;
+    // An edit is as long as the video it edits, whatever the limits say.
+    const locked = this.editDuration;
+    if (locked !== null) {
+      this.searchRequest.durationSeconds = locked;
+      return;
+    }
+    const allowed = durationsFor(config, {
+      hasReferences: this.hasReferenceInputs,
+      hasSourceVideo: this.hasSourceVideoInput,
+      hasEndFrame: this.hasEndFrameInput,
+    });
+    const longest = allowed.at(-1);
+    if (longest && !allowed.includes(this.searchRequest.durationSeconds)) {
+      this.searchRequest.durationSeconds = longest;
+    }
+  }
+
+  /**
+   * The attached Ingredients to Video input that `model` cannot take, or null
+   * if it can take them all.
+   */
+  private unsupportedInput(
+    model: GenerationModelConfig | undefined,
+  ): string | null {
+    const capabilities = model?.capabilities;
+    if (!capabilities) return null;
+    if (
+      (this.referenceVideo || this.referenceAudio) &&
+      !capabilities.supportsReferenceMedia
+    ) {
+      return 'a reference video or audio';
+    }
+    if (this.referenceAudio && !capabilities.supportsAudioReference) {
+      return 'a reference audio';
+    }
+    if (
+      this.referenceImages.length > 0 &&
+      (!capabilities.supportedModes?.includes('Ingredients to Video') ||
+        this.referenceImages.length > capabilities.maxReferenceImages)
+    ) {
+      return this.referenceImages.length === 1
+        ? 'a reference image'
+        : `${this.referenceImages.length} reference images`;
+    }
+    return null;
+  }
+
+  /**
+   * Why the current model cannot run with the attached inputs. The backend
+   * would drop or reject them, so generation is blocked until the user
+   * removes them or picks another model.
+   */
+  get inputsBlockedNotice(): string | null {
+    if (this.currentMode !== 'Ingredients to Video') return null;
+    const model = this.currentModelConfig();
+    const input = this.unsupportedInput(model);
+    return input && model
+      ? `${model.viewValue} can't use ${input}. Remove it, or pick a model that accepts it.`
+      : null;
+  }
+
+  /** What the prompt box shows by the model picker, if anything. */
+  get modelNotice(): {text: string; blocking: boolean} | null {
+    const blocked = this.inputsBlockedNotice;
+    if (blocked) return {text: blocked, blocking: true};
+    return this.modelSwitchNotice
+      ? {text: this.modelSwitchNotice, blocking: false}
+      : null;
+  }
+
+  /**
+   * Keeps the chosen model when it can take the attached inputs. Otherwise
+   * switches to the first model that can, and says so by the model picker.
+   */
+  private ensureModelTakesInputs(): void {
+    const current = this.currentModelConfig();
+    const input = this.unsupportedInput(current);
+    if (!current || !input) return;
+    const fallback = this.generationModels.find(m => !this.unsupportedInput(m));
+    // With no model to fall back to, the submit check blocks instead.
+    if (!fallback) return;
+    this.selectModel(fallback);
+    this.modelSwitchNotice =
+      `Switched from ${current.viewValue} to ${fallback.viewValue}, which ` +
+      `accepts ${input}.` +
+      (fallback.capabilities.supportedResolutions.length
+        ? ''
+        : ' It renders at 720p.');
   }
 
   selectComposition(composition: string): void {
@@ -545,16 +841,23 @@ export class VideoComponent implements OnInit, AfterViewInit {
     }
 
     // If we are entering Frames to Video mode, ensure we only keep image inputs.
+    // Reset the slots directly: clearInput would move a video from slot 2
+    // into slot 1 and run updateModeAndNotify, which switches to Extend Video
+    // and clears the prompt before this mode is set.
     if (mode === 'Frames to Video') {
       if (this.image1Preview && this._input1IsVideo) {
-        this.clearVideo(1);
+        this.resetSlot(1);
       }
       if (this.image2Preview && this._input2IsVideo) {
-        this.clearVideo(2);
+        this.resetSlot(2);
       }
     }
 
     this.currentMode = mode;
+    // The edit ends with the mode it was made in.
+    if (mode !== 'Ingredients to Video') {
+      this.clearParentItem();
+    }
 
     if (mode === 'Extend Video') {
       this.isExtensionMode = true;
@@ -577,6 +880,13 @@ export class VideoComponent implements OnInit, AfterViewInit {
   }
 
   searchTerm() {
+    if (this.uploads.any) {
+      handleInfoSnackbar(
+        this._snackBar,
+        'Wait for the upload to finish, then generate.',
+      );
+      return;
+    }
     const activeWorkspaceId = this.workspaceStateService.getActiveWorkspaceId();
     if (!activeWorkspaceId) {
       handleErrorSnackbar(
@@ -653,6 +963,12 @@ export class VideoComponent implements OnInit, AfterViewInit {
       return;
     }
 
+    const blocked = this.inputsBlockedNotice;
+    if (blocked) {
+      handleInfoSnackbar(this._snackBar, blocked);
+      return;
+    }
+
     const hasSourceAssets = this.startImageAssetId || this.endImageAssetId;
     const hasSourceMediaItems = this.sourceMediaItems.some(i => !!i);
     const isVeo3 = [
@@ -723,6 +1039,10 @@ export class VideoComponent implements OnInit, AfterViewInit {
       }
     }
 
+    // Some paths (remix, templates) set the model directly, so clamp here too.
+    this.applyOutputsLimit();
+    this.applyResolutionLimit();
+    this.applyDurationLimit();
     const payload: VeoRequest = {
       ...this.searchRequest,
       startImageAssetId:
@@ -769,7 +1089,10 @@ export class VideoComponent implements OnInit, AfterViewInit {
               index: this.referenceAudio.index,
             }
           : undefined,
-      parentMediaItemId: this.parentMediaItemId ?? undefined,
+      parentMediaItemId: this.hasParentItem
+        ? (this.parentMediaItemId ?? undefined)
+        : undefined,
+      parentMediaIndex: this.hasParentItem ? this.parentMediaIndex : undefined,
     };
 
     // TODO: Add notification when video is completed after the pooling
@@ -836,7 +1159,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
       prompt: '',
       generationModel: 'veo-3.0-generate-001',
       aspectRatio: '16:9',
-      numberOfMedia: 1,
+      numberOfMedia: DEFAULT_OUTPUTS,
       style: null,
       lighting: null,
       colorAndTone: null,
@@ -847,6 +1170,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
       useBrandGuidelines: false,
       enhancePrompt: false,
     };
+    this.preferredOutputs = DEFAULT_OUTPUTS;
     this.videoStateService.resetState();
   }
 
@@ -860,8 +1184,8 @@ export class VideoComponent implements OnInit, AfterViewInit {
     }
 
     if (this.templateParams.numMedia) {
-      console.log('Setting number of images:', this.templateParams.numMedia);
-      this.searchRequest.numberOfMedia = this.templateParams.numMedia;
+      this.preferredOutputs = this.templateParams.numMedia;
+      this.applyOutputsLimit();
     }
 
     if (this.templateParams.model) {
@@ -872,6 +1196,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
       if (modelOption) {
         this.searchRequest.generationModel = modelOption.value;
         this.selectedGenerationModel = modelOption.viewValue;
+        this.applyOutputsLimit();
       }
     }
 
@@ -1061,8 +1386,12 @@ export class VideoComponent implements OnInit, AfterViewInit {
 
   uploadImageDirectly(file: File, imageNumber: NumPos) {
     this.isLoading = true;
-    this.sourceAssetService
-      .uploadAsset(file, {assetType: AssetTypeEnum.GENERIC_IMAGE})
+    this.uploads
+      .track(
+        this.sourceAssetService.uploadAsset(file, {
+          assetType: AssetTypeEnum.GENERIC_IMAGE,
+        }),
+      )
       .pipe(finalize(() => (this.isLoading = false)))
       .subscribe({
         next: (asset: SourceAssetResponseDto) => {
@@ -1098,7 +1427,6 @@ export class VideoComponent implements OnInit, AfterViewInit {
       if (result && result.id) {
         this.processInput(result, data.num);
         this.updateModeAndNotify();
-        this.saveState();
       }
     });
   }
@@ -1115,8 +1443,8 @@ export class VideoComponent implements OnInit, AfterViewInit {
   uploadVideoDirectly(file: File, imageNumber: NumPos) {
     this.isLoading = true;
     // No aspectRatio is sent for videos, so we don't pass the second argument
-    this.sourceAssetService
-      .uploadAsset(file)
+    this.uploads
+      .track(this.sourceAssetService.uploadAsset(file))
       .pipe(finalize(() => (this.isLoading = false)))
       .subscribe({
         next: (asset: SourceAssetResponseDto) => {
@@ -1130,24 +1458,9 @@ export class VideoComponent implements OnInit, AfterViewInit {
       });
   }
 
-  onDrop(event: DragEvent, imageNumber: NumPos) {
-    event.preventDefault();
-    const file = event.dataTransfer?.files[0];
-    if (file) {
-      if (file.type.startsWith('image/')) {
-        // If it's an IMAGE, upload it directly
-        this.uploadImageDirectly(file, imageNumber);
-      } else if (file.type.startsWith('video/')) {
-        // If it's a VIDEO, upload it directly
-        this.uploadVideoDirectly(file, imageNumber);
-      } else {
-        handleErrorSnackbar(
-          this._snackBar,
-          {message: 'Unsupported file type.'},
-          'File Upload',
-        );
-      }
-    }
+  /** A file dropped or pasted onto a start/end slot of the prompt box. */
+  onSlotFileAdded({num, file}: {num: NumPos; file: File}) {
+    this.handleFileUpload(file, num);
   }
 
   clearInput(imageNumber: NumPos) {
@@ -1174,6 +1487,20 @@ export class VideoComponent implements OnInit, AfterViewInit {
     }
 
     this.updateModeAndNotify();
+  }
+
+  /** Empties one slot, with none of clearInput's moving or mode switching. */
+  private resetSlot(imageNumber: NumPos) {
+    if (imageNumber === 1) {
+      this.startImageAssetId = null;
+      this.image1Preview = null;
+      this._input1IsVideo = false;
+    } else {
+      this.endImageAssetId = null;
+      this.image2Preview = null;
+      this._input2IsVideo = false;
+    }
+    this.clearSourceMediaItem(imageNumber);
   }
 
   clearVideo(imageNumber: NumPos) {
@@ -1242,12 +1569,19 @@ export class VideoComponent implements OnInit, AfterViewInit {
     this.endImageAssetId = null;
     this.isExtensionMode = false;
     this.isConcatenateMode = false;
+    this.clearParentItem();
     // Note: active video jobs are intentionally NOT cleared here. Resetting the
     // inputs (e.g. for a remix/extend flow) must not wipe other in-flight or
     // finished generations the user still wants to see.
   }
 
+  /** Switches mode to match the slots, then saves so the duration follows. */
   private updateModeAndNotify() {
+    this.switchModeToMatchInputs();
+    this.saveState();
+  }
+
+  private switchModeToMatchInputs() {
     if (this._input1IsVideo && this._input2IsVideo) {
       if (this.currentMode !== 'Concatenate Video') {
         this.currentMode = 'Concatenate Video';
@@ -1320,6 +1654,11 @@ export class VideoComponent implements OnInit, AfterViewInit {
     return anyInputIsVideo ? 'video/mp4' : 'image/*';
   }
 
+  /** What the prompt box's start/end slots accept from a drop or paste. */
+  get slotAcceptTypes(): string {
+    return this.getMimeTypeForSelector() ?? 'image/*,video/*';
+  }
+
   private applyRemixState(remixState: {
     prompt?: string;
     startImageAssetId?: number;
@@ -1352,10 +1691,13 @@ export class VideoComponent implements OnInit, AfterViewInit {
     if (remixState.startImageAssetId) {
       this.startImageAssetId = remixState.startImageAssetId;
       this.sourceMediaItems[0] = null;
+      // Only Frames to Video sends asset frames with the request.
+      this.currentMode = 'Frames to Video';
     }
     if (remixState.endImageAssetId) {
       this.endImageAssetId = remixState.endImageAssetId;
       this.sourceMediaItems[1] = null;
+      this.currentMode = 'Frames to Video';
     }
     if (remixState.startImagePreviewUrl)
       this.image1Preview = remixState.startImagePreviewUrl;
@@ -1404,6 +1746,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
       this.currentMode = 'Ingredients to Video';
       if (remixState.parentMediaItemId !== undefined) {
         this.parentMediaItemId = remixState.parentMediaItemId;
+        this.parentMediaIndex = remixState.parentMediaIndex ?? 0;
       }
     }
 
@@ -1443,16 +1786,35 @@ export class VideoComponent implements OnInit, AfterViewInit {
       );
       if (modelOption) this.selectModel(modelOption);
     }
+
+    this.lookUpParentDuration();
+
+    // References restored from before keep this edit from continuing.
+    if (
+      remixState.isOmniMode &&
+      this.parentMediaItemId !== null &&
+      this.referenceIsParent() &&
+      !this.hasParentItem
+    ) {
+      this.notifyEditState();
+    }
   }
 
   handleEditWithOmni(event: {mediaItem: MediaItem; selectedIndex: number}) {
     this.parentMediaItemId = event.mediaItem.id;
+    this.parentMediaIndex = event.selectedIndex;
+    this.forgetParentDuration();
+    this.setParentDuration(event.mediaItem.durationSeconds);
     this.currentMode = 'Ingredients to Video';
     this.selectedMode.set('Ingredients to Video');
 
-    const omniModel = this.generationModels.find(
-      m => m.value === 'gemini-omni-1.1-flash-preview',
-    );
+    // The item's own model, so the backend can continue its interaction.
+    const itemModel = editWithOmniModel(event.mediaItem.model);
+    const omniModel =
+      this.generationModels.find(m => m.value === itemModel) ??
+      this.generationModels.find(
+        m => m.value === 'gemini-omni-1.1-flash-preview',
+      );
     if (omniModel) {
       this.selectModel(omniModel);
     }
@@ -1466,12 +1828,9 @@ export class VideoComponent implements OnInit, AfterViewInit {
     };
 
     this.saveState();
+    this.lookUpParentDuration();
 
-    this._snackBar.open(
-      'Multi-turn conversational mode activated. Modifying current video!',
-      'OK',
-      {duration: 5000},
-    );
+    this.notifyEditState();
   }
 
   handleExtendWithAi(event: {mediaItem: MediaItem; selectedIndex: number}) {
@@ -1546,7 +1905,9 @@ export class VideoComponent implements OnInit, AfterViewInit {
           };
         }
       }
-      this.handleOmniModelSwitch();
+      // Another reference ends the edit of the parent.
+      if (!this.referenceIsParent()) this.clearParentItem();
+      this.ensureModelTakesInputs();
       this.saveState();
     });
   }
@@ -1554,6 +1915,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
   clearReferenceVideo(event: Event): void {
     event.stopPropagation();
     this.referenceVideo = null;
+    this.clearParentItem();
     this.saveState();
   }
 
@@ -1588,7 +1950,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
           index: res.selectedIndex,
         };
       }
-      this.handleOmniModelSwitch();
+      this.ensureModelTakesInputs();
       this.saveState();
     });
   }
@@ -1597,41 +1959,6 @@ export class VideoComponent implements OnInit, AfterViewInit {
     event.stopPropagation();
     this.referenceAudio = null;
     this.saveState();
-  }
-
-  private handleOmniModelSwitch(): void {
-    if (this.referenceVideo || this.referenceAudio) {
-      const currentModel = this.searchRequest.generationModel;
-      if (isOmniModelValue(currentModel)) {
-        return;
-      }
-      const omniModel = this.generationModels.find(m =>
-        isOmniModelValue(m.value),
-      );
-      if (omniModel) {
-        if (this.searchRequest.generationModel !== omniModel.value) {
-          this.selectModel(omniModel);
-          handleSuccessSnackbar(
-            this._snackBar,
-            "We've switched to the Gemini Omni model, as this one supports video and audio references.",
-          );
-        }
-      } else {
-        const veo31Model = this.generationModels.find(
-          m => m.value === 'veo-3.1-generate-001',
-        );
-        if (
-          veo31Model &&
-          this.searchRequest.generationModel !== veo31Model.value
-        ) {
-          this.selectModel(veo31Model);
-          handleSuccessSnackbar(
-            this._snackBar,
-            "We've switched to the Veo 3.1 model, as this one supports reference inputs.",
-          );
-        }
-      }
-    }
   }
 
   openImageSelectorForReference(): void {
@@ -1687,26 +2014,35 @@ export class VideoComponent implements OnInit, AfterViewInit {
     });
   }
 
-  // Called when DROPPING a file on the new drop zone
-  onReferenceImageDrop(event: DragEvent) {
-    event.preventDefault();
-    if (this.referenceImages.length >= 3) return;
-    const file = event.dataTransfer?.files[0];
-    if (file && file.type.startsWith('image/')) {
-      // For a direct drop, go straight to the cropper
-      ImageCropperDialogComponent.open(this.dialog, {
-        imageFile: file,
-      }).subscribe(result => {
-        if (result && result.id) {
+  /**
+   * Reference images dropped or pasted onto the prompt box. They upload
+   * straight away; the edit overlay on each thumbnail opens the cropper.
+   */
+  onReferenceFilesAdded(files: File[]): void {
+    uploadReferenceFiles(
+      files,
+      {
+        maxReferences: () =>
+          this.currentModelConfig()?.capabilities.maxReferenceImages ?? 3,
+        referenceCount: () => this.referenceImages.length,
+        takesReferences: () => this.currentMode === 'Ingredients to Video',
+        upload: file =>
+          this.uploads.track(
+            this.sourceAssetService.uploadAsset(file, {
+              assetType: AssetTypeEnum.GENERIC_IMAGE,
+            }),
+          ),
+        add: asset => {
           this.referenceImages.push({
-            sourceAssetId: result.id,
-            previewUrl: result.presignedUrl || '',
+            sourceAssetId: asset.id,
+            previewUrl: asset.presignedUrl || '',
           });
           this.handleReferenceImageAdded();
           this.saveState();
-        }
-      });
-    }
+        },
+      },
+      this._snackBar,
+    );
   }
 
   private handleReferenceImageAdded(): void {
@@ -1727,39 +2063,8 @@ export class VideoComponent implements OnInit, AfterViewInit {
         this.updateModeAndNotify();
         this._snackBar.open(snackbarMessage, 'OK', {duration: 5000});
       }
-
-      const currentModel = this.searchRequest.generationModel;
-      if (isOmniModelValue(currentModel)) {
-        // Already on an Omni model
-      } else {
-        const omniModel = this.generationModels.find(m =>
-          isOmniModelValue(m.value),
-        );
-        if (omniModel) {
-          if (this.searchRequest.generationModel !== omniModel.value) {
-            this.selectModel(omniModel);
-            handleSuccessSnackbar(
-              this._snackBar,
-              "We've switched to the Gemini Omni model for you, as this one supports reference images.",
-            );
-          }
-        } else {
-          const veo31Model = this.generationModels.find(
-            m => m.value === 'veo-3.1-generate-001',
-          );
-          if (
-            veo31Model &&
-            this.searchRequest.generationModel !== veo31Model.value
-          ) {
-            this.selectModel(veo31Model);
-            handleSuccessSnackbar(
-              this._snackBar,
-              "We've switched to the Veo 3.1 model for you, as this one supports reference images.",
-            );
-          }
-        }
-      }
     }
+    this.ensureModelTakesInputs();
   }
 
   clearReferenceImage(index: number, event: MouseEvent) {
@@ -1813,7 +2118,6 @@ export class VideoComponent implements OnInit, AfterViewInit {
       this.currentMode = 'Ingredients to Video';
     }
     this.updateModeAndNotify();
-    this.saveState();
   }
 
   promptText = signal<string>('');
@@ -1827,7 +2131,6 @@ export class VideoComponent implements OnInit, AfterViewInit {
   // Selected values
   selectedMode = signal<string>('Text to Video');
   selectedNewAspectRatio = signal<string>('Landscape (16:9)');
-  selectedOutputs = signal<number>(1);
   selectedModel = signal<string>('Veo 3.1 - Fast');
   selectedPreset = signal<string>('');
 
@@ -1871,14 +2174,6 @@ export class VideoComponent implements OnInit, AfterViewInit {
     this.selectedNewAspectRatio.set(ratio);
     this.isSettingsDropdownOpen.set(null);
     console.log('Selected Aspect Ratio:', ratio);
-  }
-
-  selectOutputs(count: number) {
-    this.selectedOutputs.set(count);
-    this.searchRequest.numberOfMedia = count;
-    this.saveState();
-    this.isSettingsDropdownOpen.set(null);
-    console.log('Selected Outputs:', count);
   }
 
   selectNewModel(model: string) {
