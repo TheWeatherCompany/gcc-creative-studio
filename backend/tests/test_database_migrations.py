@@ -28,6 +28,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from fastapi import FastAPI
 
+from bootstrap import bootstrap
 from main import lifespan
 from src import database_migrations
 from src.config.config_service import config_service
@@ -60,9 +61,10 @@ HEAD, ANCESTOR = _real_revisions()
 class FakeConnection:
     """An asyncpg connection stand-in that records every statement."""
 
-    def __init__(self, revisions):
+    def __init__(self, revisions, statements=None):
         self.revisions = revisions
-        self.statements = []
+        # Shared with the faked Alembic spawn when ordering matters.
+        self.statements = [] if statements is None else statements
         self.closed = False
 
     async def execute(self, sql, *_args):
@@ -82,32 +84,36 @@ class FakeConnection:
 
 @pytest.fixture(name="database")
 def fixture_database():
-    """Fakes get_connection; set .revisions to what alembic_version holds."""
-    connections = []
+    """Fakes get_connection; set .revisions to what alembic_version holds.
+
+    .statements is one ordered log across every connection.
+    """
 
     class Database:
         revisions = [HEAD]
-
-        @property
-        def statements(self):
-            return [sql for conn in connections for sql in conn.statements]
+        statements = []
 
     database = Database()
 
     async def get_connection():
-        conn = FakeConnection(database.revisions)
-        connections.append(conn)
-        return conn
+        return FakeConnection(database.revisions, database.statements)
 
     with patch.object(database_migrations, "get_connection", get_connection):
         yield database
 
 
-def _alembic_exits(returncode, stderr=b""):
+def _alembic_exits(returncode, stderr=b"", log=None):
+    """Fakes the Alembic subprocess; records its argv in log if given."""
     process = MagicMock()
     process.returncode = returncode
     process.communicate = AsyncMock(return_value=(b"", stderr))
-    return AsyncMock(return_value=process)
+
+    async def spawn(*argv, **_kwargs):
+        if log is not None:
+            log.append(" ".join(argv[1:]))
+        return process
+
+    return AsyncMock(side_effect=spawn)
 
 
 @pytest.mark.anyio
@@ -176,14 +182,18 @@ async def test_disabled_mode_never_locks_or_spawns_alembic(database):
 
 @pytest.mark.anyio
 async def test_enabled_mode_upgrades_under_the_lock(database):
-    """Default settings at head: the upgrade runs, between lock and unlock."""
-    spawn = _alembic_exits(0)
+    """Default settings at head: the upgrade runs, between lock and unlock.
+
+    Spawning Alembic outside the lock would let every replica migrate at
+    once, so the spawn is ordered against the SQL in one log.
+    """
+    spawn = _alembic_exits(0, log=database.statements)
     with patch("src.database_migrations.asyncio.create_subprocess_exec", spawn):
         await REAL_RUN_PENDING_MIGRATIONS()
 
-    assert spawn.call_args.args[1:] == ("upgrade", "head")
-    assert database.statements[:2] == [
+    assert database.statements[:3] == [
         "SELECT pg_advisory_lock($1)",
+        "upgrade head",
         "SELECT pg_advisory_unlock($1)",
     ]
 
@@ -313,3 +323,32 @@ async def test_connection_closes_when_unlock_fails():
         await database_migrations.upgrade_database()
 
     assert conn.closed
+
+
+@pytest.mark.anyio
+async def test_bootstrap_upgrades_even_with_the_startup_switch_off():
+    """Bootstrap seeds rows straight after, so it never skips the upgrade."""
+    order = []
+
+    async def upgrade():
+        order.append("upgrade")
+
+    async def seed(*_args):
+        order.append("seed")
+
+    session = MagicMock()
+    session.return_value.__aenter__ = AsyncMock(return_value=MagicMock())
+    session.return_value.__aexit__ = AsyncMock(return_value=False)
+    with (
+        patch.object(config_service, "RUN_MIGRATIONS_ON_STARTUP", False),
+        patch.object(database_migrations, "upgrade_database", upgrade),
+        patch.object(bootstrap, "async_session_local", session),
+        patch.object(bootstrap, "ensure_admin_user_exists", seed),
+        patch.object(bootstrap, "ensure_default_workspace_exists", seed),
+        patch.object(bootstrap, "seed_vto_assets", seed),
+        patch.object(bootstrap, "seed_media_templates", seed),
+        patch.object(bootstrap, "cleanup_connector", AsyncMock()),
+    ):
+        await bootstrap.main()
+
+    assert order == ["upgrade"] + ["seed"] * 4
