@@ -240,8 +240,9 @@ CAPPING_INPUTS = {
     "reference image": {"reference_images": [ReferenceImageDto(asset_id=1)]},
     "reference video": {"reference_video": ASSET},
     "source video": {"source_video_asset_id": ASSET},
-    # A parent item lifts no cap, but it does not lift one either: only the
-    # parent's own video as the reference video is the edit (see below).
+    # A parent item adds no cap of its own, and it does not lift one set by
+    # other inputs: only the parent's picked take as the reference video is
+    # the edit (see below).
     "parent item with a reference image": {
         "parent_media_item_id": 1,
         "reference_video": PARENT_VIDEO,
@@ -254,6 +255,11 @@ CAPPING_INPUTS = {
     "parent item with a source video": {
         "parent_media_item_id": 1,
         "source_video_asset_id": ASSET,
+    },
+    "reference video that is another take of the parent": {
+        "parent_media_item_id": 1,
+        "parent_media_index": 1,
+        "reference_video": {"id": 1, "type": "media_item", "index": 0},
     },
     "reference video that is another media item": {
         "parent_media_item_id": 1,
@@ -337,10 +343,15 @@ def test_omni_1_2_caps_duration_at_10s_for_capping_inputs(inputs):
     "inputs",
     [
         {"parent_media_item_id": 1, "reference_video": PARENT_VIDEO},
+        {
+            "parent_media_item_id": 1,
+            "parent_media_index": 2,
+            "reference_video": {"id": 1, "type": "media_item", "index": 2},
+        },
         # A stale parent (its video no longer attached) is no capping input.
         {"parent_media_item_id": 1},
     ],
-    ids=["edit of the parent", "parent item alone"],
+    ids=["edit of the parent", "edit of a later take", "parent item alone"],
 )
 def test_omni_1_2_parent_item_keeps_the_longest_duration(inputs):
     dto = CreateVeoDto(

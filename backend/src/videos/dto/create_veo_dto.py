@@ -282,14 +282,17 @@ class CreateVeoDto(BaseDto):
             )
 
         # Validate model-specific duration limits
-        # Edit with Omni sends the parent's own video as the reference video.
+        # Edit with Omni sends the parent's picked take as the reference video.
         # That is the edit, not an extra reference, so it keeps the longest
-        # duration; the service gives it the parent's.
+        # duration; the service gives it the parent's. The service applies the
+        # same test (item, type and take index) before it treats a request as
+        # an edit, so keep the two in step.
         reference_video_is_parent = bool(
             self.parent_media_item_id is not None
             and self.reference_video
             and self.reference_video.type == "media_item"
             and self.reference_video.id == self.parent_media_item_id
+            and (self.reference_video.index or 0) == self.parent_media_index
         )
         max_duration = model.max_video_duration(
             has_any_references=(

@@ -707,7 +707,11 @@ def _process_video_in_background(
                                 )
                                 if parent_media_item and ref_is_parent:
                                     # Vertex wants an edit to be as long as
-                                    # the video it edits.
+                                    # the video it edits. That holds whatever
+                                    # else is attached, so the parent's length
+                                    # also wins over the 10s the DTO allows
+                                    # with other references: a shorter request
+                                    # would be refused for the mismatch.
                                     omni_duration = _edit_duration_seconds(
                                         parent_media_item,
                                         request_dto.duration_seconds,
