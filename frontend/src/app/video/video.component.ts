@@ -44,6 +44,8 @@ import {
   MODEL_CONFIGS,
   DEFAULT_OUTPUTS,
   clampOutputs,
+  durationsFor,
+  editWithOmniModel,
   maxOutputsFor,
 } from '../common/config/model-config';
 import {JobStatus, MediaItem} from '../common/models/media-item.model';
@@ -126,6 +128,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
   referenceVideo: ReferenceVideo | null = null;
   referenceAudio: ReferenceAudio | null = null;
   parentMediaItemId: number | null = null;
+  parentMediaIndex = 0;
   currentMode = 'Text to Video';
   modes = [
     {value: 'Text to Video', icon: 'description', label: 'Text to Video'},
@@ -335,6 +338,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
   }
 
   public saveState() {
+    this.applyDurationLimit();
     this.videoStateService.updateState({
       prompt: this.searchRequest.prompt,
       aspectRatio: this.searchRequest.aspectRatio,
@@ -381,6 +385,9 @@ export class VideoComponent implements OnInit, AfterViewInit {
     this.referenceImagesType = state.referenceImagesType || 'ASSET';
     this.referenceVideo = state.referenceVideo || null;
     this.referenceAudio = state.referenceAudio || null;
+    // The feed composer shares this state and offers 15s, which the restored
+    // inputs here may not allow; clamp now so the chip matches what is sent.
+    this.applyDurationLimit();
 
     this.negativePhrases = state.negativePrompt
       ? state.negativePrompt.split(', ').filter(Boolean)
@@ -538,6 +545,104 @@ export class VideoComponent implements OnInit, AfterViewInit {
   }
 
   /**
+   * The three inputs below mirror what searchTerm sends in the current mode;
+   * an input that is attached but not sent (a reference left over from another
+   * mode) does not count.
+   */
+  get hasReferenceInputs(): boolean {
+    return (
+      this.currentMode === 'Ingredients to Video' &&
+      (this.referenceImages.length > 0 ||
+        !!this.referenceVideo ||
+        !!this.referenceAudio)
+    );
+  }
+
+  /**
+   * Whether this is an Edit with Omni request: the parent item is sent only
+   * while its picked take is still the reference video in Ingredients to
+   * Video and nothing else is attached. The backend continues the interaction
+   * only then (a continuation sends just the parent video and the prompt),
+   * and counts the parent as a source video, since the edit sends it back.
+   */
+  get hasParentItem(): boolean {
+    return (
+      this.currentMode === 'Ingredients to Video' &&
+      this.parentMediaItemId !== null &&
+      this.referenceIsParent() &&
+      this.referenceImages.length === 0 &&
+      !this.referenceAudio
+    );
+  }
+
+  /**
+   * Tells the user whether the parent item is being edited. Reference images
+   * and audio stay attached; they keep the edit from continuing until the user
+   * removes them.
+   */
+  private notifyEditState(): void {
+    this._snackBar.open(
+      this.hasParentItem
+        ? 'Multi-turn conversational mode activated. Modifying current video!'
+        : 'Edit with Omni only continues the video with no other reference images or audio. Remove them to modify the current video.',
+      'OK',
+      {duration: 5000},
+    );
+  }
+
+  private referenceIsParent(): boolean {
+    return (
+      this.referenceVideo?.type === 'media_item' &&
+      this.referenceVideo.id === this.parentMediaItemId &&
+      (this.referenceVideo.index ?? 0) === this.parentMediaIndex
+    );
+  }
+
+  private clearParentItem(): void {
+    this.parentMediaItemId = null;
+    this.parentMediaIndex = 0;
+  }
+
+  get hasSourceVideoInput(): boolean {
+    return (
+      this.hasParentItem ||
+      this.currentMode === 'Extend Video' ||
+      (this.currentMode === 'Frames to Video' && this._input1IsVideo)
+    );
+  }
+
+  get hasEndFrameInput(): boolean {
+    return (
+      this.currentMode === 'Frames to Video' &&
+      (this.endImageAssetId !== null || !!this.sourceMediaItems[1])
+    );
+  }
+
+  /**
+   * Moves a duration the API would reject for this request to the longest one
+   * the model takes. Two things shorten the list: Omni 1.2 allows 15s only for
+   * plain text or a start frame, so a 15s pick drops to 10s once a reference,
+   * an end frame or a source video is added; and a switch to a model with a
+   * shorter list (Edit with Omni, a remix, the picker) leaves the old pick
+   * behind. Runs from saveState (every attach, clear, mode and model change),
+   * from restoreState so a restored pick is what the chip shows, and again
+   * when the request is built, for paths that set the model directly.
+   */
+  private applyDurationLimit(): void {
+    const config = this.currentModelConfig();
+    if (!config) return;
+    const allowed = durationsFor(config, {
+      hasReferences: this.hasReferenceInputs,
+      hasSourceVideo: this.hasSourceVideoInput,
+      hasEndFrame: this.hasEndFrameInput,
+    });
+    const longest = allowed.at(-1);
+    if (longest && !allowed.includes(this.searchRequest.durationSeconds)) {
+      this.searchRequest.durationSeconds = longest;
+    }
+  }
+
+  /**
    * The attached Ingredients to Video input that `model` cannot take, or null
    * if it can take them all.
    */
@@ -551,6 +656,9 @@ export class VideoComponent implements OnInit, AfterViewInit {
       !capabilities.supportsReferenceMedia
     ) {
       return 'a reference video or audio';
+    }
+    if (this.referenceAudio && !capabilities.supportsAudioReference) {
+      return 'a reference audio';
     }
     if (
       this.referenceImages.length > 0 &&
@@ -683,6 +791,10 @@ export class VideoComponent implements OnInit, AfterViewInit {
     }
 
     this.currentMode = mode;
+    // The edit ends with the mode it was made in.
+    if (mode !== 'Ingredients to Video') {
+      this.clearParentItem();
+    }
 
     if (mode === 'Extend Video') {
       this.isExtensionMode = true;
@@ -867,6 +979,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
     // Some paths (remix, templates) set the model directly, so clamp here too.
     this.applyOutputsLimit();
     this.applyResolutionLimit();
+    this.applyDurationLimit();
     const payload: VeoRequest = {
       ...this.searchRequest,
       startImageAssetId:
@@ -913,7 +1026,10 @@ export class VideoComponent implements OnInit, AfterViewInit {
               index: this.referenceAudio.index,
             }
           : undefined,
-      parentMediaItemId: this.parentMediaItemId ?? undefined,
+      parentMediaItemId: this.hasParentItem
+        ? (this.parentMediaItemId ?? undefined)
+        : undefined,
+      parentMediaIndex: this.hasParentItem ? this.parentMediaIndex : undefined,
     };
 
     // TODO: Add notification when video is completed after the pooling
@@ -1248,7 +1364,6 @@ export class VideoComponent implements OnInit, AfterViewInit {
       if (result && result.id) {
         this.processInput(result, data.num);
         this.updateModeAndNotify();
-        this.saveState();
       }
     });
   }
@@ -1391,12 +1506,19 @@ export class VideoComponent implements OnInit, AfterViewInit {
     this.endImageAssetId = null;
     this.isExtensionMode = false;
     this.isConcatenateMode = false;
+    this.clearParentItem();
     // Note: active video jobs are intentionally NOT cleared here. Resetting the
     // inputs (e.g. for a remix/extend flow) must not wipe other in-flight or
     // finished generations the user still wants to see.
   }
 
+  /** Switches mode to match the slots, then saves so the duration follows. */
   private updateModeAndNotify() {
+    this.switchModeToMatchInputs();
+    this.saveState();
+  }
+
+  private switchModeToMatchInputs() {
     if (this._input1IsVideo && this._input2IsVideo) {
       if (this.currentMode !== 'Concatenate Video') {
         this.currentMode = 'Concatenate Video';
@@ -1561,6 +1683,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
       this.currentMode = 'Ingredients to Video';
       if (remixState.parentMediaItemId !== undefined) {
         this.parentMediaItemId = remixState.parentMediaItemId;
+        this.parentMediaIndex = remixState.parentMediaIndex ?? 0;
       }
     }
 
@@ -1600,16 +1723,31 @@ export class VideoComponent implements OnInit, AfterViewInit {
       );
       if (modelOption) this.selectModel(modelOption);
     }
+
+    // References restored from before keep this edit from continuing.
+    if (
+      remixState.isOmniMode &&
+      this.parentMediaItemId !== null &&
+      this.referenceIsParent() &&
+      !this.hasParentItem
+    ) {
+      this.notifyEditState();
+    }
   }
 
   handleEditWithOmni(event: {mediaItem: MediaItem; selectedIndex: number}) {
     this.parentMediaItemId = event.mediaItem.id;
+    this.parentMediaIndex = event.selectedIndex;
     this.currentMode = 'Ingredients to Video';
     this.selectedMode.set('Ingredients to Video');
 
-    const omniModel = this.generationModels.find(
-      m => m.value === 'gemini-omni-1.1-flash-preview',
-    );
+    // The item's own model, so the backend can continue its interaction.
+    const itemModel = editWithOmniModel(event.mediaItem.model);
+    const omniModel =
+      this.generationModels.find(m => m.value === itemModel) ??
+      this.generationModels.find(
+        m => m.value === 'gemini-omni-1.1-flash-preview',
+      );
     if (omniModel) {
       this.selectModel(omniModel);
     }
@@ -1624,11 +1762,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
 
     this.saveState();
 
-    this._snackBar.open(
-      'Multi-turn conversational mode activated. Modifying current video!',
-      'OK',
-      {duration: 5000},
-    );
+    this.notifyEditState();
   }
 
   handleExtendWithAi(event: {mediaItem: MediaItem; selectedIndex: number}) {
@@ -1703,6 +1837,8 @@ export class VideoComponent implements OnInit, AfterViewInit {
           };
         }
       }
+      // Another reference ends the edit of the parent.
+      if (!this.referenceIsParent()) this.clearParentItem();
       this.ensureModelTakesInputs();
       this.saveState();
     });
@@ -1711,6 +1847,7 @@ export class VideoComponent implements OnInit, AfterViewInit {
   clearReferenceVideo(event: Event): void {
     event.stopPropagation();
     this.referenceVideo = null;
+    this.clearParentItem();
     this.saveState();
   }
 
@@ -1913,7 +2050,6 @@ export class VideoComponent implements OnInit, AfterViewInit {
       this.currentMode = 'Ingredients to Video';
     }
     this.updateModeAndNotify();
-    this.saveState();
   }
 
   promptText = signal<string>('');
