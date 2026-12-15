@@ -100,6 +100,16 @@ def roles_from_claims(claims: Claims) -> list[UserRoleEnum]:
     ]
 
 
+def rejection_reason(claims: Claims) -> str:
+    """Why a token conferred no role, for the log rather than the response.
+
+    Names the groups the token carried, which is what an administrator needs
+    to see to tell an unmapped group from a missing assignment.
+    """
+    groups = claims.get("groups") or []
+    return f"no role-conferring group in token groups {groups}"
+
+
 def rejection_detail(
     claims: Claims,  # pylint: disable=unused-argument
 ) -> str:

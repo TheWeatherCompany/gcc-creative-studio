@@ -80,9 +80,9 @@ async def get_current_user(
         # 'user' role.
         if not roles:
             logger.warning(
-                "Rejecting %s: no role-conferring group in token groups %s",
+                "Rejecting %s: %s",
                 email,
-                decoded_token.get("groups") or [],
+                identity_provider.rejection_reason(decoded_token),
             )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
