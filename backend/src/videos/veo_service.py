@@ -163,6 +163,43 @@ def _parent_interaction_context(
     return None
 
 
+def _edit_duration_seconds(
+    parent_item: MediaItemModel,
+    requested: int,
+    model: GenerationModelEnum,
+    log: logging.Logger,
+) -> int:
+    """Returns the duration an edit of parent_item must request.
+
+    Vertex refuses an Omni edit whose duration differs from the video it
+    edits, so the parent's stored duration replaces the request's. The stored
+    value is the one requested when the parent was made. A parent without one,
+    or longer than the model can make, leaves the request's value alone.
+    """
+    stored = parent_item.duration_seconds
+    parent_duration = round(stored) if stored else 0
+    if parent_duration < 1:
+        log.info(
+            f"Parent MediaItem {parent_item.id} has no stored duration; "
+            f"keeping the requested {requested}s for the edit."
+        )
+        return requested
+    longest = model.max_video_duration()
+    if parent_duration > longest:
+        log.warning(
+            f"Parent MediaItem {parent_item.id} lasts {parent_duration}s, "
+            f"longer than the {longest}s {model.value} can make; "
+            f"keeping the requested {requested}s for the edit."
+        )
+        return requested
+    if parent_duration != requested:
+        log.info(
+            f"Edit of parent MediaItem {parent_item.id}: using its "
+            f"{parent_duration}s instead of the requested {requested}s."
+        )
+    return parent_duration
+
+
 class EmptyGenerationError(Exception):
     """The model reported success but returned no videos.
 
@@ -561,6 +598,8 @@ def _process_video_in_background(
                         permanent_thumbnail_gcs_uris = []
                         final_gcs_uris = []
                         raw_data_dict = None
+                        # Set when an edit takes its parent's duration.
+                        edit_duration: int | None = None
                         model_name_for_api = request_dto.generation_model.value
 
                         start_time = time.monotonic()
@@ -637,6 +676,7 @@ def _process_video_in_background(
 
                             # Check for Turn 2 conversational input context
                             is_turn_2 = False
+                            omni_duration = request_dto.duration_seconds
                             parent_index = request_dto.parent_media_index
                             if request_dto.parent_media_item_id:
                                 parent_media_item = await media_repo.get_by_id(
@@ -665,6 +705,19 @@ def _process_video_in_background(
                                     == request_dto.parent_media_item_id
                                     and (ref_video.index or 0) == parent_index
                                 )
+                                if parent_media_item and ref_is_parent:
+                                    # Vertex wants an edit to be as long as
+                                    # the video it edits.
+                                    omni_duration = _edit_duration_seconds(
+                                        parent_media_item,
+                                        request_dto.duration_seconds,
+                                        request_dto.generation_model,
+                                        worker_logger,
+                                    )
+                                    if omni_duration != (
+                                        request_dto.duration_seconds
+                                    ):
+                                        edit_duration = omni_duration
                                 has_extra_inputs = bool(
                                     reference_images_for_api
                                     or request_dto.reference_audio
@@ -842,9 +895,7 @@ def _process_video_in_background(
                             interaction_details = []
 
                             duration_str = (
-                                f"{request_dto.duration_seconds}s"
-                                if request_dto.duration_seconds
-                                else "8s"
+                                f"{omni_duration}s" if omni_duration else "8s"
                             )
                             # Use the SDK's typed VideoResponseFormatParam (added in
                             # google-genai 2.10.0) rather than an untyped dict. This gives
@@ -1291,6 +1342,8 @@ def _process_video_in_background(
                         }
                         if raw_data_dict is not None:
                             update_data["raw_data"] = raw_data_dict
+                        if edit_duration is not None:
+                            update_data["duration_seconds"] = edit_duration
 
                         await media_repo.update(media_item_id, update_data)
                         worker_logger.info(
