@@ -22,9 +22,10 @@ Writes "deploy" or "skip" to DEPLOY_GUARD_DECISION_FILE for deploy_gate.sh.
 Exits non-zero, writing nothing, when the ordering cannot be verified, so the
 deploy step never runs on a guess.
 
-Reads BUILD_ID, LOCATION and PROJECT_ID (Cloud Build default substitutions)
-and SHORT_SHA from the environment. Standard library only: it runs in the
-cloud-sdk image.
+Reads BUILD_ID, LOCATION and PROJECT_ID (Cloud Build default substitutions),
+SHORT_SHA and DEPLOY_GUARD_DECISION_FILE from the environment. Standard
+library only. Started by deploy_guard.sh with gcloud's bundled Python, since
+the cloud-sdk image has no python3 on PATH.
 """
 
 from __future__ import annotations
@@ -36,8 +37,6 @@ import re
 import subprocess
 import sys
 import time
-
-DEFAULT_DECISION_FILE = "/workspace/.deploy-guard-decision"
 
 # A newer build in one of these states will deploy (or already has), so this
 # one must not. FAILURE, CANCELLED, TIMEOUT and the rest will never deploy.
@@ -69,17 +68,27 @@ def _timestamp_key(value: str) -> tuple[int, int]:
     return seconds, int((fraction or "").ljust(9, "0"))
 
 
+def _list_bound(key: tuple[int, int]) -> str:
+    """Formats a createTime key floored to milliseconds, for the list filter.
+
+    gcloud rewrites create_time to milliseconds by rounding, so passing the
+    full value could move the bound past this build's createTime and drop a
+    build created within the same millisecond. Flooring keeps the server's
+    result a superset; the client-side check below is exact.
+    """
+    seconds, nanos = key
+    whole = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds))
+    return f"{whole}.{nanos // 1_000_000:03d}Z"
+
+
 def _gcloud_json(args: list[str]):
     """Runs gcloud with JSON output and returns the parsed result."""
-    try:
-        proc = subprocess.run(
-            ["gcloud", *args, "--format=json"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError as e:
-        raise GuardError(f"could not run gcloud: {e}") from e
+    proc = subprocess.run(
+        ["gcloud", *args, "--format=json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     if proc.returncode != 0:
         raise GuardError(
             f"`gcloud {' '.join(args)}` exited {proc.returncode}: "
@@ -113,15 +122,15 @@ def decide() -> tuple[str, str]:
 
     # trigger_id and create_time are rewritten into the server-side API filter
     # (gcloud's cloudbuild filter_rewrite), so the default --limit only sees
-    # newer builds of this trigger. The rewrite truncates create_time to
-    # milliseconds, which can return this build too, so the checks below
-    # compare full precision and are authoritative.
+    # newer builds of this trigger. The millisecond bound can return this
+    # build too, so the checks below compare full precision.
     newer = _gcloud_json(
         [
             "builds",
             "list",
             *scope,
-            f'--filter=trigger_id="{trigger_id}" AND create_time>"{me["createTime"]}"',
+            f'--filter=trigger_id="{trigger_id}" AND '
+            f'create_time>"{_list_bound(my_time)}"',
         ]
     )
 
@@ -146,7 +155,7 @@ def decide() -> tuple[str, str]:
 
 def main() -> int:
     """Entry point."""
-    decision_file = os.environ.get("DEPLOY_GUARD_DECISION_FILE", DEFAULT_DECISION_FILE)
+    decision_file = os.environ["DEPLOY_GUARD_DECISION_FILE"]
     try:
         decision, line = decide()
     except GuardError as e:

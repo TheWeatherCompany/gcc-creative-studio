@@ -41,8 +41,8 @@ steps:
   # decision that scripts/ci/deploy_gate.sh checks in the deploy step.
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     id: 'Deploy guard'
-    entrypoint: 'python3'
-    args: ['/workspace/scripts/ci/deploy_guard.py']
+    entrypoint: 'sh'
+    args: ['/workspace/scripts/ci/deploy_guard.sh']
     env:
       - 'BUILD_ID=$BUILD_ID'
       - 'LOCATION=$LOCATION'

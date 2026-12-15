@@ -26,7 +26,7 @@ import unittest
 from pathlib import Path
 
 CI_DIR = Path(__file__).resolve().parent.parent
-GUARD = CI_DIR / "deploy_guard.py"
+GUARD = CI_DIR / "deploy_guard.sh"
 GATE = CI_DIR / "deploy_gate.sh"
 
 REGION = "us-central1"
@@ -35,7 +35,9 @@ BACKEND_TRIGGER = "trigger-backend"
 WORKER_TRIGGER = "trigger-worker"
 
 # Answers like the regional API: a build is only found in its own region and
-# project, so a guard that drops --region sees nothing.
+# project, so a guard that drops --region sees nothing. `builds list` fails
+# unless --filter is exactly STUB_FILTER, the same-trigger, newer-than-me
+# server filter that keeps the default --limit from hiding newer builds.
 STUB_GCLOUD = textwrap.dedent("""\
     #!/usr/bin/env python3
     import json, os, sys
@@ -46,7 +48,11 @@ STUB_GCLOUD = textwrap.dedent("""\
         f"--project={os.environ['STUB_PROJECT']}" in args
     )
     builds = json.load(open(os.path.join(stub, "builds.json")))
-    if args[:2] == ["builds", "describe"]:
+    if args == ["info", "--format=value(basic.python_location)"]:
+        if fail == "info":
+            sys.exit("ERROR: (gcloud.info) broken install")
+        print("" if fail == "info-empty" else os.environ["STUB_PYTHON"])
+    elif args[:2] == ["builds", "describe"]:
         if fail == "describe":
             sys.exit("ERROR: (gcloud.builds.describe) PERMISSION_DENIED")
         match = [b for b in builds if b["id"] == args[2]] if scoped else []
@@ -60,10 +66,24 @@ STUB_GCLOUD = textwrap.dedent("""\
         if fail == "list-json":
             print("not json")
             sys.exit(0)
+        expected = "--filter=" + os.environ["STUB_FILTER"]
+        if expected not in args:
+            sys.exit(f"stub gcloud: expected {expected!r} in {args}")
         print(json.dumps(builds if scoped else []))
     else:
         sys.exit(f"stub gcloud: unexpected args {args}")
     """)
+
+
+def list_filter(me):
+    """The server filter for builds of me's trigger created after it.
+
+    The bound is me's createTime floored to milliseconds: gcloud rounds the
+    bound to milliseconds, and rounding up could skip a newer build.
+    """
+    whole, _, fraction = me["createTime"].removesuffix("Z").partition(".")
+    bound = f"{whole}.{fraction.ljust(3, '0')[:3]}Z"
+    return f'trigger_id="{me.get("buildTriggerId")}" AND create_time>"{bound}"'
 
 
 def build(build_id, created, status="WORKING", trigger=BACKEND_TRIGGER, sha=None):
@@ -96,6 +116,7 @@ class GuardTestCase(unittest.TestCase):
             "STUB_DIR": str(self.tmp),
             "STUB_REGION": REGION,
             "STUB_PROJECT": PROJECT,
+            "STUB_PYTHON": sys.executable,
             "LOCATION": REGION,
             "PROJECT_ID": PROJECT,
             "DEPLOY_GUARD_DECISION_FILE": str(self.decision_file),
@@ -109,9 +130,16 @@ class GuardTestCase(unittest.TestCase):
         (self.tmp / "builds.json").write_text(json.dumps(builds))
         if self.decision_file.exists():
             self.decision_file.unlink()
-        run_env = {**self.env, "BUILD_ID": me, "SHORT_SHA": me[:7], **env}
+        me_build = next(b for b in builds if b["id"] == me)
+        run_env = {
+            **self.env,
+            "BUILD_ID": me,
+            "SHORT_SHA": me[:7],
+            "STUB_FILTER": list_filter(me_build),
+            **env,
+        }
         return subprocess.run(
-            [sys.executable, str(GUARD)],
+            ["sh", str(GUARD)],
             env=run_env,
             capture_output=True,
             text=True,
@@ -153,8 +181,8 @@ class DecisionTest(GuardTestCase):
                 self.assertEqual(self.decision(), "deploy")
 
     def test_own_build_returned_by_list_does_not_skip(self):
-        """gcloud's millisecond filter can return this build; it is ignored."""
-        builds = [build("solo333", "2026-12-15T10:00:00.123456789Z")]
+        """The floored millisecond bound returns this build; it is ignored."""
+        builds = [build("solo333", "2026-12-15T10:00:00.123999999Z")]
         result = self.run_guard(builds, "solo333")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.decision(), "deploy")
@@ -191,6 +219,16 @@ class DecisionTest(GuardTestCase):
         self.run_guard(builds, "old8888")
         self.assertEqual(self.decision(), "skip")
 
+    def test_create_time_offsets_are_applied(self):
+        """10:00+01:00 is 09:00Z, older than this 09:30Z build."""
+        builds = [
+            build("me11111", "2026-12-15T09:30:00Z"),
+            build("old2222", "2026-12-15T10:00:00+01:00"),
+        ]
+        result = self.run_guard(builds, "me11111")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.decision(), "deploy")
+
     def test_build_without_trigger_deploys(self):
         """A manual `gcloud builds submit` has no trigger to order against."""
         builds = [build("manual1", "2026-12-15T10:00:00Z", trigger=None)]
@@ -223,15 +261,20 @@ class RefusalTest(GuardTestCase):
             self.run_guard(self.BUILDS, "me00000", STUB_FAIL="list-json")
         )
 
-    def test_missing_gcloud_refuses(self):
-        """No gcloud in the image fails the step with the guard's message."""
-        empty = self.tmp / "empty"
-        empty.mkdir()
-        self.assert_refused(self.run_guard(self.BUILDS, "me00000", PATH=str(empty)))
+    def test_gcloud_info_failure_refuses(self):
+        """Without gcloud's Python the guard can't run; the step fails."""
+        for fail in ("info", "info-empty"):
+            with self.subTest(stub_fail=fail):
+                self.assert_refused(
+                    self.run_guard(self.BUILDS, "me00000", STUB_FAIL=fail)
+                )
 
     def test_unparseable_create_time_refuses(self):
-        """A createTime the guard can't order fails the step."""
-        builds = [build("me00000", "15 Dec 2026 10:00")]
+        """A listed build the guard can't order fails the step."""
+        builds = [
+            build("me00000", "2026-12-15T10:00:00Z"),
+            build("odd1111", "15 Dec 2026 10:00:05"),
+        ]
         self.assert_refused(self.run_guard(builds, "me00000"))
 
 

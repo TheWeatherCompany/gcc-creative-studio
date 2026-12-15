@@ -22,7 +22,9 @@
 
 set -eu
 
-decision_file="${DEPLOY_GUARD_DECISION_FILE:-/workspace/.deploy-guard-decision}"
+# shellcheck source=scripts/ci/deploy_guard_env.sh
+. "$(dirname "$0")/deploy_guard_env.sh"
+decision_file=$DEPLOY_GUARD_DECISION_FILE
 
 if [ ! -f "$decision_file" ]; then
   echo "DEPLOY GUARD: no decision at $decision_file; the guard step did not run. Refusing to deploy." >&2

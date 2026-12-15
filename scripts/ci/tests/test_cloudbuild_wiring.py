@@ -26,7 +26,10 @@ from pathlib import Path
 import yaml
 
 REPO = Path(__file__).resolve().parents[3]
-GUARD_ARG = "/workspace/scripts/ci/deploy_guard.py"
+GUARD_ARG = "/workspace/scripts/ci/deploy_guard.sh"
+# deploy_guard.sh finds gcloud's bundled Python, which this image documents
+# (and which its Dockerfile asserts); it has no python3 on PATH.
+GUARD_IMAGE = "gcr.io/google.com/cloudsdktool/cloud-sdk"
 GATE_ARG = "/workspace/scripts/ci/deploy_gate.sh"
 
 PIPELINES = {
@@ -50,10 +53,15 @@ class CloudBuildWiringTest(unittest.TestCase):
                 deploy_at = ids.index(deploy_id)
                 guard, deploy = steps[deploy_at - 1], steps[deploy_at]
 
+                self.assertEqual(guard.get("name"), GUARD_IMAGE)
+                self.assertEqual(guard.get("entrypoint"), "sh")
                 self.assertEqual(guard.get("args"), [GUARD_ARG])
                 env = {e.split("=", 1)[0] for e in guard.get("env", [])}
-                self.assertLessEqual({"BUILD_ID", "LOCATION", "PROJECT_ID"}, env)
+                self.assertLessEqual(
+                    {"BUILD_ID", "LOCATION", "PROJECT_ID", "SHORT_SHA"}, env
+                )
 
+                self.assertEqual(deploy.get("entrypoint"), "sh")
                 self.assertEqual(deploy["args"][0], GATE_ARG)
                 self.assertEqual(deploy["args"][1 : 1 + len(command)], command)
                 # A step with waitFor starts as soon as those steps finish,
