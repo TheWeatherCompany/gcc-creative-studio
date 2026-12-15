@@ -18,14 +18,14 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import Depends, HTTPException, status
 from google.cloud.logging import Client as LoggerClient
 from google.cloud.logging.handlers import CloudLoggingHandler
 from google.genai import Client, types
-from google.genai.interactions import VideoResponseFormatParam
+from google.genai.interactions import VideoContent, VideoResponseFormatParam
 import base64
 
 from src.auth.iam_signer_credentials_service import IamSignerCredentials
@@ -35,7 +35,10 @@ from src.common.base_dto import (
     MimeTypeEnum,
     ReferenceImageTypeEnum,
 )
+from src.common.generation_executor import GenerationExecutor
+from src.common.log_utils import sanitize_for_log
 from src.common.media_utils import concatenate_videos, generate_thumbnail
+from src.common.prompt_options import apply_prompt_options, recorded_prompts
 from src.common.schema.genai_model_setup import GenAIModelSetup
 from src.common.schema.media_item_model import (
     AssetRoleEnum,
@@ -87,14 +90,172 @@ def _format_omni_prompt(
     return prompt
 
 
+# Logged when an Edit with Omni take falls back from a continuation to an
+# ordinary request. Search the backend log for this phrase.
+OMNI_CONTINUATION_FALLBACK = (
+    "Omni continuation failed, falling back to an ordinary request"
+)
+
+
+# Logged at ERROR when the continuation request could not even be built or
+# sent, a bug on our side rather than an answer from the API.
+OMNI_CONTINUATION_BUG = (
+    "Omni continuation request is invalid on our side, falling back to an "
+    "ordinary request"
+)
+
+
+class OmniRequestError(Exception):
+    """The SDK refused the request before sending it (a bug on our side)."""
+
+
+def _is_request_bug(error: Exception) -> bool:
+    """True for a type or value error: the SDK failed to build the request.
+
+    That is what the SDK raises before sending (for example a TypeError from
+    its create() or a pydantic validation error, which is a ValueError). Its
+    HTTP and response errors derive from GenAiError, and httpx's transport
+    errors from Exception, so none of them match.
+    """
+    return isinstance(error, (TypeError, ValueError))
+
+
+def _is_rejection(error: Exception) -> bool:
+    """True if the API refused the request itself (a 4xx that retrying repeats).
+
+    Rate limits and request timeouts are 4xx too, but a later attempt can pass.
+    """
+    status = getattr(error, "status_code", None) or getattr(error, "code", None)
+    return (
+        isinstance(status, int)
+        and 400 <= status < 500
+        and status not in (408, 429)
+    )
+
+
+def _parent_interaction_context(
+    raw_data: dict | None, take: int
+) -> tuple[str, str] | None:
+    """Returns (interaction ID, signature) of one take of a parent video.
+
+    New items keep one entry per take under raw_data["interactions"], in take
+    order. Flat keys are what upstream's first version wrote, so they win when
+    present. An out-of-range take has no context: falling back to take 0 would
+    continue a different video from the one the user picked.
+    """
+    if not raw_data:
+        return None
+    interaction_id = raw_data.get("interaction_id")
+    signature = raw_data.get("signature")
+    if not (interaction_id and signature):
+        interactions = raw_data.get("interactions")
+        if not isinstance(interactions, list) or not (
+            0 <= take < len(interactions)
+        ):
+            return None
+        entry = interactions[take]
+        if not isinstance(entry, dict):
+            return None
+        interaction_id = entry.get("interaction_id")
+        signature = entry.get("signature")
+    if interaction_id and signature:
+        return interaction_id, signature
+    return None
+
+
+def _edit_duration_seconds(
+    parent_item: MediaItemModel,
+    requested: int,
+    model: GenerationModelEnum,
+    log: logging.Logger,
+) -> int:
+    """Returns the duration an edit of parent_item must request.
+
+    Vertex refuses an Omni edit whose duration differs from the video it
+    edits, so the parent's stored duration replaces the request's. The stored
+    value is the one requested when the parent was made. A parent without one,
+    or longer than the model can make, leaves the request's value alone.
+    """
+    stored = parent_item.duration_seconds
+    parent_duration = round(stored) if stored else 0
+    if parent_duration < 1:
+        log.info(
+            f"Parent MediaItem {parent_item.id} has no stored duration; "
+            f"keeping the requested {requested}s for the edit."
+        )
+        return requested
+    longest = model.max_video_duration()
+    if parent_duration > longest:
+        log.warning(
+            f"Parent MediaItem {parent_item.id} lasts {parent_duration}s, "
+            f"longer than the {longest}s {model.value} can make; "
+            f"keeping the requested {requested}s for the edit."
+        )
+        return requested
+    if parent_duration != requested:
+        log.info(
+            f"Edit of parent MediaItem {parent_item.id}: using its "
+            f"{parent_duration}s instead of the requested {requested}s."
+        )
+    return parent_duration
+
+
 class EmptyGenerationError(Exception):
-    """Veo reported an operation as done but returned no videos.
+    """The model reported success but returned no videos.
 
     Raised rather than returned so the worker's failure handler writes FAILED:
     a silent return leaves the row PROCESSING, invisible to the user and
     counted against their concurrency cap. Typed so it is distinguishable from
     genuine infrastructure errors in logs.
     """
+
+
+# Cap on how much of the model's text is quoted in a user-facing error.
+_OMNI_ERROR_TEXT_MAX_CHARS = 300
+
+
+def _pick_omni_video_part(contents: list, log: logging.Logger) -> VideoContent:
+    """Returns the first video part of a Gemini Omni model output.
+
+    The model can emit text alongside the video, in either order, so the video
+    is not reliably contents[0]. Text parts are logged so the model's words
+    are not lost, and are quoted back to the user if no video came with them.
+    """
+    texts = [part.text for part in contents if part.type == "text"]
+    for text in texts:
+        log.warning(f"Gemini Omni returned text: {text}")
+
+    for part in contents:
+        if part.type == "video" and (part.data or part.uri):
+            return part
+
+    text = " ".join(texts).strip()
+    if not text:
+        raise EmptyGenerationError("The model returned no video.")
+    if len(text) > _OMNI_ERROR_TEXT_MAX_CHARS:
+        text = text[:_OMNI_ERROR_TEXT_MAX_CHARS].rstrip() + "..."
+    raise EmptyGenerationError(f"The model returned no video: {text}")
+
+
+def _read_omni_video_bytes(
+    part: VideoContent, gcs_service: GcsService
+) -> bytes:
+    """Returns the raw bytes of an Omni video part, inline or by URI."""
+    if part.data:
+        return base64.b64decode(part.data)
+    # We never ask for delivery="uri", so inline data is the expected form.
+    # If the API sends a URI anyway, on Vertex it is a Cloud Storage object.
+    # Anything else (e.g. a Files API URL) we have no safe way to fetch.
+    if not part.uri.startswith("gs://"):
+        raise RuntimeError(
+            f"The model returned the video at an unsupported URI: {part.uri}"
+        )
+    video_bytes = gcs_service.download_bytes_from_gcs(part.uri)
+    if not video_bytes:
+        raise RuntimeError(
+            f"Could not download the generated video from {part.uri}."
+        )
+    return video_bytes
 
 
 def _mark_job_failed(
@@ -237,6 +398,9 @@ def _process_video_in_background(
                             request_dto.prompt = rewritten_prompt
                         else:
                             rewritten_prompt = request_dto.prompt
+                        request_dto.prompt = await apply_prompt_options(
+                            request_dto, rewritten_prompt, brand_guideline_repo
+                        )
 
                         # --- Handle Source Assets for API Call ---
                         start_image_for_api: types.Image | None = None
@@ -434,6 +598,8 @@ def _process_video_in_background(
                         permanent_thumbnail_gcs_uris = []
                         final_gcs_uris = []
                         raw_data_dict = None
+                        # Set when an edit takes its parent's duration.
+                        edit_duration: int | None = None
                         model_name_for_api = request_dto.generation_model.value
 
                         start_time = time.monotonic()
@@ -510,31 +676,108 @@ def _process_video_in_background(
 
                             # Check for Turn 2 conversational input context
                             is_turn_2 = False
+                            omni_duration = request_dto.duration_seconds
+                            parent_index = request_dto.parent_media_index
                             if request_dto.parent_media_item_id:
                                 parent_media_item = await media_repo.get_by_id(
                                     request_dto.parent_media_item_id
                                 )
-                                if (
-                                    parent_media_item
-                                    and parent_media_item.raw_data
+                                parent_context = None
+                                if parent_media_item:
+                                    parent_context = (
+                                        _parent_interaction_context(
+                                            parent_media_item.raw_data,
+                                            parent_index,
+                                        )
+                                    )
+                                # Edit with Omni sends the picked take as the
+                                # reference video. A parent item without it is
+                                # a stale parent (the user moved on), not an
+                                # edit. Continuing also sends only the parent
+                                # video and the new prompt, so any other input
+                                # would be dropped: run those as an ordinary
+                                # request and keep them.
+                                ref_video = request_dto.reference_video
+                                ref_is_parent = bool(
+                                    ref_video
+                                    and ref_video.type == "media_item"
+                                    and ref_video.id
+                                    == request_dto.parent_media_item_id
+                                    and (ref_video.index or 0) == parent_index
+                                )
+                                if parent_media_item and ref_is_parent:
+                                    # Vertex wants an edit to be as long as
+                                    # the video it edits. That holds whatever
+                                    # else is attached, so the parent's length
+                                    # also wins over the 10s the DTO allows
+                                    # with other references: a shorter request
+                                    # would be refused for the mismatch.
+                                    omni_duration = _edit_duration_seconds(
+                                        parent_media_item,
+                                        request_dto.duration_seconds,
+                                        request_dto.generation_model,
+                                        worker_logger,
+                                    )
+                                    if omni_duration != (
+                                        request_dto.duration_seconds
+                                    ):
+                                        edit_duration = omni_duration
+                                has_extra_inputs = bool(
+                                    reference_images_for_api
+                                    or request_dto.reference_audio
+                                    or (ref_video and not ref_is_parent)
+                                )
+                                if has_extra_inputs:
+                                    skip_reason = (
+                                        "the request carries other inputs "
+                                        "that a continuation would drop"
+                                    )
+                                elif not ref_is_parent:
+                                    skip_reason = (
+                                        "the request does not carry its take "
+                                        "as the reference video"
+                                    )
+                                elif (
+                                    parent_context is None
+                                    or parent_index
+                                    >= len(parent_media_item.gcs_uris or [])
                                 ):
-                                    interaction1_id = (
-                                        parent_media_item.raw_data.get(
-                                            "interaction_id"
-                                        )
+                                    skip_reason = f"it has no interaction context for take {parent_index}"
+                                elif (
+                                    parent_model := getattr(
+                                        parent_media_item.model,
+                                        "value",
+                                        parent_media_item.model,
                                     )
-                                    signature1 = parent_media_item.raw_data.get(
-                                        "signature"
+                                ) != model_name_for_api:
+                                    skip_reason = (
+                                        f"it was made by {parent_model}, "
+                                        f"not {model_name_for_api}"
                                     )
-                                    if interaction1_id and signature1:
-                                        is_turn_2 = True
-                                    else:
-                                        worker_logger.warning(
-                                            f"Parent MediaItem {request_dto.parent_media_item_id} does not have interaction context in raw_data. Falling back to Turn 1 R2V generation."
-                                        )
                                 else:
+                                    skip_reason = None
+                                    # Omni takes the parent video inline, so
+                                    # read it straight into memory.
+                                    parent_uri = parent_media_item.gcs_uris[
+                                        parent_index
+                                    ]
+                                    parent_video_bytes = (
+                                        await asyncio.to_thread(
+                                            gcs_service.download_bytes_from_gcs,
+                                            parent_uri,
+                                        )
+                                    )
+                                    if parent_video_bytes:
+                                        is_turn_2 = True
+                                        interaction1_id, signature1 = (
+                                            parent_context
+                                        )
+                                    else:
+                                        skip_reason = f"its video {parent_uri} could not be downloaded"
+                                if skip_reason:
                                     worker_logger.warning(
-                                        f"Parent MediaItem {request_dto.parent_media_item_id} does not have interaction context. Falling back to Turn 1 R2V generation."
+                                        f"Not continuing parent MediaItem {request_dto.parent_media_item_id}: {skip_reason}. "
+                                        "Running as an ordinary generation."
                                     )
 
                             if is_turn_2:
@@ -547,26 +790,6 @@ def _process_video_in_background(
                                     or ""
                                 )
 
-                                # Download parent video to read bytes
-                                parent_blob_name = parent_media_item.gcs_uris[
-                                    0
-                                ].replace(f"gs://{cfg.GENMEDIA_BUCKET}/", "")
-                                local_parent_path = (
-                                    f"thumbnails/{parent_blob_name}"
-                                )
-                                os.makedirs(
-                                    os.path.dirname(local_parent_path),
-                                    exist_ok=True,
-                                )
-                                await asyncio.to_thread(
-                                    gcs_service.download_from_gcs,
-                                    gcs_uri_path=parent_blob_name,
-                                    destination_file_path=local_parent_path,
-                                )
-
-                                with open(local_parent_path, "rb") as f:
-                                    parent_video_bytes = f.read()
-
                                 omni_prompt = _format_omni_prompt(
                                     request_dto.prompt, request_dto.aspect_ratio
                                 )
@@ -578,16 +801,20 @@ def _process_video_in_background(
                                             {"type": "text", "text": prompt1}
                                         ],
                                     },
+                                    # The SDK only takes a thought as a step
+                                    # of its own, and the video as base64.
+                                    {
+                                        "type": "thought",
+                                        "signature": signature1,
+                                    },
                                     {
                                         "type": "model_output",
                                         "content": [
                                             {
-                                                "type": "thought",
-                                                "signature": signature1,
-                                            },
-                                            {
                                                 "type": "video",
-                                                "data": parent_video_bytes,
+                                                "data": base64.b64encode(
+                                                    parent_video_bytes
+                                                ).decode("ascii"),
                                                 "mime_type": "video/mp4",
                                             },
                                         ],
@@ -603,88 +830,76 @@ def _process_video_in_background(
                                     },
                                 ]
 
-                                # Clean up local parent video path
-                                if os.path.exists(local_parent_path):
-                                    try:
-                                        os.remove(local_parent_path)
-                                    except Exception as e:
-                                        worker_logger.warning(
-                                            f"Failed to clean up parent video at {local_parent_path}: {e}"
-                                        )
-                            else:
+                            if not is_turn_2:
                                 worker_logger.info(
                                     "Performing Turn 1 Video Generation/R2V"
                                 )
-                                omni_prompt = _format_omni_prompt(
-                                    request_dto.prompt, request_dto.aspect_ratio
+                            omni_prompt = _format_omni_prompt(
+                                request_dto.prompt, request_dto.aspect_ratio
+                            )
+
+                            t1_inputs = [{"type": "text", "text": omni_prompt}]
+
+                            for ref_img in reference_images_for_api:
+                                t1_inputs.append(
+                                    {
+                                        "type": "image",
+                                        "mime_type": ref_img.image.mime_type,
+                                        "uri": ref_img.image.gcs_uri,
+                                    }
                                 )
 
-                                t1_inputs = [
-                                    {"type": "text", "text": omni_prompt}
-                                ]
+                            if start_image_for_api:
+                                t1_inputs.append(
+                                    {
+                                        "type": "image",
+                                        "mime_type": start_image_for_api.mime_type,
+                                        "uri": start_image_for_api.gcs_uri,
+                                    }
+                                )
 
-                                for ref_img in reference_images_for_api:
-                                    t1_inputs.append(
-                                        {
-                                            "type": "image",
-                                            "mime_type": ref_img.image.mime_type,
-                                            "uri": ref_img.image.gcs_uri,
-                                        }
-                                    )
+                            if end_image_for_api:
+                                t1_inputs.append(
+                                    {
+                                        "type": "image",
+                                        "mime_type": end_image_for_api.mime_type,
+                                        "uri": end_image_for_api.gcs_uri,
+                                    }
+                                )
 
-                                if start_image_for_api:
-                                    t1_inputs.append(
-                                        {
-                                            "type": "image",
-                                            "mime_type": start_image_for_api.mime_type,
-                                            "uri": start_image_for_api.gcs_uri,
-                                        }
-                                    )
+                            if source_video_for_api:
+                                t1_inputs.append(
+                                    {
+                                        "type": "video",
+                                        "mime_type": source_video_for_api.mime_type,
+                                        "uri": source_video_for_api.uri,
+                                    }
+                                )
 
-                                if end_image_for_api:
-                                    t1_inputs.append(
-                                        {
-                                            "type": "image",
-                                            "mime_type": end_image_for_api.mime_type,
-                                            "uri": end_image_for_api.gcs_uri,
-                                        }
-                                    )
+                            if ref_video_uri:
+                                t1_inputs.append(
+                                    {
+                                        "type": "video",
+                                        "mime_type": "video/mp4",
+                                        "uri": ref_video_uri,
+                                    }
+                                )
 
-                                if source_video_for_api:
-                                    t1_inputs.append(
-                                        {
-                                            "type": "video",
-                                            "mime_type": source_video_for_api.mime_type,
-                                            "uri": source_video_for_api.uri,
-                                        }
-                                    )
-
-                                if ref_video_uri:
-                                    t1_inputs.append(
-                                        {
-                                            "type": "video",
-                                            "mime_type": "video/mp4",
-                                            "uri": ref_video_uri,
-                                        }
-                                    )
-
-                                if ref_audio_uri:
-                                    t1_inputs.append(
-                                        {
-                                            "type": "audio",
-                                            "mime_type": "audio/wav",
-                                            "uri": ref_audio_uri,
-                                        }
-                                    )
+                            if ref_audio_uri:
+                                t1_inputs.append(
+                                    {
+                                        "type": "audio",
+                                        "mime_type": "audio/wav",
+                                        "uri": ref_audio_uri,
+                                    }
+                                )
 
                             final_gcs_uris = []
                             permanent_thumbnail_gcs_uris = []
                             interaction_details = []
 
                             duration_str = (
-                                f"{request_dto.duration_seconds}s"
-                                if request_dto.duration_seconds
-                                else "8s"
+                                f"{omni_duration}s" if omni_duration else "8s"
                             )
                             # Use the SDK's typed VideoResponseFormatParam (added in
                             # google-genai 2.10.0) rather than an untyped dict. This gives
@@ -724,53 +939,86 @@ def _process_video_in_background(
                                 )
                             )
 
-                            num_outputs = 1
+                            # One interaction returns one video, so each take
+                            # is its own call. On a follow-up turn every take
+                            # continues the same parent interaction: the takes
+                            # are alternatives, not a chain.
+                            num_outputs = request_dto.number_of_media
                             worker_logger.info(
                                 f"Queueing {num_outputs} Gemini Omni generation interactions."
                             )
 
-                            async def generate_single_omni_output(i: int):
+                            async def create_interaction(continuation: bool):
                                 max_retries = 3
                                 last_err = None
-                                interaction = None
                                 for attempt in range(max_retries):
                                     try:
-                                        if is_turn_2:
-                                            interaction = await asyncio.to_thread(
+                                        if continuation:
+                                            return await asyncio.to_thread(
                                                 vertex_client.interactions.create,
                                                 model=model_name_for_api,
                                                 previous_interaction_id=interaction1_id,
                                                 input=turn2_input,
                                                 response_format=omni_response_format,
                                             )
-                                        else:
-                                            interaction = await asyncio.to_thread(
-                                                vertex_client.interactions.create,
-                                                model=model_name_for_api,
-                                                input=t1_inputs,
-                                                response_format=omni_response_format,
-                                            )
-                                        break
+                                        return await asyncio.to_thread(
+                                            vertex_client.interactions.create,
+                                            model=model_name_for_api,
+                                            input=t1_inputs,
+                                            response_format=omni_response_format,
+                                        )
                                     except Exception as e:
                                         last_err = e
-                                        worker_logger.warning(
-                                            f"Gemini Omni interactions API call attempt {attempt + 1} failed: {e}. Retrying..."
+                                        # A request the API rejected will be
+                                        # rejected again, and one the SDK
+                                        # could not build was never sent.
+                                        bug = continuation and _is_request_bug(
+                                            e
                                         )
-                                        if attempt < max_retries - 1:
+                                        gives_up = bug or (
+                                            continuation and _is_rejection(e)
+                                        )
+                                        retrying = (
+                                            not gives_up
+                                            and attempt < max_retries - 1
+                                        )
+                                        worker_logger.warning(
+                                            f"Gemini Omni interactions API call attempt {attempt + 1} failed: {e}."
+                                            + (
+                                                " Retrying..."
+                                                if retrying
+                                                else ""
+                                            )
+                                        )
+                                        if bug:
+                                            raise OmniRequestError(
+                                                str(e)
+                                            ) from e
+                                        if gives_up:
+                                            break
+                                        if retrying:
                                             await asyncio.sleep(2)
 
-                                if interaction is None:
-                                    raise last_err or Exception(
-                                        "Failed to generate video after multiple attempts."
-                                    )
+                                raise last_err or Exception(
+                                    "Failed to generate video after multiple attempts."
+                                )
 
+                            async def create_and_pick(continuation: bool):
+                                interaction = await create_interaction(
+                                    continuation
+                                )
                                 interaction_id = interaction.id
                                 contents = []
                                 thought_signature = None
                                 if interaction.steps:
                                     for step in interaction.steps:
-                                        if step.type == "model_output":
-                                            contents.extend(step.content)
+                                        if step.type == "thought":
+                                            thought_signature = (
+                                                thought_signature
+                                                or step.signature
+                                            )
+                                        elif step.type == "model_output":
+                                            contents.extend(step.content or [])
                                             if (
                                                 hasattr(step, "signature")
                                                 and step.signature
@@ -785,72 +1033,101 @@ def _process_video_in_background(
                                                     "signature"
                                                 )
 
-                                if not contents or not contents[0].data:
-                                    raise Exception(
-                                        f"Interactions call {i + 1} succeeded but returned no model output data."
-                                    )
-
-                                raw_video_bytes = base64.b64decode(
-                                    contents[0].data
+                                video_part = _pick_omni_video_part(
+                                    contents, worker_logger
+                                )
+                                return (
+                                    interaction_id,
+                                    thought_signature,
+                                    video_part,
                                 )
 
-                                # Write raw video bytes directly to local output path using index
+                            async def generate_single_omni_output(i: int):
+                                result = None
+                                if is_turn_2:
+                                    try:
+                                        result = await create_and_pick(True)
+                                    except Exception as e:
+                                        # An edit must not fail where the
+                                        # ordinary request would work, so the
+                                        # take runs as one, whether the call
+                                        # failed or came back with no video.
+                                        # Reading a video that came back is
+                                        # not part of it: that interaction
+                                        # already ran, so it is not run twice.
+                                        # Nothing else shows that continuing
+                                        # is broken.
+                                        is_bug = isinstance(e, OmniRequestError)
+                                        log = (
+                                            worker_logger.error
+                                            if is_bug
+                                            else worker_logger.warning
+                                        )
+                                        log(
+                                            f"{OMNI_CONTINUATION_BUG if is_bug else OMNI_CONTINUATION_FALLBACK}: "
+                                            f"parent_media_item={request_dto.parent_media_item_id} "
+                                            f"parent_take={parent_index} take={i} "
+                                            f"model={model_name_for_api} "
+                                            f"error={sanitize_for_log(e)}"
+                                        )
+                                if result is None:
+                                    result = await create_and_pick(False)
+                                (
+                                    interaction_id,
+                                    thought_signature,
+                                    video_part,
+                                ) = result
+                                raw_video_bytes = await asyncio.to_thread(
+                                    _read_omni_video_bytes,
+                                    video_part,
+                                    gcs_service,
+                                )
+
+                                # Write the video to scratch space, upload it
+                                # and make its thumbnail. Not under the working
+                                # directory: /app is read-only in the image.
                                 output_filename = (
                                     f"videos/{media_item_id}_{i}.mp4"
                                 )
-                                local_output_path = (
-                                    f"thumbnails/{output_filename}"
-                                )
-                                os.makedirs(
-                                    os.path.dirname(local_output_path),
-                                    exist_ok=True,
-                                )
-                                with open(local_output_path, "wb") as f:
-                                    f.write(raw_video_bytes)
+                                with tempfile.TemporaryDirectory(
+                                    prefix="omni_"
+                                ) as scratch_dir:
+                                    local_output_path = os.path.join(
+                                        scratch_dir,
+                                        os.path.basename(output_filename),
+                                    )
+                                    with open(local_output_path, "wb") as f:
+                                        f.write(raw_video_bytes)
 
-                                # Upload local file to GCS
-                                final_gcs_uri = await asyncio.to_thread(
-                                    gcs_service.upload_file_to_gcs,
-                                    local_path=local_output_path,
-                                    destination_blob_name=output_filename,
-                                    mime_type="video/mp4",
-                                )
-
-                                # Generate local thumbnail
-                                thumbnail_path = await asyncio.to_thread(
-                                    generate_thumbnail,
-                                    local_output_path,
-                                )
-                                local_thumbnail_name = thumbnail_path or ""
-
-                                # Upload thumbnail to GCS
-                                thumbnail_gcs_blob = (
-                                    f"thumbnails/{media_item_id}_{i}.png"
-                                )
-                                thumbnail_gcs_uri = ""
-                                if thumbnail_path:
-                                    thumbnail_gcs_uri = (
-                                        await asyncio.to_thread(
-                                            gcs_service.upload_file_to_gcs,
-                                            local_path=thumbnail_path,
-                                            destination_blob_name=thumbnail_gcs_blob,
-                                            mime_type="image/png",
-                                        )
-                                        or ""
+                                    # Upload local file to GCS
+                                    final_gcs_uri = await asyncio.to_thread(
+                                        gcs_service.upload_file_to_gcs,
+                                        local_path=local_output_path,
+                                        destination_blob_name=output_filename,
+                                        mime_type="video/mp4",
                                     )
 
-                                # Clean up local temp files
-                                for local_path in [
-                                    local_output_path,
-                                    local_thumbnail_name,
-                                ]:
-                                    if os.path.exists(local_path):
-                                        try:
-                                            os.remove(local_path)
-                                        except Exception as e:
-                                            worker_logger.warning(
-                                                f"Failed to clean up {local_path}: {e}"
+                                    # Generate local thumbnail
+                                    thumbnail_path = await asyncio.to_thread(
+                                        generate_thumbnail,
+                                        local_output_path,
+                                    )
+
+                                    # Upload thumbnail to GCS
+                                    thumbnail_gcs_blob = (
+                                        f"thumbnails/{media_item_id}_{i}.png"
+                                    )
+                                    thumbnail_gcs_uri = ""
+                                    if thumbnail_path:
+                                        thumbnail_gcs_uri = (
+                                            await asyncio.to_thread(
+                                                gcs_service.upload_file_to_gcs,
+                                                local_path=thumbnail_path,
+                                                destination_blob_name=thumbnail_gcs_blob,
+                                                mime_type="image/png",
                                             )
+                                            or ""
+                                        )
 
                                 return (
                                     final_gcs_uri,
@@ -863,14 +1140,39 @@ def _process_video_in_background(
                                 generate_single_omni_output(i)
                                 for i in range(num_outputs)
                             ]
-                            parallel_results = await asyncio.gather(*tasks)
+                            # Like the Gemini image fan-out, a take that comes
+                            # back with no video is dropped and the job fails
+                            # only if every take is empty. Any other error
+                            # fails the job, as it does for images. Gathering
+                            # every result first lets the other takes finish
+                            # and clean up their temp files before that.
+                            parallel_results = await asyncio.gather(
+                                *tasks, return_exceptions=True
+                            )
+                            takes = []
+                            empty_takes = []
+                            for take, result in enumerate(parallel_results, 1):
+                                if isinstance(result, EmptyGenerationError):
+                                    worker_logger.warning(
+                                        "Gemini Omni take %s of %s was dropped: %s",
+                                        take,
+                                        num_outputs,
+                                        result,
+                                    )
+                                    empty_takes.append(result)
+                                elif isinstance(result, BaseException):
+                                    raise result
+                                else:
+                                    takes.append(result)
+                            if not takes:
+                                raise empty_takes[0]
 
                             for (
                                 final_gcs_uri,
                                 thumbnail_gcs_uri,
                                 interaction_id,
                                 thought_signature,
-                            ) in parallel_results:
+                            ) in takes:
                                 final_gcs_uris.append(final_gcs_uri)
                                 permanent_thumbnail_gcs_uris.append(
                                     thumbnail_gcs_uri
@@ -953,7 +1255,10 @@ def _process_video_in_background(
                                     "returned no generated videos."
                                 )
 
-                            # Download the generated video and create thumbnail
+                            # Download the generated video and create thumbnail.
+                            # Scratch files go under tempfile, not the working
+                            # directory: the image runs as a non-root user and
+                            # /app is read-only to it.
                             thumbnail_path = ""
 
                             for (
@@ -965,52 +1270,51 @@ def _process_video_in_background(
                                 ):
                                     output_path = f"{generated_video.video.uri.replace(f'gs://{cfg.GENMEDIA_BUCKET}/', '')}"
 
-                                    # Step 1: Download the Video from GCS
-                                    local_output_path = (
-                                        f"thumbnails/{output_path}"
-                                    )
-                                    downloaded_video_path = await asyncio.to_thread(
-                                        gcs_service.download_from_gcs,
-                                        gcs_uri_path=output_path,
-                                        destination_file_path=local_output_path,
-                                    )
-
-                                    # Step 2: Generate Thumbnail from the first video frame
-                                    thumbnail_path = await asyncio.to_thread(
-                                        generate_thumbnail,
-                                        downloaded_video_path or "",
-                                    )
-
-                                    # Step 3: Save the Thumbnail in GCS
-                                    if thumbnail_path:
-                                        # Get the parent directory of the thumbnail to clean it up later.
-                                        temp_dir = os.path.dirname(
-                                            thumbnail_path
+                                    with tempfile.TemporaryDirectory(
+                                        prefix="veo_"
+                                    ) as scratch_dir:
+                                        # Step 1: Download the Video from GCS
+                                        local_output_path = os.path.join(
+                                            scratch_dir, output_path
                                         )
-                                        try:
-                                            thumbnail_gcs_uri = (
-                                                await asyncio.to_thread(
-                                                    gcs_service.upload_file_to_gcs,
-                                                    local_path=thumbnail_path,
-                                                    destination_blob_name=thumbnail_path.replace(
-                                                        "thumbnails/",
-                                                        "",
-                                                    ),
-                                                    mime_type="image/png",
-                                                )
-                                                or ""
-                                            )
+                                        downloaded_video_path = await asyncio.to_thread(
+                                            gcs_service.download_from_gcs,
+                                            gcs_uri_path=output_path,
+                                            destination_file_path=local_output_path,
+                                        )
 
-                                            permanent_thumbnail_gcs_uris.append(
-                                                thumbnail_gcs_uri,
+                                        # Step 2: Generate Thumbnail from the first video frame
+                                        thumbnail_path = (
+                                            await asyncio.to_thread(
+                                                generate_thumbnail,
+                                                downloaded_video_path or "",
                                             )
-                                        except Exception as e:
-                                            print(
-                                                f"Failed to upload {thumbnail_path}. Error: {e}",
-                                            )
-                                        finally:
-                                            if os.path.exists(temp_dir):
-                                                shutil.rmtree(temp_dir)
+                                        )
+
+                                        # Step 3: Save the Thumbnail in GCS,
+                                        # next to the video
+                                        if thumbnail_path:
+                                            try:
+                                                thumbnail_gcs_uri = (
+                                                    await asyncio.to_thread(
+                                                        gcs_service.upload_file_to_gcs,
+                                                        local_path=thumbnail_path,
+                                                        destination_blob_name=os.path.relpath(
+                                                            thumbnail_path,
+                                                            scratch_dir,
+                                                        ),
+                                                        mime_type="image/png",
+                                                    )
+                                                    or ""
+                                                )
+
+                                                permanent_thumbnail_gcs_uris.append(
+                                                    thumbnail_gcs_uri,
+                                                )
+                                            except Exception as e:
+                                                print(
+                                                    f"Failed to upload {thumbnail_path}. Error: {e}",
+                                                )
 
                             all_generated_videos.extend(
                                 operation.response.generated_videos or [],
@@ -1034,7 +1338,7 @@ def _process_video_in_background(
                         # --- WHEN COMPLETE, UPDATE THE DOCUMENT IN FIRESTORE ---
                         update_data = {
                             "status": JobStatusEnum.COMPLETED,
-                            "prompt": rewritten_prompt,
+                            **recorded_prompts(request_dto, rewritten_prompt),
                             "gcs_uris": final_gcs_uris,  # The final GCS URLs
                             "thumbnail_uris": permanent_thumbnail_gcs_uris,
                             "generation_time": generation_time,
@@ -1042,6 +1346,8 @@ def _process_video_in_background(
                         }
                         if raw_data_dict is not None:
                             update_data["raw_data"] = raw_data_dict
+                        if edit_duration is not None:
+                            update_data["duration_seconds"] = edit_duration
 
                         await media_repo.update(media_item_id, update_data)
                         worker_logger.info(
@@ -1099,7 +1405,6 @@ def _process_video_concatenation_in_background(
 
     worker_logger = logging.getLogger(f"video_concat_worker.{media_item_id}")
     worker_logger.setLevel(logging.INFO)
-    temp_dir = f"temp/{media_item_id}"
 
     try:
         if worker_logger.hasHandlers():
@@ -1132,6 +1437,11 @@ def _process_video_concatenation_in_background(
                     source_asset_repo = SourceAssetRepository(db)
                     cfg = config_service
 
+                    # Not under the working directory: /app is read-only
+                    # in the image. The finally below removes it.
+                    temp_dir = tempfile.mkdtemp(
+                        prefix=f"concat_{media_item_id}_"
+                    )
                     try:
                         start_time = time.monotonic()
                         local_video_paths = []
@@ -1350,7 +1660,7 @@ class VeoService:
         self,
         request_dto: CreateVeoDto,
         user: UserModel,
-        executor: ThreadPoolExecutor,
+        executor: GenerationExecutor,
     ) -> MediaItemResponse:
         """Immediately creates a placeholder MediaItem and starts the video generation
         in the background.
@@ -1499,7 +1809,8 @@ class VeoService:
         placeholder_item = await self.media_repo.create(placeholder_item)
 
         # 3. Submit background task
-        executor.submit(
+        executor.submit_job(
+            placeholder_item.id,
             _process_video_in_background,
             media_item_id=placeholder_item.id,
             request_dto=request_dto,
@@ -1530,7 +1841,7 @@ class VeoService:
         self,
         request_dto: ConcatenateVideosDto,
         user: UserModel,
-        executor: ThreadPoolExecutor,
+        executor: GenerationExecutor,
     ) -> MediaItemResponse:
         """Creates a placeholder for a video concatenation job and starts it in the background."""
         # Concatenation also consumes the shared generation pool, so it counts
@@ -1595,7 +1906,8 @@ class VeoService:
         placeholder_item = await self.media_repo.create(placeholder_item)
 
         # 3. Submit background task
-        executor.submit(
+        executor.submit_job(
+            placeholder_item.id,
             _process_video_concatenation_in_background,
             media_item_id=placeholder_item.id,
             request_dto=request_dto,

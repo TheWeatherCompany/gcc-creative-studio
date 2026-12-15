@@ -17,7 +17,8 @@ from src.users.user_model import User
 
 
 from fastapi import Depends
-from sqlalchemy import Text, func, select
+from sqlalchemy import Text, cast, func, literal, select
+from sqlalchemy.dialects.postgresql import JSONPATH
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.common.base_repository import BaseRepository
@@ -147,6 +148,11 @@ class UnifiedGalleryRepository(
                 .exists()
             )
             query = query.where(favorite_exists)
+        # 4.7 Folder Filter
+        if getattr(search_dto, "is_root", False):
+            query = query.where(self.model.folder_id.is_(None))
+        elif getattr(search_dto, "folder_id", None) is not None:
+            query = query.where(self.model.folder_id == search_dto.folder_id)
 
         # 5. Full-Text Word Search
         if hasattr(search_dto, "query") and search_dto.query:
@@ -155,8 +161,12 @@ class UnifiedGalleryRepository(
             # cast it to text so a partial term matches any tag name (e.g.
             # "sun" -> ["sunset"]). Casting only the names avoids false hits on
             # tag keys/colors. NULL (no tags) collapses to a non-match in the OR.
+            # The path must be bound as JSONPATH: a plain string binds as
+            # VARCHAR, and Postgres has no jsonb_path_query_array(jsonb,
+            # varchar), so every search would fail with UndefinedFunctionError.
             tag_names_text = func.jsonb_path_query_array(
-                self.model.metadata_["tags"], "$[*].name"
+                self.model.metadata_["tags"],
+                cast(literal("$[*].name"), JSONPATH),
             ).cast(Text)
             query = query.where(
                 func.coalesce(self.model.metadata_["prompt"].astext, "").ilike(

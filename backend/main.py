@@ -23,7 +23,6 @@ logger = logging.getLogger(__name__)
 # Register SQLAlchemy event listeners
 from src.common import events  # noqa: F401
 
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from os import getenv
 
@@ -36,12 +35,16 @@ from src.audios.audio_controller import router as audio_router
 from src.brand_guidelines.brand_guideline_controller import (
     router as brand_guideline_router,
 )
+from src.common.log_utils import sanitize_for_log
+from src.common.generation_executor import fail_inflight_jobs
 from src.config.config_service import config_service
 from src.galleries.gallery_controller import router as gallery_router
 from src.generation_options.generation_options_controller import (
     router as generation_options_router,
 )
 from src.images.imagen_controller import router as imagen_router
+from src.jobs.dispatch import build_executor
+from src.jobs.internal_jobs_controller import router as internal_jobs_router
 from src.media_templates.media_templates_controller import (
     router as media_template_router,
 )
@@ -58,6 +61,7 @@ from src.workflows_executor.workflows_executor_controller import (
     router as workflows_executor_router,
 )
 from src.workspaces.workspace_controller import router as workspace_router
+from src.folders.folder_controller import router as folder_router
 
 
 def configure_cors(app):
@@ -136,16 +140,24 @@ async def lifespan(app: FastAPI):
     # Vertex Veo per-project/region online-prediction quota, not this pool:
     # raising it beyond ~4 requires confirmed quota headroom, otherwise the
     # extra workers simply contend for the same quota.
-    app.state.executor = ThreadPoolExecutor(
-        max_workers=config_service.GENERATION_MAX_WORKERS
-    )
+    # That holds for the default in-process mode. With
+    # JOB_DISPATCH_MODE=cloud_tasks, generation jobs only enqueue here and run
+    # on the worker; the queue's max_concurrent_dispatches (Terraform) is the
+    # quota guard. Brand guidelines still run on this pool.
+    app.state.executor = build_executor()
 
     yield
 
     logger.info("Application shutdown terminating")
 
+    # Fail this process's in-flight jobs first: shutdown(wait=True) blocks
+    # until running jobs return, and on Cloud Run SIGKILL usually lands before
+    # that. The shared engine is never disposed here, so it is still usable.
+    await fail_inflight_jobs(app.state.executor.inflight_job_ids())
+
     logger.info("Closing ThreadPoolExecutor...")
-    app.state.executor.shutdown(wait=True)
+    # Queued jobs were just marked failed, so don't start them.
+    app.state.executor.shutdown(wait=True, cancel_futures=True)
     # Your shutdown logic here, e.g., closing database connections
 
 
@@ -164,7 +176,10 @@ async def generic_exception_handler(request: Request, exc: Exception):
     """
     # Log the full error for debugging purposes
     logger.error(
-        f"Unhandled exception for request {request.method} {request.url}: {exc}",
+        "Unhandled exception for request %s %s: %s",
+        request.method,
+        sanitize_for_log(request.url),
+        sanitize_for_log(exc),
         exc_info=True,
     )
 
@@ -203,3 +218,5 @@ app.include_router(brand_guideline_router)
 app.include_router(workflow_router)
 app.include_router(workflows_executor_router)
 app.include_router(workbench_router)
+app.include_router(folder_router)
+app.include_router(internal_jobs_router)

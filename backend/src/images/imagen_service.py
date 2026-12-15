@@ -21,7 +21,6 @@ import random
 import sys
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import Depends, HTTPException, status
 from google.cloud.logging import Client as LoggerClient
@@ -38,7 +37,9 @@ from src.common.base_dto import (
     GenerationModelEnum,
     MimeTypeEnum,
 )
+from src.common.generation_executor import GenerationExecutor
 from src.common.media_utils import generate_image_thumbnail_from_gcs
+from src.common.prompt_options import apply_prompt_options, recorded_prompts
 from src.common.schema.genai_model_setup import GenAIModelSetup
 from src.common.schema.media_item_model import (
     AssetRoleEnum,
@@ -517,8 +518,10 @@ def gemini_generate_image(
                 image_config=image_config,
                 tools=tools if tools else None,
                 # Omitted when unset so the model's own default applies rather
-                # than us pinning one.
-                temperature=temperature,
+                # than us pinning one, and for models whose API errors on it.
+                temperature=(
+                    temperature if model.supports_sampling_params else None
+                ),
             )
             response: types.GenerateContentResponse = (
                 vertexai_client.models.generate_content(
@@ -530,7 +533,7 @@ def gemini_generate_image(
 
             grounding_metadata = None
 
-            for candidate in response.candidates:
+            for candidate in response.candidates or []:
                 if (
                     candidate.grounding_metadata
                     and candidate.grounding_metadata.grounding_chunks
@@ -541,11 +544,15 @@ def gemini_generate_image(
                     )
 
                 if candidate.content and candidate.content.parts:
-                    for part in candidate.content.parts:
-                        if part.inline_data:
+                    # Thinking models also return draft images flagged as
+                    # thoughts. The result is the last image that isn't one.
+                    for part in reversed(candidate.content.parts):
+                        if part.thought is True:
+                            continue
+                        if part.inline_data and part.inline_data.data:
                             # The API returns image data as a base64 encoded
                             # string
-                            image_data_base64 = part.inline_data.data or ""
+                            image_data_base64 = part.inline_data.data
                             content_type = (
                                 part.inline_data.mime_type or "image/png"
                             )
@@ -662,6 +669,9 @@ def _process_image_in_background(
                         request_dto.prompt = rewritten_prompt
                     else:
                         rewritten_prompt = request_dto.prompt
+                    request_dto.prompt = await apply_prompt_options(
+                        request_dto, rewritten_prompt, brand_guideline_repo
+                    )
 
                     source_assets: list[SourceAssetLink] = []
                     reference_images_for_api: list[types.Image] = []
@@ -960,7 +970,7 @@ def _process_image_in_background(
                         # Update the MediaItem in Firestore
                         update_data = {
                             "status": JobStatusEnum.COMPLETED,
-                            "prompt": rewritten_prompt,
+                            **recorded_prompts(request_dto, rewritten_prompt),
                             "gcs_uris": permanent_gcs_uris,
                             "thumbnail_uris": thumbnail_uris,
                             "generation_time": generation_time,
@@ -1394,7 +1404,7 @@ class ImagenService:
     async def start_upload_upscale_job(
         self,
         user: UserModel,
-        executor: ThreadPoolExecutor,
+        executor: GenerationExecutor,
         workspace_id: int,
         gcs_uri: str,
         mime_type: str,
@@ -1414,7 +1424,7 @@ class ImagenService:
 
         Args:
             user: The current user.
-            executor: ThreadPoolExecutor for background tasks.
+            executor: GenerationExecutor for background tasks.
             workspace_id: The ID of the workspace.
             gcs_uri: The GCS URI of the image if it's already in GCS.
             mime_type: The MIME type of the image.
@@ -1529,7 +1539,8 @@ class ImagenService:
         media_item_id = created_item.id
 
         # 3. Submit to Executor
-        executor.submit(
+        executor.submit_job(
+            media_item_id,
             _process_upload_upscale_in_background,
             media_item_id=media_item_id,
             workspace_id=workspace_id,
@@ -1570,7 +1581,7 @@ class ImagenService:
         self,
         request_dto: CreateImagenDto,
         user: UserModel,
-        executor: ThreadPoolExecutor,
+        executor: GenerationExecutor,
     ) -> MediaItemResponse:
         """Immediately creates a placeholder MediaItem and starts the image
         generation in the background.
@@ -1603,7 +1614,8 @@ class ImagenService:
         placeholder_item = await self.media_repo.create(placeholder_item)
 
         # Submit the long-running function to the process pool
-        executor.submit(
+        executor.submit_job(
+            placeholder_item.id,
             _process_image_in_background,
             media_item_id=placeholder_item.id,
             request_dto=request_dto,
@@ -1631,7 +1643,7 @@ class ImagenService:
         self,
         request_dto: VtoDto,
         user: UserModel,
-        executor: ThreadPoolExecutor,
+        executor: GenerationExecutor,
     ) -> MediaItemResponse:
         """Immediately creates a placeholder MediaItem and starts the VTO
         generation in the background.
@@ -1663,7 +1675,8 @@ class ImagenService:
         created_item = await self.media_repo.create(placeholder_item)
 
         # 4. Submit the long-running function to the process pool
-        executor.submit(
+        executor.submit_job(
+            created_item.id,
             _process_vto_in_background,
             media_item_id=created_item.id,
             request_dto=request_dto,

@@ -39,10 +39,30 @@ export interface ModelCapability {
   supportsSeed?: boolean;
   supportsVideoReference?: boolean;
   /**
-   * Whether sampling temperature can be set. Gemini image models accept it;
-   * Imagen does not expose it, and Gemini Omni rejects it outright.
+   * Whether sampling temperature can be set. Most Gemini image models accept
+   * it; Nano Banana 2.1 and 3 reject it, Imagen does not expose it, and Gemini
+   * Omni rejects it outright.
    */
   supportsTemperature?: boolean;
+  /** Most outputs one prompt may ask for. Absent means MAX_OUTPUTS. */
+  maxOutputs?: number;
+  /**
+   * Accepts a reference video or audio in Ingredients to Video. Only Gemini
+   * Omni does: the backend's Veo path accepts both fields but never sends
+   * them to Veo.
+   */
+  supportsReferenceMedia?: boolean;
+  /**
+   * Accepts a reference audio, on top of supportsReferenceMedia. Omni 1.2
+   * takes a reference video but its API has no audio input.
+   */
+  supportsAudioReference?: boolean;
+  /**
+   * Longest duration once the request carries a reference, a source video or
+   * an end frame; the API takes longer clips only for plain text or a start
+   * frame. Absent means supportedDurations is not narrowed.
+   */
+  maxConstrainedDuration?: number;
 }
 
 export interface GenerationModelConfig {
@@ -62,10 +82,73 @@ export const OMNI_MODEL_VALUES: readonly string[] = [
   'gemini-omni-generate-preview',
   'gemini-omni-flash-preview',
   'gemini-omni-1.1-flash-preview',
+  'gemini-omni-1.2-flash',
 ];
 
 export function isOmniModelValue(value?: string | null): boolean {
   return !!value && OMNI_MODEL_VALUES.includes(value);
+}
+
+/**
+ * The model Edit with Omni opens on. The backend continues the interaction
+ * only on the model that made the item, so that model when the picker offers
+ * it; otherwise the bare 'gemini-omni' prefix, which resolves to the first
+ * Omni entry.
+ */
+export function editWithOmniModel(itemModel?: string | null): string {
+  return itemModel &&
+    isOmniModelValue(itemModel) &&
+    MODEL_CONFIGS.some(m => m.value === itemModel)
+    ? itemModel
+    : 'gemini-omni';
+}
+
+/** What a video request carries that can shorten the longest allowed clip. */
+export interface DurationInputs {
+  /** A reference image, video or audio; a start frame alone is not one. */
+  hasReferences?: boolean;
+  hasSourceVideo?: boolean;
+  hasEndFrame?: boolean;
+}
+
+/** The durations `model` offers for a request carrying `inputs`. */
+export function durationsFor(
+  model: GenerationModelConfig | undefined,
+  inputs: DurationInputs = {},
+): number[] {
+  const durations = model?.capabilities?.supportedDurations ?? [];
+  const cap = model?.capabilities?.maxConstrainedDuration;
+  if (
+    cap === undefined ||
+    !(inputs.hasReferences || inputs.hasSourceVideo || inputs.hasEndFrame)
+  ) {
+    return durations;
+  }
+  return durations.filter(d => d <= cap);
+}
+
+/** The backend accepts 1 to 4 outputs per request (number_of_media). */
+export const MAX_OUTPUTS = 4;
+
+/**
+ * Takes per prompt until the user picks more. One by product decision: extra
+ * takes cost extra tokens, so the user opts in.
+ */
+export const DEFAULT_OUTPUTS = 1;
+
+export function maxOutputsFor(
+  model: GenerationModelConfig | undefined,
+): number {
+  return model?.capabilities?.maxOutputs ?? MAX_OUTPUTS;
+}
+
+/** The count a request should carry: the user's choice, within the model's limit. */
+export function clampOutputs(
+  requested: number | null | undefined,
+  model: GenerationModelConfig | undefined,
+): number {
+  const wanted = Math.floor(Number(requested)) || DEFAULT_OUTPUTS;
+  return Math.max(1, Math.min(wanted, maxOutputsFor(model)));
 }
 
 export const MODEL_CONFIGS: GenerationModelConfig[] = [
@@ -98,6 +181,70 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
       supportedResolutions: ['1K', '2K', '4K'],
       supportedDurations: [],
       supportsTemperature: true,
+      supportsGoogleSearch: true,
+      supportsVideoReference: true,
+    },
+  },
+  {
+    value: 'gemini-nano-banana-2.1',
+    viewValue: 'Nano Banana 2.1',
+    type: 'IMAGE',
+    imageSrc: 'assets/images/banana-peel.png',
+    isImage: true,
+    capabilities: {
+      supportedModes: ['Text to Image', 'Ingredients to Image'],
+      maxReferenceImages: 14,
+      supportedAspectRatios: [
+        '1:1',
+        '16:9',
+        '9:16',
+        '3:4',
+        '4:3',
+        '2:3',
+        '3:2',
+        '4:5',
+        '5:4',
+        '21:9',
+        '1:4',
+        '4:1',
+        '1:8',
+        '8:1',
+      ],
+      supportedResolutions: ['1K', '2K', '4K'],
+      supportedDurations: [],
+      // The API errors on temperature, seed, topK and topP for this model.
+      supportsGoogleSearch: true,
+      supportsVideoReference: true,
+    },
+  },
+  {
+    value: 'gemini-nano-banana-3',
+    viewValue: 'Nano Banana 3',
+    type: 'IMAGE',
+    imageSrc: 'assets/images/banana-peel.png',
+    isImage: true,
+    capabilities: {
+      supportedModes: ['Text to Image', 'Ingredients to Image'],
+      maxReferenceImages: 14,
+      supportedAspectRatios: [
+        '1:1',
+        '16:9',
+        '9:16',
+        '3:4',
+        '4:3',
+        '2:3',
+        '3:2',
+        '4:5',
+        '5:4',
+        '21:9',
+        '1:4',
+        '4:1',
+        '1:8',
+        '8:1',
+      ],
+      supportedResolutions: ['1K', '2K', '4K'],
+      supportedDurations: [],
+      // The API errors on temperature, seed, topK and topP for this model.
       supportsGoogleSearch: true,
       supportsVideoReference: true,
     },
@@ -320,6 +467,30 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
       supportedResolutions: [],
       supportedDurations: [4, 6, 8, 10],
       supportsAudio: true,
+      supportsReferenceMedia: true,
+      supportsAudioReference: true,
+    },
+  },
+  // After 1.1: remix and Edit with Omni resolve the 'gemini-omni' prefix to the
+  // first match in this list.
+  {
+    value: 'gemini-omni-1.2-flash',
+    viewValue: 'Gemini Omni 1.2 Flash',
+    type: 'VIDEO',
+    icon: 'layers',
+    capabilities: {
+      supportedModes: [
+        'Text to Video',
+        'Ingredients to Video',
+        'Frames to Video',
+      ],
+      maxReferenceImages: 3,
+      supportedAspectRatios: ['16:9', '9:16'],
+      supportedResolutions: [],
+      supportedDurations: [4, 6, 8, 10, 12, 15],
+      maxConstrainedDuration: 10,
+      supportsAudio: true,
+      supportsReferenceMedia: true,
     },
   },
   {
@@ -346,11 +517,10 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
     type: 'VIDEO',
     icon: 'volume_up',
     capabilities: {
-      supportedModes: [
-        'Text to Video',
-        'Ingredients to Video',
-        'Frames to Video',
-      ],
+      // Vertex lists reference images as not supported on Veo 3.1 Lite, so
+      // the video page moves Ingredients to Video to a model that takes them.
+      // maxReferenceImages stays at 3 so the add slot opens before the switch.
+      supportedModes: ['Text to Video', 'Frames to Video'],
       maxReferenceImages: 3,
       supportedAspectRatios: ['16:9', '9:16'],
       supportedResolutions: ['1K', '2K'],
@@ -364,11 +534,10 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
     type: 'VIDEO',
     icon: 'volume_up',
     capabilities: {
-      supportedModes: [
-        'Text to Video',
-        'Ingredients to Video',
-        'Frames to Video',
-      ],
+      // Vertex lists reference images as not supported on Veo 3.1 Lite, so
+      // the video page moves Ingredients to Video to a model that takes them.
+      // maxReferenceImages stays at 3 so the add slot opens before the switch.
+      supportedModes: ['Text to Video', 'Frames to Video'],
       maxReferenceImages: 3,
       supportedAspectRatios: ['16:9', '9:16'],
       supportedResolutions: ['1K', '2K'],
