@@ -67,6 +67,10 @@ import {
 } from '../move-to-folder-dialog/move-to-folder-dialog.component';
 import {FolderService} from '../../services/folder.service';
 import {GalleryService} from '../../../gallery/gallery.service';
+import {
+  DownloadLinkExpiredError,
+  downloadMedia,
+} from '../../../utils/download-media';
 import {UserService} from '../../services/user.service';
 import {PromoteDialogResult} from '../promote-dialog/promote-dialog.component';
 import {PromoteLauncherService} from '../../services/promote-launcher.service';
@@ -376,6 +380,41 @@ export class MediaLightboxComponent
     );
   }
 
+  isFavoriteUpdating = false;
+
+  get isFavorite(): boolean {
+    return !!this.mediaItem?.isFavorite;
+  }
+
+  toggleFavorite(): void {
+    if (!this.mediaItem || this.isFavoriteUpdating) {
+      return;
+    }
+
+    // Optimistically flip local state, revert on error.
+    const item = this.mediaItem;
+    const previous = !!item.isFavorite;
+    const next = !previous;
+    item.isFavorite = next;
+    this.isFavoriteUpdating = true;
+
+    const request$ = next
+      ? this.galleryService.favorite(item.id)
+      : this.galleryService.unfavorite(item.id);
+
+    request$.subscribe({
+      next: isFavorite => {
+        item.isFavorite = isFavorite;
+        this.isFavoriteUpdating = false;
+      },
+      error: err => {
+        item.isFavorite = previous;
+        this.isFavoriteUpdating = false;
+        handleErrorSnackbar(this.snackBar, err, 'Update favorite');
+      },
+    });
+  }
+
   ngAfterViewInit(): void {
     this.initializePhotoSwipe();
   }
@@ -649,6 +688,40 @@ export class MediaLightboxComponent
 
   get currentImageUrl(): string {
     return this.selectedUrl || '';
+  }
+
+  async download(): Promise<void> {
+    if (!this.selectedUrl || this.isDownloading) {
+      return;
+    }
+
+    this.isDownloading = true;
+    const count = this.mediaItem?.presignedUrls?.length ?? 0;
+    const baseName = [
+      'creative-studio',
+      this.mediaItem?.id,
+      count > 1 ? this.selectedIndex + 1 : undefined,
+    ]
+      .filter(part => part !== undefined && part !== null)
+      .join('-');
+
+    try {
+      await downloadMedia(this.selectedUrl, baseName, this.mediaItem?.mimeType);
+    } catch (err) {
+      handleErrorSnackbar(
+        this.snackBar,
+        {
+          message:
+            err instanceof DownloadLinkExpiredError
+              ? 'This download link has expired. Reload the page to download the file.'
+              : 'Could not download the file. Please try again.',
+          cause: err,
+        },
+        'Download',
+      );
+    } finally {
+      this.isDownloading = false;
+    }
   }
 
   openInNewTab(): void {

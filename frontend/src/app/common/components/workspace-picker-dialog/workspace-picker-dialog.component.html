@@ -127,13 +127,9 @@
           <mat-icon
             class="scope-badge"
             [matTooltip]="
-              workspace.scope === WorkspaceScope.PUBLIC
-                ? 'Public: everyone can see it'
-                : 'Private: members only'
+              scopeTooltip(workspace)
             "
-            >{{
-              workspace.scope === WorkspaceScope.PUBLIC ? 'public' : 'lock'
-            }}</mat-icon
+            >{{ scopeIcon(workspace) }}</mat-icon
           >
           @if (isActive(workspace)) {
             <span class="current-badge">
@@ -149,9 +145,7 @@
             @if (workspace.createdAt) {
               Created {{ workspace.createdAt | date: 'mediumDate' }}
             } @else {
-              {{
-                workspace.scope === WorkspaceScope.PUBLIC ? 'Public' : 'Private'
-              }}
+              {{ scopeLabel(workspace) }}
             }
           </span>
         </div>

@@ -127,7 +127,7 @@ export function buildTextToVideoPayload(
     numberOfMedia: clampOutputs(state.numberOfMedia, model),
     durationSeconds: state.durationSeconds,
     generateAudio: state.generateAudio,
-    resolution,
+    resolution: resolution as VeoRequest['resolution'],
     negativePrompt: state.negativePrompt,
     // Same rule as the image builder: a blank is no choice, not a value.
     style: state.style || null,

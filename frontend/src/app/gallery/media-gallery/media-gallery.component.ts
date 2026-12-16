@@ -63,7 +63,7 @@ import {
   GallerySearchDto,
 } from '../../common/models/search.model';
 import {UserService} from '../../common/services/user.service';
-import {GalleryService} from '../gallery.service';
+import {BULK_MOVE_FAILURE_TEXT, GalleryService} from '../gallery.service';
 import {WorkspaceStateService} from '../../services/workspace/workspace-state.service';
 import {WorkspaceService} from '../../services/workspace/workspace.service';
 import {Workspace, WorkspaceScope} from '../../common/models/workspace.model';
@@ -76,12 +76,15 @@ import {MediaUploadService} from '../../common/services/media-upload/media-uploa
 import {ACCEPTED_MEDIA_UPLOAD_FORMATS} from '../../common/services/media-upload/media-upload.constants';
 import {GoogleDriveService} from '../../common/services/google-drive/google-drive.service';
 import {
+  BulkMoveFailureReason,
+  BulkMoveResponse,
   ConflictStrategy,
   Folder,
   FolderBreadcrumb,
   GalleryDragPayload,
   GalleryFolderLocation,
 } from '../../common/models/folder.model';
+import {FEATURE_FLAGS, FeatureFlags} from '../../common/config/feature-flags';
 import {FolderService} from '../../common/services/folder.service';
 import {CreateFolderDialogComponent} from '../../common/components/create-folder-dialog/create-folder-dialog.component';
 import {
@@ -222,6 +225,7 @@ export class MediaGalleryComponent
   tagsCurrentPage = 1;
   onlyMyTags = true;
   onlyMyMedia = false;
+  favoritesOnly = false;
   userId: number | undefined;
 
   get displayedTagOptions(): DropdownOption[] {
@@ -331,6 +335,7 @@ export class MediaGalleryComponent
     private route: ActivatedRoute,
     private router: Router,
     private promoteLauncher: PromoteLauncherService,
+    @Inject(FEATURE_FLAGS) public features: FeatureFlags,
     @Inject(PLATFORM_ID) platformId: Object,
   ) {
     this.isBrowser = isPlatformBrowser(platformId);
@@ -383,6 +388,7 @@ export class MediaGalleryComponent
       this.assetTypeFilter ||
       this.tagsFilter.length > 0 ||
       this.onlyMyMedia ||
+      this.favoritesOnly ||
       this.currentFolderId !== null
     );
   }
@@ -556,6 +562,7 @@ export class MediaGalleryComponent
         this.assetTypeFilter = savedState.itemType;
         this.tagsFilter = savedState.tags;
         this.onlyMyMedia = savedState.onlyMyMedia;
+        this.favoritesOnly = savedState.favoritesOnly ?? false;
       }
     }
 
@@ -716,6 +723,11 @@ export class MediaGalleryComponent
     this.onlyMyTags = checked;
     this.tagsCurrentPage = 1; // Reset pagination
     this.loadTags();
+  }
+
+  toggleFavoritesOnly(checked: boolean): void {
+    this.favoritesOnly = checked;
+    this.searchTerm();
   }
 
   toggleOnlyMyMedia(checked: boolean): void {
@@ -1437,6 +1449,9 @@ export class MediaGalleryComponent
         filters['userEmail'] = user.email;
       }
     }
+    if (this.favoritesOnly) {
+      filters['favoritesOnly'] = true;
+    }
     if (this.endDateFilter) {
       filters['endDate'] = this.endDateFilter.toISOString();
     }
@@ -1489,6 +1504,7 @@ export class MediaGalleryComponent
         itemType: this.assetTypeFilter,
         tags: this.tagsFilter,
         onlyMyMedia: this.onlyMyMedia,
+        favoritesOnly: this.favoritesOnly,
       };
       this.galleryService.setFiltersState(state);
     }
@@ -2343,14 +2359,26 @@ export class MediaGalleryComponent
       .bulkMove(itemsToMove, destinationWorkspaceId, conflictStrategy)
       .subscribe({
         next: res => {
+          this.isMoving = false;
+          if (res.failed?.length) {
+            this.reportPartialWorkspaceMove(
+              res,
+              {images: prevImages, folders: prevFolders},
+              itemsToMove.length,
+              destinationName,
+            );
+            return;
+          }
+          // moved_count counts rows (a folder counts what it carried), so
+          // the toast counts the requested items that moved instead.
+          const moved = res.moved?.length ?? res.moved_count;
           this.snackBar.open(
-            `${res.moved_count} item${res.moved_count === 1 ? '' : 's'} moved to "${destinationName}"`,
+            `${moved} item${moved === 1 ? '' : 's'} moved to "${destinationName}"`,
             'Close',
             {duration: 3000},
           );
           this.searchTerm();
           this.loadFolders();
-          this.isMoving = false;
         },
         error: err => {
           console.error('Error moving items to workspace:', err);
@@ -2401,5 +2429,53 @@ export class MediaGalleryComponent
           });
         },
       });
+  }
+
+  /**
+   * A bulk move answers 200 even when some items stayed behind; failed[]
+   * says which and why. Items that failed for any reason but NOT_FOUND are
+   * put back on screen and left selected so the user can retry them.
+   * searchTerm() is not called, because it would clear that selection.
+   */
+  private reportPartialWorkspaceMove(
+    res: BulkMoveResponse,
+    snapshot: {images: GalleryItem[]; folders: Folder[]},
+    requested: number,
+    destinationName: string,
+  ): void {
+    const gone = new Set([
+      ...res.moved.map(item => `${item.type}:${item.id}`),
+      ...res.failed
+        .filter(item => item.reason === 'NOT_FOUND')
+        .map(item => `${item.type}:${item.id}`),
+    ]);
+    this.images = snapshot.images.filter(
+      img => !gone.has(`${img.itemType}:${img.id}`),
+    );
+    this.folders = snapshot.folders.filter(f => !gone.has(`folder:${f.id}`));
+    this.selectedItems = new Set(
+      res.failed
+        .filter(item => item.type !== 'folder' && item.reason !== 'NOT_FOUND')
+        .map(item => `${item.type}:${item.id}`),
+    );
+    this.lastSelectedIndex = null;
+    this.updateGroups();
+    this.loadFolders();
+
+    const counts = new Map<BulkMoveFailureReason, number>();
+    for (const item of res.failed) {
+      counts.set(item.reason, (counts.get(item.reason) ?? 0) + 1);
+    }
+    const reasons = Array.from(counts.entries())
+      .map(
+        ([reason, count]) =>
+          `${count} ${BULK_MOVE_FAILURE_TEXT[reason] ?? reason}`,
+      )
+      .join(', ');
+    this.snackBar.open(
+      `${res.moved.length} of ${requested} moved to "${destinationName}"; ${res.failed.length} not moved (${reasons})`,
+      'Close',
+      {duration: 6000},
+    );
   }
 }

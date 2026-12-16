@@ -34,6 +34,7 @@ import {
 import {
   ASPECT_RATIO_LABELS,
   GenerationModelConfig,
+  ResolutionTier,
   clampOutputs,
   maxOutputsFor,
 } from '../../../common/config/model-config';
@@ -233,8 +234,10 @@ export class FeedComposerComponent {
     this.update({numberOfMedia});
   }
 
-  onResolutionChanged(resolution: '1K' | '2K' | '4K'): void {
-    this.update({resolution});
+  onResolutionChanged(resolution: ResolutionTier): void {
+    // 8K is a Nano Banana 3 tier the feed composer does not offer, so the
+    // box only emits the tiers the shared state types.
+    this.update({resolution: resolution as '1K' | '2K' | '4K'});
   }
 
   onDurationChanged(durationSeconds: number): void {

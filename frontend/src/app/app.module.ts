@@ -16,7 +16,6 @@
 
 import {importProvidersFrom, Injector, NgModule} from '@angular/core';
 import {initializeApp, provideFirebaseApp} from '@angular/fire/app';
-import {getAuth, provideAuth} from '@angular/fire/auth';
 import {getFirestore, provideFirestore} from '@angular/fire/firestore';
 import {MatButtonModule} from '@angular/material/button';
 import {MatChipsModule} from '@angular/material/chips';
@@ -31,11 +30,7 @@ import {MatSelectModule} from '@angular/material/select';
 import {MatTabsModule} from '@angular/material/tabs';
 import {MatToolbarModule} from '@angular/material/toolbar';
 import {MatTooltipModule} from '@angular/material/tooltip';
-import {
-  BrowserModule,
-  DomSanitizer,
-  provideClientHydration,
-} from '@angular/platform-browser';
+import {BrowserModule, DomSanitizer} from '@angular/platform-browser';
 import {environment} from '../environments/environment';
 import {setAppInjector} from './app-injector';
 import {NotificationContainerComponent} from './common/components/notification-container/notification-container.component';
@@ -58,7 +53,6 @@ import {
   ScreenTrackingService,
   UserTrackingService,
 } from '@angular/fire/compat/analytics';
-import {AngularFireAuthModule} from '@angular/fire/compat/auth';
 import {AngularFireDatabaseModule} from '@angular/fire/compat/database';
 import {AngularFirestoreModule} from '@angular/fire/compat/firestore';
 import {FormsModule, ReactiveFormsModule} from '@angular/forms';
@@ -81,6 +75,7 @@ import {AppRoutingModule} from './app-routing.module';
 import {AppComponent} from './app.component';
 import {AudioComponent} from './audio/audio.component';
 import {AuthInterceptor} from './auth.interceptor';
+import {OKTA_AUTH_PROVIDER} from './common/services/okta-auth.provider';
 
 import {FlowPromptBoxComponent} from './common/components/flow-prompt-box/flow-prompt-box.component';
 import {ImageCropperDialogComponent} from './common/components/image-cropper-dialog/image-cropper-dialog.component';
@@ -93,8 +88,11 @@ import {FooterComponent} from './footer/footer.component';
 import {FunTemplatesComponent} from './fun-templates/fun-templates.component';
 import {MediaDetailComponent} from './gallery/media-detail/media-detail.component';
 import {MediaGalleryComponent} from './gallery/media-gallery/media-gallery.component';
+import {FeedComposerComponent} from './gallery/generations-feed/feed-composer/feed-composer.component';
+import {GenerationsFeedComponent} from './gallery/generations-feed/generations-feed.component';
 import {HeaderComponent} from './header/header.component';
 import {HomeComponent} from './home/home.component';
+import {AuthCallbackComponent} from './login/auth-callback.component';
 import {LoginComponent} from './login/login.component';
 import {VideoComponent} from './video/video.component';
 import {VtoComponent} from './vto/vto.component';
@@ -135,9 +133,11 @@ import {SafeUrlPipe} from './common/pipes/safe-url.pipe';
     FooterComponent,
     HomeComponent,
     LoginComponent,
+    AuthCallbackComponent,
     FunTemplatesComponent,
     VideoComponent,
     MediaGalleryComponent,
+    GenerationsFeedComponent,
     AssignTagsDialogComponent,
     MediaDetailComponent,
     MediaLightboxComponent,
@@ -206,6 +206,8 @@ import {SafeUrlPipe} from './common/pipes/safe-url.pipe';
     MatSliderModule,
     NotificationContainerComponent,
     FlowPromptBoxComponent,
+    // The feed's prompt bar (standalone), rendered by GenerationsFeedComponent
+    FeedComposerComponent,
     DragDropModule,
     MatPaginatorModule,
     ClipboardModule,
@@ -221,15 +223,12 @@ import {SafeUrlPipe} from './common/pipes/safe-url.pipe';
     ProjectSwitcherComponent,
   ],
   providers: [
-    provideClientHydration(),
     provideHttpClient(withInterceptorsFromDi()),
     provideFirebaseApp(() => initializeApp(environment.firebase)),
-    provideAuth(() => getAuth()),
     provideFirestore(() => getFirestore()),
     provideAnalytics(() => getAnalytics()),
     importProvidersFrom([
       AngularFireModule.initializeApp(environment.firebase),
-      AngularFireAuthModule,
       AngularFirestoreModule,
       AngularFireDatabaseModule,
       AngularFireAnalyticsModule,
@@ -240,6 +239,7 @@ import {SafeUrlPipe} from './common/pipes/safe-url.pipe';
     {
       provide: UserTrackingService, // Automatically track user interactions
     },
+    OKTA_AUTH_PROVIDER,
     {provide: HTTP_INTERCEPTORS, useClass: AuthInterceptor, multi: true},
   ],
   bootstrap: [AppComponent],

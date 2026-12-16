@@ -22,11 +22,14 @@ import {
   EventEmitter,
   OnDestroy,
   Inject,
+  inject,
   PLATFORM_ID,
   computed,
   signal,
 } from '@angular/core';
 import {Router} from '@angular/router';
+import {MatSnackBar} from '@angular/material/snack-bar';
+import {handleErrorSnackbar} from '../../../utils/handleMessageSnackbar';
 import {isPlatformBrowser} from '@angular/common';
 import {Subscription} from 'rxjs';
 import {GalleryItem} from '../../models/gallery-item.model';
@@ -145,6 +148,13 @@ export class GalleryCardComponent implements OnDestroy {
   }
   loadedMedia: Record<number, boolean> = {};
   hoveredVideoId: number | null = null;
+  /**
+   * Delay before a hovered video starts loading and playing. Sweeping the
+   * pointer across the grid should not spin up a full video load per card, so
+   * we only commit once the pointer has lingered past this threshold.
+   */
+  private static readonly HOVER_INTENT_MS = 150;
+  private hoverIntentTimer: ReturnType<typeof setTimeout> | null = null;
   hoveredAudioId: number | null = null;
 
   get isInPersonalWorkspace(): boolean {
@@ -350,13 +360,65 @@ export class GalleryCardComponent implements OnDestroy {
     });
   }
 
+  private snackBar = inject(MatSnackBar);
+  isFavoriteUpdating = false;
+
+  toggleFavorite(event: Event): void {
+    event.stopPropagation();
+    event.preventDefault();
+
+    if (this.isFavoriteUpdating || !this.galleryService) {
+      return;
+    }
+
+    // Optimistically flip local state, revert on error.
+    const previous = !!this.item.isFavorite;
+    const next = !previous;
+    this.item.isFavorite = next;
+    this.isFavoriteUpdating = true;
+
+    const request$ = next
+      ? this.galleryService.favorite(this.item.id)
+      : this.galleryService.unfavorite(this.item.id);
+
+    request$.subscribe({
+      next: isFavorite => {
+        this.item.isFavorite = isFavorite;
+        this.isFavoriteUpdating = false;
+      },
+      error: err => {
+        this.item.isFavorite = previous;
+        this.isFavoriteUpdating = false;
+        handleErrorSnackbar(this.snackBar, err, 'Update favorite');
+      },
+    });
+  }
+
   ngOnDestroy() {
+    this.clearHoverIntent();
     this.resetHoverAudioState();
+  }
+
+  private clearHoverIntent(): void {
+    if (this.hoverIntentTimer !== null) {
+      clearTimeout(this.hoverIntentTimer);
+      this.hoverIntentTimer = null;
+    }
   }
 
   onMouseEnter() {
     if (this.item.mimeType?.startsWith('video/')) {
-      this.hoveredVideoId = this.item.id;
+      // Nothing to preview if the item carries no playable clips.
+      if (this.item.presignedUrls?.length) {
+        // Defer playback until the pointer lingers past the intent threshold.
+        this.clearHoverIntent();
+        if (isPlatformBrowser(this.platformId)) {
+          this.hoverIntentTimer = setTimeout(() => {
+            this.hoveredVideoId = this.item.id;
+            this.hoverIntentTimer = null;
+          }, GalleryCardComponent.HOVER_INTENT_MS);
+        }
+      }
     }
     if (this.item.mimeType?.startsWith('audio/')) {
       this.hoveredAudioId = this.item.id;
@@ -367,6 +429,7 @@ export class GalleryCardComponent implements OnDestroy {
   }
 
   onMouseLeave() {
+    this.clearHoverIntent();
     this.hoveredVideoId = null;
     this.hoveredAudioId = null;
     if (this.activeMetadataAudio && this.activeMetadataProbeIndex !== null) {

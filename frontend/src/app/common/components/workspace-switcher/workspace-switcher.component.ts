@@ -19,7 +19,8 @@ import {isPlatformBrowser} from '@angular/common';
 import {MatDialog} from '@angular/material/dialog';
 import {MatSnackBar} from '@angular/material/snack-bar';
 import {ActivatedRoute} from '@angular/router';
-import {Subject, map, switchMap, takeUntil} from 'rxjs';
+import {Subject, filter, map, switchMap, take, takeUntil} from 'rxjs';
+import {AuthService} from '../../services/auth.service';
 import {WorkspaceStateService} from '../../../services/workspace/workspace-state.service';
 import {WorkspaceService} from '../../../services/workspace/workspace.service';
 import {
@@ -41,6 +42,12 @@ import {
   InviteUserData,
   InviteUserModalComponent,
 } from '../invite-user-modal/invite-user-modal.component';
+import {
+  WORKSPACE_PICKER_TITLE_ID,
+  WorkspacePickerDialogComponent,
+  WorkspacePickerDialogData,
+  WorkspacePickerResult,
+} from '../workspace-picker-dialog/workspace-picker-dialog.component';
 
 @Component({
   selector: 'app-workspace-switcher',
@@ -64,6 +71,7 @@ export class WorkspaceSwitcherComponent implements OnInit, OnDestroy {
     private workspaceStateService: WorkspaceStateService,
     public brandGuidelineService: BrandGuidelineService,
     private userService: UserService,
+    private authService: AuthService,
     private route: ActivatedRoute,
     public dialog: MatDialog,
     private snackBar: MatSnackBar,
@@ -87,7 +95,19 @@ export class WorkspaceSwitcherComponent implements OnInit, OnDestroy {
     this.currentUser = this.userService.getUserDetails();
     this.workspaceStateService.syncUser(this.currentUser);
     this.brandGuidelineService.syncUser(this.currentUser);
-    this.loadWorkspaces();
+    // Waits for a session rather than fetching immediately. This component
+    // lives in the app shell, so Angular builds it while the Okta callback is
+    // still exchanging the code; fetching here sent the request before any
+    // token existed, drew a 401, and left the switcher empty behind a red
+    // toast. On a plain reload the session is already established and this
+    // emits synchronously, so nothing is deferred that need not be.
+    this.authService.sessionReady$
+      .pipe(
+        filter(ready => ready),
+        take(1),
+        takeUntil(this.destroy$),
+      )
+      .subscribe(() => this.loadWorkspaces());
     this.workspaceStateService.workspaces$
       .pipe(takeUntil(this.destroy$))
       .subscribe(list => {
@@ -153,7 +173,23 @@ export class WorkspaceSwitcherComponent implements OnInit, OnDestroy {
         this.initializeActiveWorkspace();
       },
       error: error => {
+        // 401 and 403 are not workspace failures and this component is the
+        // wrong place to report them. The interceptor re-authenticates on 401
+        // and the route guards own 403, so surfacing them here produced a
+        // "Could not load workspaces" toast carrying an authorization message,
+        // which pointed at the wrong problem entirely.
+        if (error?.status === 401 || error?.status === 403) {
+          console.warn(
+            `Workspaces not loaded: the API returned ${error.status}. ` +
+              'Leaving this to the auth layer.',
+          );
+          return;
+        }
         handleErrorSnackbar(this.snackBar, error, 'Could not load workspaces');
+        // Settle on no workspace so the gallery can end in its empty state.
+        // Not setActiveWorkspace(null): that also forgets the saved workspace,
+        // and this failure may be transient.
+        this.workspaceStateService.setActiveWorkspaceId(null);
       },
     });
   }
@@ -220,6 +256,9 @@ export class WorkspaceSwitcherComponent implements OnInit, OnDestroy {
     } else if (this.workspaces.length > 0) {
       // Fallback to the first workspace
       this.setActiveWorkspace(this.workspaces[0].id);
+    } else {
+      // Nothing to activate: settle on none, as for a failed load.
+      this.workspaceStateService.setActiveWorkspaceId(null);
     }
   }
 
@@ -244,6 +283,36 @@ export class WorkspaceSwitcherComponent implements OnInit, OnDestroy {
       default:
         return 'lock';
     }
+  }
+
+  openWorkspacePicker(): void {
+    const dialogRef = this.dialog.open<
+      WorkspacePickerDialogComponent,
+      WorkspacePickerDialogData,
+      WorkspacePickerResult
+    >(WorkspacePickerDialogComponent, {
+      maxWidth: '92vw',
+      ariaLabelledBy: WORKSPACE_PICKER_TITLE_ID,
+      data: {
+        workspaces: this.workspaces,
+        activeWorkspaceId: this.activeWorkspaceId,
+        canInvite: this.canInvite,
+        canAccessBrandGuidelines: this.canAccessBrandGuidelines,
+        brandGuidelineJob$: this.brandGuidelineService.activeBrandGuidelineJob$,
+      },
+    });
+
+    dialogRef.afterClosed().subscribe(result => {
+      if (result?.action === 'select') {
+        this.setActiveWorkspace(result.workspaceId);
+      } else if (result?.action === 'create') {
+        this.openCreateWorkspaceDialog();
+      } else if (result?.action === 'invite') {
+        this.openInviteDialog();
+      } else if (result?.action === 'brandGuidelines') {
+        this.openBrandGuidelinesDialog();
+      }
+    });
   }
 
   openCreateWorkspaceDialog(): void {
@@ -308,8 +377,8 @@ export class WorkspaceSwitcherComponent implements OnInit, OnDestroy {
     );
   }
 
-  openInviteDialog(event: MouseEvent): void {
-    event.stopPropagation();
+  openInviteDialog(event?: MouseEvent): void {
+    event?.stopPropagation();
     if (!this.canInvite || !this.activeWorkspace) return;
 
     const dialogRef = this.dialog.open<
@@ -340,8 +409,8 @@ export class WorkspaceSwitcherComponent implements OnInit, OnDestroy {
     });
   }
 
-  openBrandGuidelinesDialog(event: MouseEvent): void {
-    event.stopPropagation();
+  openBrandGuidelinesDialog(event?: MouseEvent): void {
+    event?.stopPropagation();
     if (!this.activeWorkspaceId) return;
     const workspaceId = this.activeWorkspaceId;
 
@@ -438,15 +507,5 @@ export class WorkspaceSwitcherComponent implements OnInit, OnDestroy {
             });
         }
       });
-  }
-
-  openFeedbackForm(event: MouseEvent): void {
-    event.stopPropagation();
-    if (this.isBrowser) {
-      window.open(
-        'https://docs.google.com/forms/d/e/1FAIpQLSceWvu7G354h-dTbOGvNGEraEjcUAgPE300WNY5qr-WJbh3Eg/viewform',
-        '_blank',
-      );
-    }
   }
 }
