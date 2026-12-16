@@ -171,8 +171,8 @@ class GenerationModelEnum(str, Enum):
         When adding a new Omni version, add it here AND to the explicit
         capability lists that are not derived from this property:
         max_reference_images, supports_omni_video_refs_and_extend (which
-        drives max_reference_videos), supports_video_extension and
-        max_video_duration.
+        drives max_reference_videos), supports_video_extension,
+        supports_reference_audio and max_video_duration.
         """
         return self in (
             GenerationModelEnum.GEMINI_OMNI,
@@ -212,6 +212,20 @@ class GenerationModelEnum(str, Enum):
     def max_reference_videos(self) -> int:
         """Returns the maximum number of reference videos supported for video generation."""
         return 3 if self.supports_omni_video_refs_and_extend else 0
+
+    @property
+    def supports_reference_audio(self) -> bool:
+        """Returns True if this model takes a reference audio.
+
+        Explicit allowlist: only the Gemini Omni models before 1.2. Omni 1.2
+        and every Veo model reject it, and a new Omni version stays off until
+        it is added here.
+        """
+        return self in (
+            GenerationModelEnum.GEMINI_OMNI,
+            GenerationModelEnum.GEMINI_OMNI_FLASH_PREVIEW,
+            GenerationModelEnum.GEMINI_OMNI_1_1_FLASH_PREVIEW,
+        )
 
     @property
     def supports_video_extension(self) -> bool:

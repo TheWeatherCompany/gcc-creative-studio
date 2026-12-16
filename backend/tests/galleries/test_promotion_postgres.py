@@ -28,6 +28,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.admin.repository.admin_repository import AdminRepository
 from src.common.base_dto import GenerationModelEnum, MimeTypeEnum
 from src.common.schema.media_item_model import JobStatusEnum, MediaItem
+from src.favorites.repository.favorites_repository import (
+    FavoritesRepository,
+)
 from src.folders.repository.folder_repository import FolderRepository
 from src.folders.schema.folder_model import Folder
 from src.galleries.dto.bulk_copy_dto import BulkCopyItemDto
@@ -133,6 +136,7 @@ def _build_services(
         imagen_service=MagicMock(),
         gcs_service=MagicMock(),
         tags_repo=TagsRepository(session),
+        favorites_repo=FavoritesRepository(session),
         folder_repo=folder_repo,
         db=session,
     )

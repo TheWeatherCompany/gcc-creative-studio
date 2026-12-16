@@ -146,10 +146,13 @@ def recorded_prompts(
 ) -> dict[str, str | None]:
     """The media item's prompt columns, once `dto.prompt` holds the text sent.
 
-    `prompt` keeps today's meaning, which the feed and detail page display:
-    the user's text, or the rewrite when Enhance is on. Anything this module
-    added to the user's own text goes in `rewritten_prompt` instead, so the
-    text sent is always `rewritten_prompt or prompt`.
+    `prompt` is what the feed and detail page display: the user's text, or
+    the rewrite when Enhance is on. With Enhance off, `prompt_before_options`
+    is whatever reached this module, which includes upstream's brand
+    guideline prefix when brand guidelines are on, so that prefix is part of
+    `prompt`. Anything this module added on top (option chips, negative
+    prompt) goes in `rewritten_prompt` instead, so the text sent is always
+    `rewritten_prompt or prompt`.
     """
     if dto.enhance_prompt:
         return {"prompt": dto.prompt}

@@ -305,6 +305,34 @@ class TestImagenServiceMethods:
         assert order == ["rollback", "vertex"]
 
     @pytest.mark.anyio
+    async def test_upscale_image_ends_the_read_transaction_before_nb3_upscale(
+        self, imagen_service, mock_media_repo
+    ):
+        """Upstream's inline NB3 upscale runs for minutes too, so the
+        transaction ends before it, not after the NB3 branch."""
+        order = []
+        mock_media_repo.db.rollback = AsyncMock(
+            side_effect=lambda: order.append("rollback")
+        )
+        request_dto = UpscaleImagenDto(
+            user_image="gs://test-bucket/input.png",
+            upscale_factor="x2",
+            generation_model=GenerationModelEnum.GEMINI_NANO_BANANA_3,
+        )
+
+        async def vertex(*_args, **_kwargs):
+            order.append("vertex")
+            return b"png", "image/png", "gs://test-bucket/upscaled.png"
+
+        with patch(
+            "src.images.imagen_service.upscale_bytes_via_nb3",
+            side_effect=vertex,
+        ):
+            await imagen_service.upscale_image(request_dto)
+
+        assert order == ["rollback", "vertex"]
+
+    @pytest.mark.anyio
     async def test_upscale_image_with_enhancement_and_strict_preservation(
         self, imagen_service
     ):

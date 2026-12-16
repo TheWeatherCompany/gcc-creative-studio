@@ -123,3 +123,19 @@ def test_nano_banana_2_1_and_3_never_get_sampling_params():
     )
     assert not GenerationModelEnum.GEMINI_NANO_BANANA_3.supports_sampling_params
     assert GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE.supports_sampling_params
+
+
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        (GenerationModelEnum.GEMINI_OMNI, True),
+        (GenerationModelEnum.GEMINI_OMNI_FLASH_PREVIEW, True),
+        (GenerationModelEnum.GEMINI_OMNI_1_1_FLASH_PREVIEW, True),
+        (GenerationModelEnum.GEMINI_OMNI_1_2_FLASH, False),
+        (GenerationModelEnum.VEO_3_1_GENERATE_001, False),
+        (GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE, False),
+    ],
+)
+def test_reference_audio_is_an_explicit_allowlist(model, expected):
+    """Only Omni before 1.2 takes reference audio; a new model stays off."""
+    assert model.supports_reference_audio is expected

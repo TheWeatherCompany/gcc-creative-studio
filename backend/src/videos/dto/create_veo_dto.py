@@ -240,8 +240,7 @@ class CreateVeoDto(BaseDto):
             )
 
         if self.reference_audio is not None and (
-            not model.is_gemini_omni_model
-            or model == GenerationModelEnum.GEMINI_OMNI_1_2_FLASH
+            not model.supports_reference_audio
         ):
             raise ValueError(
                 "Reference audio needs a Gemini Omni model before 1.2; "

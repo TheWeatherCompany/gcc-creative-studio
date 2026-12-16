@@ -17,7 +17,7 @@ from typing import Any
 
 from fastapi import Depends
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import String, cast, distinct, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.common.base_repository import BaseRepository
@@ -93,9 +93,15 @@ class MediaRepository(BaseRepository[MediaItem, MediaItemModel]):
         user_id: int,
         mime_type_prefix: str | None = None,
     ) -> int:
-        """Counts a user's in-flight generations, for the per-user cap."""
+        """Counts a user's in-flight generation jobs, for the per-user cap.
+
+        A Nano Banana 3 batch and a clean upscale write one row per image under
+        one batch_id but occupy one worker, so a job is the distinct
+        batch_id, or the row's own id when it has none.
+        """
+        job = func.coalesce(self.model.batch_id, cast(self.model.id, String))
         query = (
-            select(func.count())
+            select(func.count(distinct(job)))
             .select_from(self.model)
             .where(*self._active_generation_filters(user_id, mime_type_prefix))
         )
