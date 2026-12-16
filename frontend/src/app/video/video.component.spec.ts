@@ -142,6 +142,13 @@ describe('VideoComponent', () => {
     expect(component).toBeTruthy();
   });
 
+  it('should open a new user on Omni 1.2', () => {
+    expect(component.searchRequest.generationModel).toBe(
+      'gemini-omni-1.2-flash',
+    );
+    expect(component.selectedGenerationModel).toBe('Gemini Omni 1.2 Flash');
+  });
+
   describe('takes per prompt', () => {
     const model = (value: string) =>
       MODEL_CONFIGS.find(m => m.value === value)!;
@@ -709,7 +716,11 @@ describe('VideoComponent', () => {
     // follow the model, not only the picker.
     it('should send at most 10s when Edit with Omni switches 1.2 at 15s to 1.1', () => {
       component.handleEditWithOmni({
-        mediaItem: {id: 5, presignedThumbnailUrls: ['t']} as never,
+        mediaItem: {
+          id: 5,
+          model: omni11.value,
+          presignedThumbnailUrls: ['t'],
+        } as never,
         selectedIndex: 0,
       });
 
@@ -717,6 +728,42 @@ describe('VideoComponent', () => {
       expect(component.searchRequest.durationSeconds).toBe(10);
       submit();
       expect(sentRequest().durationSeconds).toBe(10);
+    });
+
+    describe('the default Omni model', () => {
+      beforeEach(() => component.selectModel(veo));
+
+      it('should be where Edit with Omni lands for an item no Omni model made', () => {
+        component.handleEditWithOmni({
+          mediaItem: {
+            id: 5,
+            model: 'veo-3.1-generate-001',
+            presignedThumbnailUrls: ['t'],
+          } as never,
+          selectedIndex: 0,
+        });
+
+        expect(component.searchRequest.generationModel).toBe(omni12.value);
+      });
+
+      it('should be where Veo 3.0 goes when an image is attached', () => {
+        component.searchRequest.generationModel = 'veo-3.0-generate-001';
+        component.startImageAssetId = 7;
+
+        submit();
+
+        expect(component.searchRequest.generationModel).toBe(omni12.value);
+        expect(startVeoGeneration).not.toHaveBeenCalled();
+      });
+
+      it('should be where Veo 3.0 goes when a video is attached', () => {
+        component.searchRequest.generationModel = 'veo-3.0-generate-001';
+        pick(asset('video/mp4'));
+
+        component.openImageSelector(1);
+
+        expect(component.searchRequest.generationModel).toBe(omni12.value);
+      });
     });
 
     // The backend sends the parent back as input on a multi-turn edit, so a
