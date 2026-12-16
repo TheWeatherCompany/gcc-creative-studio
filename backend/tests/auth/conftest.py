@@ -160,6 +160,12 @@ class _JwksHandler(BaseHTTPRequestHandler):
     def do_GET(self):  # pylint: disable=invalid-name
         """Answers according to the server's current behaviour."""
         behaviour = self.server.behaviour
+        if behaviour == "hang":
+            # Accepts and sends nothing until released, capped at 5 seconds
+            # so a client with no timeout still finishes.
+            self.server.release.wait(timeout=5)
+            self.close_connection = True
+            return
         if behaviour == "drop":
             # Closes the connection without a status line.
             self.close_connection = True
@@ -206,6 +212,7 @@ class _JwksEndpoint:
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _JwksHandler)
         self._server.jwks_document = jwks_document
         self._server.behaviour = "serve"
+        self._server.release = threading.Event()
         self.port = self._server.server_port
         self.uri = f"http://127.0.0.1:{self.port}/v1/keys"
         # A short poll keeps shutdown() from adding half a second per test.
@@ -218,7 +225,8 @@ class _JwksEndpoint:
         self._stopped = False
 
     def behave(self, behaviour: str) -> None:
-        """Sets how the next fetch fails; "refused" closes the port."""
+        """Sets how the next fetch fails; "refused" closes the port and
+        "hang" accepts the connection and never answers."""
         if behaviour == "refused":
             self.stop()
             # Nothing listens on the port now, so connecting is refused.
@@ -229,6 +237,7 @@ class _JwksEndpoint:
 
     def stop(self) -> None:
         """Shuts the server down and releases the port."""
+        self._server.release.set()
         if not self._stopped:
             self._server.shutdown()
             self._server.server_close()
