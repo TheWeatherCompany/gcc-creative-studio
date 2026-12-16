@@ -1,0 +1,539 @@
+{
+  "payloads": [
+    {
+      "body": {
+        "job": "src.images.imagen_service:_process_image_in_background",
+        "kwargs": {
+          "current_user": {
+            "createdAt": "2026-12-16T16:58:41.995701Z",
+            "deletedAt": null,
+            "deletedBy": null,
+            "email": "u@example.com",
+            "id": 3,
+            "name": "U",
+            "picture": "",
+            "roles": [
+              "user"
+            ],
+            "updatedAt": "2026-12-16T16:58:41.995706Z"
+          },
+          "media_item_id": 1,
+          "request_dto": {
+            "addWatermark": false,
+            "aspectRatio": "1:1",
+            "background": null,
+            "colorAndTone": null,
+            "composition": null,
+            "contextWorkspaceId": null,
+            "descriptions": null,
+            "enhancePrompt": false,
+            "externalUrl": null,
+            "fileName": null,
+            "folderId": null,
+            "generationModel": "gemini-3.1-flash-image-preview",
+            "googleSearch": false,
+            "imageSearch": false,
+            "lighting": null,
+            "metadataGenerationModel": "gemini-3.5-flash",
+            "negativePrompt": "",
+            "numberOfMedia": 1,
+            "outputFormat": null,
+            "parentMediaItemId": null,
+            "prompt": "A sunset on a beach",
+            "referenceVideo": null,
+            "resolution": "1K",
+            "sourceAssetIds": null,
+            "sourceMediaItems": null,
+            "style": null,
+            "thinkingLevel": null,
+            "titles": null,
+            "ultraHighReferenceDetail": false,
+            "upscaleFactor": "",
+            "urlContext": false,
+            "useBrandGuidelines": false,
+            "workspaceId": 1
+          }
+        },
+        "media_item_id": 1
+      },
+      "case": "image",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.images.imagen_service:_process_vto_in_background",
+        "kwargs": {
+          "current_user": {
+            "createdAt": "2026-12-16T16:58:41.995701Z",
+            "deletedAt": null,
+            "deletedBy": null,
+            "email": "u@example.com",
+            "id": 3,
+            "name": "U",
+            "picture": "",
+            "roles": [
+              "user"
+            ],
+            "updatedAt": "2026-12-16T16:58:41.995706Z"
+          },
+          "media_item_id": 2,
+          "request_dto": {
+            "bottomImage": null,
+            "contextWorkspaceId": null,
+            "dressImage": null,
+            "folderId": null,
+            "numberOfMedia": 1,
+            "parentMediaItemId": null,
+            "personImage": {
+              "sourceAssetId": 101,
+              "sourceMediaItem": null
+            },
+            "shoeImage": null,
+            "topImage": {
+              "sourceAssetId": 102,
+              "sourceMediaItem": null
+            },
+            "workspaceId": 1
+          }
+        },
+        "media_item_id": 2
+      },
+      "case": "vto",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.images.imagen_service:_process_upload_upscale_in_background",
+        "kwargs": {
+          "aspect_ratio": "1:1",
+          "asset_type": "generic_image",
+          "enhance_input_image": true,
+          "file_bytes": {
+            "__staged_bytes_uri__": "gs://bucket/job_payloads/recorded-0"
+          },
+          "filename": "in.png",
+          "gcs_uri": null,
+          "image_preservation_factor": 0.5,
+          "media_item_id": 3,
+          "media_item_id_existing": null,
+          "mime_type": "image/png",
+          "scope": "private",
+          "source_asset_id": null,
+          "upscale_factor": "x2",
+          "user": {
+            "createdAt": "2026-12-16T16:58:41.995701Z",
+            "deletedAt": null,
+            "deletedBy": null,
+            "email": "u@example.com",
+            "id": 3,
+            "name": "U",
+            "picture": "",
+            "roles": [
+              "user"
+            ],
+            "updatedAt": "2026-12-16T16:58:41.995706Z"
+          },
+          "workspace_id": 1
+        },
+        "media_item_id": 3
+      },
+      "case": "upscale new upload",
+      "staged_hex": {
+        "gs://bucket/job_payloads/recorded-0": "89504e470d0a1a0a"
+      }
+    },
+    {
+      "body": {
+        "job": "src.images.imagen_service:_process_upload_upscale_in_background",
+        "kwargs": {
+          "aspect_ratio": null,
+          "asset_type": null,
+          "enhance_input_image": null,
+          "file_bytes": null,
+          "filename": null,
+          "gcs_uri": null,
+          "image_preservation_factor": null,
+          "media_item_id": 3,
+          "media_item_id_existing": null,
+          "mime_type": null,
+          "scope": null,
+          "source_asset_id": 101,
+          "upscale_factor": "x2",
+          "user": {
+            "createdAt": "2026-12-16T16:58:41.995701Z",
+            "deletedAt": null,
+            "deletedBy": null,
+            "email": "u@example.com",
+            "id": 3,
+            "name": "U",
+            "picture": "",
+            "roles": [
+              "user"
+            ],
+            "updatedAt": "2026-12-16T16:58:41.995706Z"
+          },
+          "workspace_id": 1
+        },
+        "media_item_id": 3
+      },
+      "case": "upscale existing source asset",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.images.imagen_service:_process_upload_upscale_in_background",
+        "kwargs": {
+          "aspect_ratio": null,
+          "asset_type": null,
+          "enhance_input_image": null,
+          "file_bytes": null,
+          "filename": null,
+          "gcs_uri": null,
+          "image_preservation_factor": null,
+          "media_item_id": 3,
+          "media_item_id_existing": 55,
+          "mime_type": null,
+          "scope": null,
+          "source_asset_id": null,
+          "upscale_factor": "x2",
+          "user": {
+            "createdAt": "2026-12-16T16:58:41.995701Z",
+            "deletedAt": null,
+            "deletedBy": null,
+            "email": "u@example.com",
+            "id": 3,
+            "name": "U",
+            "picture": "",
+            "roles": [
+              "user"
+            ],
+            "updatedAt": "2026-12-16T16:58:41.995706Z"
+          },
+          "workspace_id": 1
+        },
+        "media_item_id": 3
+      },
+      "case": "upscale existing media item",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.images.imagen_service:_process_upload_upscale_in_background",
+        "kwargs": {
+          "aspect_ratio": null,
+          "asset_type": null,
+          "enhance_input_image": null,
+          "file_bytes": null,
+          "filename": null,
+          "gcs_uri": "gs://bucket/in.png",
+          "image_preservation_factor": null,
+          "media_item_id": 3,
+          "media_item_id_existing": null,
+          "mime_type": null,
+          "scope": null,
+          "source_asset_id": null,
+          "upscale_factor": "x2",
+          "user": {
+            "createdAt": "2026-12-16T16:58:41.995701Z",
+            "deletedAt": null,
+            "deletedBy": null,
+            "email": "u@example.com",
+            "id": 3,
+            "name": "U",
+            "picture": "",
+            "roles": [
+              "user"
+            ],
+            "updatedAt": "2026-12-16T16:58:41.995706Z"
+          },
+          "workspace_id": 1
+        },
+        "media_item_id": 3
+      },
+      "case": "upscale explicit gcsUri",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.images.imagen_service:_process_upload_upscale_in_background",
+        "kwargs": {
+          "aspect_ratio": null,
+          "asset_type": null,
+          "enhance_input_image": null,
+          "file_bytes": null,
+          "filename": null,
+          "gcs_uri": null,
+          "image_preservation_factor": null,
+          "media_index": 2,
+          "media_item_id": 3,
+          "media_item_id_existing": 55,
+          "mime_type": null,
+          "scope": null,
+          "source_asset_id": null,
+          "upscale_factor": "x2",
+          "user": {
+            "createdAt": "2026-12-16T16:58:41.995701Z",
+            "deletedAt": null,
+            "deletedBy": null,
+            "email": "u@example.com",
+            "id": 3,
+            "name": "U",
+            "picture": "",
+            "roles": [
+              "user"
+            ],
+            "updatedAt": "2026-12-16T16:58:41.995706Z"
+          },
+          "workspace_id": 1
+        },
+        "media_item_id": 3
+      },
+      "case": "upscale of a later output",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.videos.veo_service:_process_video_in_background",
+        "kwargs": {
+          "media_item_id": 4,
+          "request_dto": {
+            "aspectRatio": "16:9",
+            "colorAndTone": null,
+            "composition": null,
+            "contextWorkspaceId": null,
+            "descriptions": null,
+            "durationSeconds": 8,
+            "endImageAssetId": null,
+            "enhancePrompt": false,
+            "fileName": null,
+            "folderId": null,
+            "generateAudio": false,
+            "generationModel": "veo-3.0-generate-001",
+            "lighting": null,
+            "metadataGenerationModel": "gemini-3.5-flash",
+            "negativePrompt": "",
+            "numberOfMedia": 1,
+            "parentMediaIndex": 0,
+            "parentMediaItemId": null,
+            "prompt": "Test",
+            "referenceAudio": null,
+            "referenceImages": null,
+            "referenceVideo": null,
+            "referenceVideos": null,
+            "resolution": "1K",
+            "sourceMediaItems": null,
+            "sourceVideoAssetId": null,
+            "startImageAssetId": null,
+            "style": null,
+            "titles": null,
+            "useBrandGuidelines": false,
+            "workspaceId": 1
+          },
+          "user_email": "u@example.com"
+        },
+        "media_item_id": 4
+      },
+      "case": "video",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.videos.veo_service:_process_video_concatenation_in_background",
+        "kwargs": {
+          "media_item_id": 5,
+          "request_dto": {
+            "aspectRatio": "16:9",
+            "inputs": [
+              {
+                "id": 1,
+                "type": "media_item"
+              },
+              {
+                "id": 2,
+                "type": "media_item"
+              }
+            ],
+            "name": "Concat Video",
+            "parentMediaItemId": null,
+            "workspaceId": 1
+          },
+          "user_email": "u@example.com"
+        },
+        "media_item_id": 5
+      },
+      "case": "video concatenation",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.audios.audio_service:_process_audio_in_background",
+        "kwargs": {
+          "allowed_workspace_ids": [
+            1,
+            2
+          ],
+          "media_item_id": 6,
+          "request_dto": {
+            "descriptions": null,
+            "enhancePrompt": false,
+            "fileName": null,
+            "folderId": null,
+            "languageCode": "en-US",
+            "metadataGenerationModel": "gemini-3.5-flash",
+            "model": "lyria-002",
+            "negativePrompt": null,
+            "parentMediaItemId": null,
+            "prompt": "A cute cat running",
+            "referenceAudio": null,
+            "sampleCount": 1,
+            "seed": null,
+            "sourceAssetIds": null,
+            "sourceMediaItems": null,
+            "titles": null,
+            "voiceName": "Puck",
+            "workspaceId": 1
+          },
+          "user_email": "u@example.com",
+          "user_id": 3
+        },
+        "media_item_id": 6
+      },
+      "case": "audio",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.workbench.workbench_service:_process_timeline_in_background",
+        "kwargs": {
+          "media_item_id": 7,
+          "timeline_id": 9
+        },
+        "media_item_id": 7
+      },
+      "case": "timeline render",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.images.nb3_generation_handlers:_process_nb3_generation_in_background",
+        "kwargs": {
+          "current_user": {
+            "createdAt": "2026-12-16T16:58:41.995701Z",
+            "deletedAt": null,
+            "deletedBy": null,
+            "email": "u@example.com",
+            "id": 3,
+            "name": "U",
+            "picture": "",
+            "roles": [
+              "user"
+            ],
+            "updatedAt": "2026-12-16T16:58:41.995706Z"
+          },
+          "media_item_ids": [
+            8,
+            9
+          ],
+          "request_dto": {
+            "addWatermark": false,
+            "aspectRatio": "1:1",
+            "background": null,
+            "colorAndTone": null,
+            "composition": null,
+            "contextWorkspaceId": null,
+            "descriptions": null,
+            "enhancePrompt": false,
+            "externalUrl": null,
+            "fileName": null,
+            "folderId": null,
+            "generationModel": "gemini-nano-banana-3",
+            "googleSearch": false,
+            "imageSearch": false,
+            "lighting": null,
+            "metadataGenerationModel": "gemini-3.5-flash",
+            "negativePrompt": "",
+            "numberOfMedia": 2,
+            "outputFormat": null,
+            "parentMediaItemId": null,
+            "prompt": "A sunset on a beach",
+            "referenceVideo": null,
+            "resolution": "1K",
+            "sourceAssetIds": null,
+            "sourceMediaItems": null,
+            "style": null,
+            "thinkingLevel": null,
+            "titles": null,
+            "ultraHighReferenceDetail": false,
+            "upscaleFactor": "",
+            "urlContext": false,
+            "useBrandGuidelines": false,
+            "workspaceId": 1
+          }
+        },
+        "media_item_ids": [
+          8,
+          9
+        ]
+      },
+      "case": "nb3 generation",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.images.nb3_upscale_handlers:_process_clean_upscale_in_background",
+        "kwargs": {
+          "media_item_ids": [
+            21,
+            22
+          ],
+          "specs": [
+            {
+              "data": {
+                "__staged_bytes_uri__": "gs://bucket/job_payloads/recorded-0"
+              },
+              "descriptions": null,
+              "has_alpha": false,
+              "height": 8,
+              "media_index": 0,
+              "media_item_id": null,
+              "mime_type": "image/png",
+              "source_asset_id": 101,
+              "titles": [
+                "A title"
+              ],
+              "width": 8
+            },
+            {
+              "data": {
+                "__staged_bytes_uri__": "gs://bucket/job_payloads/recorded-1"
+              },
+              "descriptions": null,
+              "has_alpha": false,
+              "height": 8,
+              "media_index": 0,
+              "media_item_id": null,
+              "mime_type": "image/png",
+              "source_asset_id": 102,
+              "titles": [
+                "A title"
+              ],
+              "width": 8
+            }
+          ],
+          "target_resolution": "2K",
+          "workspace_id": 1
+        },
+        "media_item_ids": [
+          21,
+          22
+        ]
+      },
+      "case": "nb3 clean upscale",
+      "staged_hex": {
+        "gs://bucket/job_payloads/recorded-0": "89504e470d0a1a0a0000000d49484452000000080000000808020000004b6d29dc0000001449444154789c6314e9b9c3800d3061151db412002c37018c8602fbcc0000000049454e44ae426082",
+        "gs://bucket/job_payloads/recorded-1": "89504e470d0a1a0a0000000d4948445200000010000000100802000000909168360000002349444154789c6314e9b9c3400a60224935c3a806e2001391eae06054033180e4500200bc4c019ce8ef18580000000049454e44ae426082"
+      }
+    }
+  ],
+  "recorded_from": "this branch's API, from test_job_codec.CASES"
+}
