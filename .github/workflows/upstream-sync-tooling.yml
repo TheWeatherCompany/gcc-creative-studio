@@ -36,6 +36,12 @@ on:
       - 'frontend/cloudbuild-deploy.yaml'
       - 'frontend/firebase.json'
       - 'infra/**'
+      # Read by test_fork_surface.py (it checks the tests FORK_SURFACE.md cites)
+      # and test_migration_checkpoints.py.
+      - 'backend/tests/**'
+      - 'frontend/src/**/*.spec.ts'
+      - 'FORK_SURFACE.md'
+      - 'docs/phase-3-handoff.md'
 
 permissions:
   contents: read

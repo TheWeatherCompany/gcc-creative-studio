@@ -182,3 +182,12 @@ def test_a_file_with_no_rows_is_reported(tree: Path):
     """An emptied FORK_SURFACE.md cannot pass by having nothing to check."""
     problems = check_fork_surface.check_fork_surface("# Fork surface\n", tree)
     assert "no table rows found" in problems
+
+
+def test_fork_surface_names_tests_that_exist_on_this_branch():
+    """Every row of the real FORK_SURFACE.md cites a test file and function
+    that exists, uses a known layer, and no undecided path is left. Deleting
+    or renaming a cited test turns this red until the row is changed."""
+    repo = Path(__file__).resolve().parents[3]
+    text = (repo / "FORK_SURFACE.md").read_text(encoding="utf-8")
+    assert check_fork_surface.check_fork_surface(text, repo) == []
