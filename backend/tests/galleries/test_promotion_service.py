@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.common.base_dto import GenerationModelEnum, MimeTypeEnum
 from src.common.schema.media_item_model import JobStatusEnum, MediaItem
+from src.folders.repository.folder_repository import FOLDER_WALK_DEPTH_CEILING
 from src.galleries.dto.bulk_copy_dto import BulkCopyItemDto
 from src.galleries.dto.promote_dto import (
     PromoteItemsDto,
@@ -740,3 +741,120 @@ async def test_promote_fails_closed_on_missing_status_and_dedupes_nested_batches
         )
     clone_mock.assert_awaited_once()
     assert dedup_res.promoted_count == 1
+
+
+def _personal_source_and_shared_target(ws_auth):
+    ws_auth.authorize = AsyncMock(
+        return_value=WorkspaceModel(
+            id=10,
+            name="My Workspace",
+            owner_id=5,
+            scope=WorkspaceScopeEnum.PERSONAL,
+            current_user_role=WorkspaceRoleEnum.OWNER,
+        )
+    )
+    ws_auth.authorize_write = AsyncMock(
+        return_value=WorkspaceModel(
+            id=3,
+            name="Team",
+            owner_id=5,
+            scope=WorkspaceScopeEnum.PRIVATE,
+            current_user_role=WorkspaceRoleEnum.OWNER,
+        )
+    )
+
+
+@pytest.mark.anyio
+async def test_promote_locks_the_target_structure_before_reading_the_folder(
+    user,
+):
+    """The destination folder is read under the workspace structure lock, so
+    a concurrent move or delete cannot change it before this commits."""
+    svc, _db, ws_auth, _ws_svc, folder_repo = _build_service()
+    _personal_source_and_shared_target(ws_auth)
+    calls = []
+    folder_repo.lock_workspace_structure = AsyncMock(
+        side_effect=lambda *ids: calls.append(("lock", ids))
+    )
+    folder_repo.get_folder_by_id = AsyncMock(
+        side_effect=lambda _id: calls.append("read") or None
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await svc.promote_items(
+            PromoteItemsDto(
+                items=[BulkCopyItemDto(id=1, type="media_item")],
+                source_workspace_id=10,
+                target_workspace_id=3,
+                target_folder_id=55,
+            ),
+            user,
+        )
+
+    assert exc_info.value.status_code == 422
+    assert calls == [("lock", (3,)), "read"]
+
+
+def _clone_with_deepest_level(deepest_depth):
+    db = AsyncMock(spec=AsyncSession)
+    db.add = MagicMock()
+    cte_res = MagicMock()
+    cte_res.fetchall.return_value = [
+        SimpleNamespace(
+            id=20, name="Drafts", color="#fff", parent_id=None, depth=0
+        ),
+        SimpleNamespace(
+            id=21, name="Deep", color="#fff", parent_id=20, depth=deepest_depth
+        ),
+    ]
+    media_res = MagicMock()
+    media_res.scalars.return_value.all.return_value = []
+    asset_res = MagicMock()
+    asset_res.scalars.return_value.all.return_value = []
+    db.execute.side_effect = [cte_res, media_res, asset_res]
+    next_id = iter(range(900, 999))
+    db.add.side_effect = lambda obj: setattr(obj, "id", next(next_id))
+    folder_repo = AsyncMock()
+    folder_repo.get_existing_folder_names = AsyncMock(return_value=set())
+    return db, PromotionRepository(db, folder_repo)
+
+
+@pytest.mark.anyio
+async def test_clone_folder_structure_walk_is_bounded_and_refuses_a_truncated_one(
+    user,
+):
+    """A cycle makes the walk hit the ceiling; that is a 409, not a short copy."""
+    db, repo = _clone_with_deepest_level(FOLDER_WALK_DEPTH_CEILING)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await repo.clone_folder_structure(
+            20,
+            "Drafts",
+            source_workspace_id=10,
+            target_workspace_id=3,
+            target_parent_folder_id=None,
+            current_user=user,
+        )
+
+    assert exc_info.value.status_code == 409
+    params = db.execute.call_args_list[0].args[1]
+    assert params["depth_ceiling"] == FOLDER_WALK_DEPTH_CEILING
+
+
+@pytest.mark.anyio
+async def test_clone_folder_structure_accepts_a_walk_just_under_the_ceiling(
+    user,
+):
+    """The deepest legal subtree still copies."""
+    _db, repo = _clone_with_deepest_level(FOLDER_WALK_DEPTH_CEILING - 1)
+
+    id_map, _media, _assets = await repo.clone_folder_structure(
+        20,
+        "Drafts",
+        source_workspace_id=10,
+        target_workspace_id=3,
+        target_parent_folder_id=None,
+        current_user=user,
+    )
+
+    assert set(id_map) == {20, 21}

@@ -83,3 +83,43 @@ def test_normalize_retired_text_model(model, expected):
 def test_retired_text_models_stay_loadable_for_old_rows(value):
     """Old media items and workflow rows still name the retired models."""
     assert GenerationModelEnum(value).value == value
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "imagen-4.0-upscale-preview",
+        "gemini-3.1-flash-preview",
+        "gemini-nano-banana-2.1",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+    ],
+)
+def test_media_item_row_with_a_retired_or_fork_only_model_loads(model):
+    """Rows written before the upgrade keep loading, so none of these enum
+    members can be dropped while such rows exist."""
+    from src.common.schema.media_item_model import MediaItemModel
+
+    item = MediaItemModel.model_validate(
+        {
+            "workspace_id": 1,
+            "user_id": 1,
+            "user_email": "u@example.com",
+            "mime_type": "image/png",
+            "model": model,
+            "status": "completed",
+            "aspect_ratio": "1:1",
+            "gcs_uris": ["gs://b/1"],
+        }
+    )
+
+    assert GenerationModelEnum(item.model) is GenerationModelEnum(model)
+
+
+def test_nano_banana_2_1_and_3_never_get_sampling_params():
+    """The API rejects temperature for both; other models keep it."""
+    assert (
+        not GenerationModelEnum.GEMINI_NANO_BANANA_2_1.supports_sampling_params
+    )
+    assert not GenerationModelEnum.GEMINI_NANO_BANANA_3.supports_sampling_params
+    assert GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE.supports_sampling_params

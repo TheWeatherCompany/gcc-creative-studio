@@ -132,7 +132,10 @@ class GeminiService:
         """Initializes the Gemini client and configuration."""
         self.client: Client = GeminiModelSetup.init()
         self.cfg = config_service
-        self.rewriter_model = self.cfg.GEMINI_MODEL_ID
+        # A deployed GEMINI_MODEL_ID may still name a retired model.
+        self.rewriter_model = normalize_retired_text_model(
+            self.cfg.GEMINI_MODEL_ID
+        )
         self.audio_rewriter_model = self.cfg.GEMINI_AUDIO_REWRITER_MODEL_ID
         self.brand_guideline_repo = brand_guideline_repo
         self.media_item_repo = media_item_repo
@@ -827,7 +830,7 @@ class GeminiService:
 
         try:
             response = self.client.models.generate_content(
-                model=self.cfg.GEMINI_MODEL_ID,
+                model=self.rewriter_model,
                 contents=[pdf_file, prompt],
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",

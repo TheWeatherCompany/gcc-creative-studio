@@ -270,6 +270,41 @@ class TestImagenServiceMethods:
             assert "Faithfully preserve the exact composition" in called_prompt
 
     @pytest.mark.anyio
+    async def test_upscale_image_ends_the_read_transaction_before_vertex(
+        self, imagen_service, mock_media_repo
+    ):
+        """The request path must not hold a DB connection through the Vertex
+        call, or a dropped connection fails the request's next write."""
+        order = []
+        mock_media_repo.db.rollback = AsyncMock(
+            side_effect=lambda: order.append("rollback")
+        )
+        request_dto = UpscaleImagenDto(
+            user_image="gs://test-bucket/input.png",
+            upscale_factor="x2",
+            generation_model=GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE,
+        )
+
+        def vertex(**_):
+            order.append("vertex")
+            result = MagicMock()
+            result.image.gcs_uri = "gs://test-bucket/upscaled.png"
+            return result, None
+
+        with (
+            patch(
+                "src.images.imagen_service.gemini_generate_image",
+                side_effect=vertex,
+            ),
+            patch(
+                "src.images.imagen_service.GenAIModelSetup.get_global_client"
+            ),
+        ):
+            await imagen_service.upscale_image(request_dto)
+
+        assert order == ["rollback", "vertex"]
+
+    @pytest.mark.anyio
     async def test_upscale_image_with_enhancement_and_strict_preservation(
         self, imagen_service
     ):
@@ -5678,8 +5713,6 @@ class TestNanoBanana3DispatchAndErrors:
         mock_media_repo,
         sample_user,
     ):
-        from src.workspaces.generation_workspace import GenerationContext
-
         mock_media_repo.create.side_effect = _assign_placeholder_id
         mock_executor = MagicMock()
         ctx = GenerationContext(10, 10, None)
@@ -5729,6 +5762,70 @@ class TestNanoBanana3DispatchAndErrors:
         assert mock_lineage.await_args.kwargs["explicit_parent_id"] is None
         assert mock_lineage.await_args.kwargs["source_media_items"] is None
         mock_executor.submit.assert_called_once()
+
+    @pytest.mark.anyio
+    async def test_nb2_1_takes_the_generic_gemini_path_not_nb3(
+        self, imagen_service, mock_media_repo, sample_user
+    ):
+        """NB2.1 is fork-only; only upstream's NB3 uses the NB3 job path."""
+        mock_media_repo.create.side_effect = _assign_placeholder_id
+
+        with (
+            patch(
+                "src.images.imagen_service.start_nb3_generation_job",
+                new=AsyncMock(),
+            ) as nb3_start,
+            patch(
+                "src.images.imagen_service.ImagenService."
+                "_prepare_generation_target",
+                new=AsyncMock(
+                    return_value=(
+                        GenerationContext(10, 10, None),
+                        RevisionLineage(None, None, 1, None),
+                        None,
+                    )
+                ),
+            ),
+        ):
+            res = await imagen_service.start_image_generation_job(
+                CreateImagenDto(
+                    workspace_id=10,
+                    prompt="A lighthouse",
+                    generation_model=GenerationModelEnum.GEMINI_NANO_BANANA_2_1,
+                ),
+                sample_user,
+                MagicMock(),
+            )
+
+        nb3_start.assert_not_awaited()
+        assert res.model == GenerationModelEnum.GEMINI_NANO_BANANA_2_1
+
+    @pytest.mark.anyio
+    async def test_nb3_request_at_the_cap_is_refused_before_any_nb3_work(
+        self, imagen_service, mock_media_repo, sample_user
+    ):
+        """The per-user cap runs before the NB3 branch, so NB3 cannot dodge it."""
+        mock_media_repo.count_active_generations.return_value = (
+            config_service.GENERATION_EFFECTIVE_MAX_PER_USER
+        )
+
+        with patch(
+            "src.images.imagen_service.start_nb3_generation_job",
+            new=AsyncMock(),
+        ) as nb3_start:
+            with pytest.raises(HTTPException) as exc_info:
+                await imagen_service.start_image_generation_job(
+                    CreateImagenDto(
+                        workspace_id=10,
+                        prompt="Studio sneaker",
+                        generation_model=GenerationModelEnum.GEMINI_NANO_BANANA_3,
+                    ),
+                    sample_user,
+                    MagicMock(),
+                )
+
+        assert exc_info.value.status_code == 429
+        nb3_start.assert_not_awaited()
 
     @pytest.mark.anyio
     async def test_upscale_image_for_user_formats_nb3_vertex_error_as_502(

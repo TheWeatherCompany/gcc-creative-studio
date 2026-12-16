@@ -51,6 +51,7 @@ from src.videos.veo_service import (
 )
 
 MEDIA_ITEM_ID = 1234
+NO_ASSET = object()
 UPLOAD_URI = "gs://bucket/uploads/99.mp4"
 VIDEO = VideoContent(
     data=base64.b64encode(b"fake-omni-video-bytes").decode(),
@@ -89,6 +90,7 @@ def _run(
     continuation_error=None,
     ordinary_error=None,
     answer=None,
+    asset=None,
 ):
     """Runs the worker and returns (the row update, the create mock).
 
@@ -98,6 +100,7 @@ def _run(
     uploaded, if given, collects the local path of every upload.
     continuation_error and ordinary_error make the calls with and without
     previous_interaction_id raise it. answer, if given, answers every call.
+    asset, if given, is what the source asset repository returns.
     """
 
     def upload(local_path, destination_blob_name, mime_type):
@@ -154,8 +157,13 @@ def _run(
         if answer is not None:
             create.side_effect = answer
         mock_asset_repo = AsyncMock()
-        mock_asset_repo.get_by_id.return_value = MagicMock(
-            gcs_uri=UPLOAD_URI, workspace_id=1, mime_type="video/mp4"
+        mock_asset_repo.get_by_id.return_value = (
+            None
+            if asset is NO_ASSET
+            else asset
+            or MagicMock(
+                gcs_uri=UPLOAD_URI, workspace_id=1, mime_type="video/mp4"
+            )
         )
         mock_asset_repo_class.return_value = mock_asset_repo
         mock_repo = AsyncMock()
@@ -1059,3 +1067,61 @@ def test_a_continuation_whose_video_cannot_be_read_is_not_generated_again():
     assert "previous_interaction_id" in create.call_args.kwargs
     assert update["status"] == JobStatusEnum.FAILED
     assert answer_uri in update["error_message"]
+
+
+def _audio_dto(**kwargs):
+    return _dto(
+        1,
+        reference_audio={"id": 9, "type": "source_asset"},
+        **kwargs,
+    )
+
+
+def test_reference_audio_reaches_omni_as_an_audio_input_task_reference_to_video():
+    """Omni before 1.2 reads the audio asset, and the task says so."""
+    audio = MagicMock(
+        gcs_uri="gs://bucket/voice.wav",
+        workspace_id=1,
+        mime_type="audio/wav",
+        deleted_at=None,
+    )
+
+    update, create = _run(_audio_dto(), [VIDEO], asset=audio)
+
+    assert update["status"] == JobStatusEnum.COMPLETED
+    body = create.call_args.kwargs
+    inputs = body["input"]
+    audio_inputs = [i for i in inputs if i.get("type") == "audio"]
+    assert audio_inputs == [
+        {
+            "type": "audio",
+            "mime_type": "audio/wav",
+            "uri": "gs://bucket/voice.wav",
+        }
+    ]
+    assert body["extra_body"]["generation_config"]["video_config"] == {
+        "task": "reference_to_video"
+    }
+
+
+def test_reference_audio_outside_the_workspace_fails_the_job():
+    """An audio asset from another workspace is never handed to the model."""
+    foreign = MagicMock(
+        gcs_uri="gs://bucket/voice.wav",
+        workspace_id=2,
+        mime_type="audio/wav",
+        deleted_at=None,
+    )
+
+    update, create = _run(_audio_dto(), [VIDEO], asset=foreign)
+
+    assert update["status"] == JobStatusEnum.FAILED
+    create.assert_not_called()
+
+
+def test_missing_reference_audio_fails_the_job():
+    """A deleted or unknown audio asset fails the job instead of dropping it."""
+    update, create = _run(_audio_dto(), [VIDEO], asset=NO_ASSET)
+
+    assert update["status"] == JobStatusEnum.FAILED
+    create.assert_not_called()
