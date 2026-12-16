@@ -135,22 +135,27 @@ insert into every table it writes (rolled back); and the old startup path return
 What the suite proves, said plainly: almost nothing about the database. `8c09b52`'s suite mocks
 `get_db` and the session and compiles SQL with `postgresql.dialect()`; in this run it opened zero
 connections to the database, and the only transactions the database recorded were the script's own
-queries (1072 passed, the same count as the baseline on `8c09b52`). It proves the old code still passes its own tests in an environment that has
-the new schema, and nothing more. The probe is where the old code actually talks to the new schema.
+queries (1072 passed, the same count as the baseline on `8c09b52`). It proves the old code still passes
+its own tests in an environment that has the new schema, and nothing more. The probe is where the old code actually talks to the new schema.
 Neither covers SQL the old code builds as strings at request time (the recursive folder queries in
 `backend/src/folders/repository/folder_repository.py`); those touch only the `folders` table, which
 the migrations leave as it was.
 
-### Result of the local run (Layer 1 head plus this layer, 2026-12-16)
+### Result of the local run (integration stack tip, Layers 1 to 5 and this layer, 2026-12-16)
 
 Every probe passed at the start state and at all ten checkpoints; the invariant held and failed when an
 edge was deleted; the old suite passed (1072). Failures: none. The earlier run that stopped at the three
 intermediate revisions failed the probe three times for the one reason above, and that is the evidence
 for the step 1 grouping.
 
+I ran it first on Layer 1's head and again on the tip of the full stack, with the same result. The
+migrations are Layer 1's and no overlay changes them, so the second run mainly shows the overlays did
+not disturb the graph.
+
 Limits of this result: 14 synthetic media rows, not prod data; Postgres 16.2 locally, prod's version
-unknown (check 2); no concurrent traffic, so lock waits are not measured at all; the new tree under
-test was Layer 1's head, so rerun it on the integration tip.
+unknown (check 2); no concurrent traffic, so lock waits are not measured at all. Rerun it on the final
+tip of the integration branch before the rehearsal, because the last follow-ups to Layers 4 and 5 land
+after this run.
 
 ## The item_lineage invariant
 
@@ -185,15 +190,23 @@ can enqueue a task the old worker receives. These differences make that fail:
 | `src.workbench.workbench_service:_process_timeline_in_background` | new job name | Not in the old `ALLOWED_JOBS`; the row is failed. |
 | `src.images.nb3_generation_handlers:_process_nb3_generation_in_background` | new job name | Same. |
 | `src.images.nb3_upscale_handlers:_process_clean_upscale_in_background` | new job name | Same. |
-| `src.audios.audio_service:_process_audio_in_background` | gains `allowed_workspace_ids` | An unexpected keyword argument when the arguments are bound. |
-| `src.videos.veo_service:_process_video_concatenation_in_background` | gains `user_email` | Same. |
-| `src.images.imagen_service:_process_upload_upscale_in_background` | gains `media_index` | Same, but only when `media_index` is non-zero (the call passes it conditionally). The plan did not list this one. |
+| `src.audios.audio_service:_process_audio_in_background` | gains `allowed_workspace_ids`, always sent (positionally) by the new API | The bind fails with an unexpected argument. |
+| `src.videos.veo_service:_process_video_concatenation_in_background` | gains `user_email`, always sent | Same. |
+| `src.images.imagen_service:_process_upload_upscale_in_background` | gains `media_index`, sent only when non-zero (upstream's `**({...} if media_index else {})`) | Same, but only for an upscale of a later output. |
 
-I compared every registered job's signature on `8c09b52` against Layer 1's head to get this list. The
-reverse direction is safe: every new parameter has a default, so a task the old API enqueued before the
-pause runs on the new worker (the audio job falls back to the job's own workspace, which is the stricter
-reading). Layer 3's route and registry tests cover the new worker side; if Layer 3 adds a job or changes
-a signature after this file was written, its report is the authority and this table needs the same edit.
+An old worker fails each of these at bind time and marks the row `FAILED` with "The job could not be
+started on the worker". The list is Layer 3's (it names all three signature changes; the plan named two)
+and matches my own signature comparison of every registered job on `8c09b52` against Layer 1's head.
+
+The reverse direction, an old API's task on the new worker, is safe except for one case Layer 4 closed:
+every new parameter has a default, so a task queued before the pause runs (the audio job falls back to
+the job's own workspace, the stricter reading), and `CreateImagenDto` keeps `temperature`, which the old
+API still sends and upstream's DTO would have rejected (`extra="forbid"`). `backend/tests/jobs/test_recorded_payloads.py`
+replays task bodies recorded from `8c09b52`'s own codec through the new worker, one per registered job,
+with and without `media_index`. Two further rules from the same layer: the internal job endpoint now
+refuses unknown envelope fields (`RunJobRequest`), so a future envelope field has to reach every worker
+before any API sends it; and a retried batch is narrowed to the rows still `PROCESSING`, so a redelivery
+after a crash does not redo finished rows.
 
 Rule: pause the queue before step 1, keep it paused through the merge and the deploy, and resume it only
 when the API and the worker both serve the new revision at 100 percent. The frontend follows the backend.
@@ -239,10 +252,11 @@ scripts.
 8. Smoke tests, then a stated point-of-no-return window: after it, restoring the backup discards every
    generation and favorite written since cutover.
 
-The fork's startup check (`check_schema_head` in `backend/src/database_migrations.py`) is meant to
-make the new code refuse to start against a database behind `d4f9a2b7c1e3`, so deploying before step 10
-fails to start instead of half working. Confirm Layer 3's `main.py` still calls it on the tip before
-relying on that.
+The fork's startup check is still in place on the integration branch: `run_pending_migrations()` in
+`backend/src/database_migrations.py` runs `check_schema_head` on every startup, including with
+`RUN_MIGRATIONS_ON_STARTUP` false, and `backend/main.py` re-raises its failure (Layer 3 confirmed this and
+`backend/tests/test_database_migrations.py::test_lifespan_never_serves_behind_the_head` guards it). So
+deploying before step 10 fails to start instead of half working.
 
 ## Not done here
 
