@@ -28,11 +28,11 @@ import {
   OnDestroy,
   signal,
 } from '@angular/core';
-import {Auth, user} from '@angular/fire/auth';
 import {NavigationEnd, Router} from '@angular/router';
 import {Subject, Subscription} from 'rxjs';
 import {filter} from 'rxjs/operators';
 import {environment} from '../../../../environments/environment';
+import {AuthService} from '../auth.service';
 import {SourceAssetService} from '../source-asset.service';
 import {UserService} from '../user.service';
 import {ALLOWED_MIME_TYPES} from './media-upload.constants';
@@ -188,7 +188,7 @@ export class MediaUploadService implements OnDestroy {
   readonly uploadBatchComplete$ = new Subject<void>();
   private lastUploadCompleteNotified = signal<number>(0);
 
-  private readonly auth = inject(Auth, {optional: true});
+  private readonly authService = inject(AuthService);
   private activeSubscriptions = new Map<string, Subscription>();
   private activeWorkspaceId?: number;
   private isBatchRunning = false;
@@ -204,15 +204,11 @@ export class MediaUploadService implements OnDestroy {
     private router: Router,
     private sourceAssetService: SourceAssetService,
   ) {
-    if (this.auth) {
-      user(this.auth).subscribe(u => {
-        if (u) {
-          this.restoreQueueFromSessionStorage();
-        }
-      });
-    } else {
-      this.restoreQueueFromSessionStorage();
-    }
+    // The queue is keyed by the signed-in email, which is stored just before
+    // the Okta session is reported ready.
+    this.authService.sessionReady$
+      .pipe(filter(ready => ready))
+      .subscribe(() => this.restoreQueueFromSessionStorage());
 
     // Listen to router events to cancel uploads when navigating to /login
     if (this.router?.events) {
@@ -258,10 +254,7 @@ export class MediaUploadService implements OnDestroy {
   }
 
   private getSessionStorageKey(): string {
-    const email =
-      this.auth?.currentUser?.email ||
-      this.userService.getUserDetails()?.email ||
-      'default';
+    const email = this.userService.getUserDetails()?.email || 'default';
     return `cs_media_uploads_active_job_${email}`;
   }
 

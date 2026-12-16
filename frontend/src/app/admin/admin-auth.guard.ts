@@ -18,6 +18,7 @@ import {inject, Injectable, PLATFORM_ID} from '@angular/core';
 import {
   CanActivate,
   ActivatedRouteSnapshot,
+  Router,
   RouterStateSnapshot,
   UrlTree,
 } from '@angular/router';
@@ -41,6 +42,7 @@ export class AdminAuthGuard implements CanActivate {
     private authService: AuthService,
     private userService: UserService,
     private _snackBar: MatSnackBar,
+    private router: Router,
   ) {}
 
   canActivate(
@@ -76,16 +78,20 @@ export class AdminAuthGuard implements CanActivate {
     // User is not authenticated or not an allowed admin
     console.warn('Access denied to admin area.');
 
+    // Roles come from Okta group membership, so this is a group assignment
+    // question, not a broken session: signing the user out would not help.
     handleErrorSnackbar(
       this._snackBar,
       {
-        message: `Access Denied: Your email (${userEmail}) is not authorized or login session expired.`,
+        message:
+          'Access Denied: administrator access is granted through Okta ' +
+          'group membership. Ask an administrator to add you to the ' +
+          'admin group for this application.',
       },
       'Access Denied',
     );
 
-    // Automatic sign-out (not user-initiated): keeps Google silent sign-in on.
-    void this.authService.expireSession();
+    void this.router.navigate(['/']);
     return false; // Prevent navigation
   }
 }
