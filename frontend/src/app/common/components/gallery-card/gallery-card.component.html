@@ -191,7 +191,23 @@
       [itemType]="item.itemType"
       [mimeType]="item.mimeType"
     ></app-gallery-item-overlay>
-    <div
+      <!-- Favorite Toggle -->
+  <button
+    type="button"
+    class="favorite-btn"
+    [class.is-favorite]="item.isFavorite"
+    draggable="false"
+    (click)="toggleFavorite($event)"
+    [disabled]="isFavoriteUpdating"
+    [attr.aria-label]="
+      item.isFavorite ? 'Remove from favorites' : 'Add to favorites'
+    "
+    [title]="item.isFavorite ? 'Remove from favorites' : 'Add to favorites'"
+  >
+    <mat-icon>{{ item.isFavorite ? 'favorite' : 'favorite_border' }}</mat-icon>
+  </button>
+
+  <div
     class="selection-indicator"
     [class.selected]="isSelected"
     (click)="toggleSelection($event)"

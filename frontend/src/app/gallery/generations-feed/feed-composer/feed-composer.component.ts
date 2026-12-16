@@ -34,6 +34,7 @@ import {
 import {
   ASPECT_RATIO_LABELS,
   GenerationModelConfig,
+  ResolutionTier,
   clampOutputs,
   maxOutputsFor,
 } from '../../../common/config/model-config';
@@ -110,7 +111,6 @@ export class FeedComposerComponent {
   models = modelsFor(this.mode);
   references: ReferenceImage[] = [];
   isSubmitting = false;
-  isRewriting = false;
   private ratioOptions?: {
     model: GenerationModelConfig;
     list: AspectRatioOption[];
@@ -136,7 +136,7 @@ export class FeedComposerComponent {
   }
 
   get isLoading(): boolean {
-    return this.isSubmitting || this.isRewriting;
+    return this.isSubmitting;
   }
 
   private get state(): ImageState | VideoState {
@@ -233,8 +233,10 @@ export class FeedComposerComponent {
     this.update({numberOfMedia});
   }
 
-  onResolutionChanged(resolution: '1K' | '2K' | '4K'): void {
-    this.update({resolution});
+  onResolutionChanged(resolution: ResolutionTier): void {
+    // 8K is a Nano Banana 3 tier the feed composer does not offer, so the
+    // box only emits the tiers the shared state types.
+    this.update({resolution: resolution as '1K' | '2K' | '4K'});
   }
 
   onDurationChanged(durationSeconds: number): void {
@@ -309,32 +311,6 @@ export class FeedComposerComponent {
 
   clearReference(index: number): void {
     this.references = this.references.filter((_, i) => i !== index);
-  }
-
-  /**
-   * Mirrors HomeComponent.rewritePrompt and VideoComponent.rewritePrompt,
-   * except that the prompt is not blanked while waiting, so a failed or empty
-   * rewrite leaves the text as it was. The result goes to the box as it is
-   * when it arrives, in whichever media type is showing then, and only if
-   * the box still holds the prompt that was sent; a prompt edited meanwhile
-   * is not overwritten.
-   */
-  rewritePrompt(): void {
-    const video = this.isVideo;
-    const userPrompt = this.prompt;
-    if (!userPrompt?.trim()) return;
-    this.isRewriting = true;
-    this.search
-      .rewritePrompt({targetType: video ? 'video' : 'image', userPrompt})
-      .pipe(finalize(() => (this.isRewriting = false)))
-      .subscribe({
-        next: ({prompt}) => {
-          if (prompt?.trim() && this.prompt === userPrompt) {
-            this.update({prompt});
-          }
-        },
-        error: err => handleErrorSnackbar(this.snackBar, err, 'Rewrite prompt'),
-      });
   }
 
   /** Mirrors HomeComponent.searchTerm and VideoComponent.searchTerm. */

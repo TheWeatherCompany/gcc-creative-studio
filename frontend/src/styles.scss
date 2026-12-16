@@ -524,3 +524,9 @@ app-workspace-switcher .workspace-name {
   text-align: left;
   line-height: 1.4;
 }
+
+// Set by appFileDrop while files are dragged over a drop target.
+.file-drop-active {
+  outline: 2px dashed #3b82f6;
+  outline-offset: 2px;
+}

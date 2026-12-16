@@ -20,6 +20,7 @@ import {
   provideHttpClientTesting,
 } from '@angular/common/http/testing';
 import {fakeAsync, TestBed, tick} from '@angular/core/testing';
+import {map} from 'rxjs';
 import {environment} from '../../../environments/environment';
 import {NANO_BANANA_3_MODEL_ID} from '../../common/config/model-config';
 import {JobStatus, MediaItem} from '../../common/models/media-item.model';
@@ -28,6 +29,10 @@ import {NotificationService} from '../../common/services/notification.service';
 import {useTestBedAppInjector} from '../../testing/app-injector.testing';
 
 import {SearchService} from './search.service';
+
+/** The newest image job's latest state, as the single-job tests read it. */
+const imageJob$ = (service: SearchService) =>
+  service.activeImageJobs$.pipe(map(jobs => jobs[jobs.length - 1] ?? null));
 
 describe('SearchService', () => {
   let service: SearchService;
@@ -264,9 +269,7 @@ describe('SearchService', () => {
   describe('startImagenPolling', () => {
     it('polls a single async item until completed and then stops polling', fakeAsync(() => {
       const emissions: Array<MediaItem | null> = [];
-      const sub = service.activeImageJob$.subscribe(item =>
-        emissions.push(item),
-      );
+      const sub = imageJob$(service).subscribe(item => emissions.push(item));
 
       service.startImagenGeneration(baseNb3Request()).subscribe();
 
@@ -325,9 +328,7 @@ describe('SearchService', () => {
 
     it('polls 2-4 batchItems concurrently via forkJoin, caches completed children, and emits merged MediaItem', fakeAsync(() => {
       const emissions: Array<MediaItem | null> = [];
-      const sub = service.activeImageJob$.subscribe(item =>
-        emissions.push(item),
-      );
+      const sub = imageJob$(service).subscribe(item => emissions.push(item));
 
       service
         .startImagenGeneration(baseNb3Request({numberOfMedia: 3}))
@@ -442,9 +443,7 @@ describe('SearchService', () => {
     it('handles partial completions and partial failures (including HTTP poll error) cleanly', fakeAsync(() => {
       spyOn(console, 'error');
       const emissions: Array<MediaItem | null> = [];
-      const sub = service.activeImageJob$.subscribe(item =>
-        emissions.push(item),
-      );
+      const sub = imageJob$(service).subscribe(item => emissions.push(item));
 
       service
         .startImagenGeneration(baseNb3Request({numberOfMedia: 4}))
@@ -515,7 +514,9 @@ describe('SearchService', () => {
 
       const merged = emissions[emissions.length - 1]!;
       expect(merged.status).toBe(JobStatus.COMPLETED);
-      expect(merged.id).toBe(302); // First completed item ID
+      // The job keeps the id it was tracked under, so the card does not move
+      // to a new key when the first output lands.
+      expect(merged.id).toBe(301);
       expect(merged.gcsUris).toEqual([
         'gs://bucket/302.png',
         'gs://bucket/304.png',
@@ -546,9 +547,7 @@ describe('SearchService', () => {
     it('emits FAILED aggregate status and combined errors when every batch child fails', fakeAsync(() => {
       spyOn(console, 'error');
       const emissions: Array<MediaItem | null> = [];
-      const sub = service.activeImageJob$.subscribe(item =>
-        emissions.push(item),
-      );
+      const sub = imageJob$(service).subscribe(item => emissions.push(item));
 
       service
         .startImagenGeneration(baseNb3Request({numberOfMedia: 2}))
@@ -597,11 +596,9 @@ describe('SearchService', () => {
       sub.unsubscribe();
     }));
 
-    it('cancels prior batch polling when a new job starts and on ngOnDestroy / clearActiveImageJob', fakeAsync(() => {
+    it('keeps polling a prior batch when a new job starts, and stops every poll on clearActiveImageJob / ngOnDestroy', fakeAsync(() => {
       const emissions: Array<MediaItem | null> = [];
-      const sub = service.activeImageJob$.subscribe(item =>
-        emissions.push(item),
-      );
+      const sub = imageJob$(service).subscribe(item => emissions.push(item));
 
       // Start Job A
       service
@@ -643,8 +640,9 @@ describe('SearchService', () => {
           ],
         });
 
-      expect(jobA1.cancelled).toBeTrue();
-      expect(jobA2.cancelled).toBeTrue();
+      // Concurrent jobs: starting B does not cancel A's in-flight polls.
+      expect(jobA1.cancelled).toBeFalse();
+      expect(jobA2.cancelled).toBeFalse();
 
       // Clear active job before Job B's first tick -> timer is cancelled.
       service.clearActiveImageJob();
@@ -672,9 +670,7 @@ describe('SearchService', () => {
     it('retries transient 5xx in batch polling, fails fast on 404, and fails terminal single-item polls', fakeAsync(() => {
       spyOn(console, 'error');
       const emissions: Array<MediaItem | null> = [];
-      const sub = service.activeImageJob$.subscribe(item =>
-        emissions.push(item),
-      );
+      const sub = imageJob$(service).subscribe(item => emissions.push(item));
 
       // Batch: child 801 gets transient 503 then recovers; child 802 fails fast on 404.
       service

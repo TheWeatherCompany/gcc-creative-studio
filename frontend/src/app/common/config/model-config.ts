@@ -56,6 +56,14 @@ export interface ModelCapability {
   supportsTransparency?: boolean;
   supportsThinkingLevel?: boolean;
   supportsUltraHighRef?: boolean;
+  /**
+   * Whether sampling temperature can be set. Most Gemini image models accept
+   * it; Nano Banana 2.1 and 3 reject it, Imagen does not expose it, and Gemini
+   * Omni rejects it outright.
+   */
+  supportsTemperature?: boolean;
+  /** Most outputs one prompt may ask for. Absent means MAX_OUTPUTS. */
+  maxOutputs?: number;
 }
 
 export interface GenerationModelConfig {
@@ -67,6 +75,43 @@ export interface GenerationModelConfig {
   isSvg?: boolean; // If icon is an SVG
   isImage?: boolean; // If icon is an image
   capabilities: ModelCapability;
+}
+
+/**
+ * The model Edit with Omni opens on. The backend continues the interaction
+ * only on the model that made the item, so that model when the picker offers
+ * it; otherwise the bare 'gemini-omni' prefix, which resolves to the first
+ * Omni entry.
+ */
+export function editWithOmniModel(itemModel?: string | null): string {
+  return itemModel &&
+    MODEL_CONFIGS.some(m => m.value === itemModel && isGeminiOmniModel(m.value))
+    ? itemModel
+    : 'gemini-omni';
+}
+
+/** The backend accepts 1 to 4 outputs per request (number_of_media). */
+export const MAX_OUTPUTS = 4;
+
+/**
+ * Takes per prompt until the user picks more. One by product decision: extra
+ * takes cost extra tokens, so the user opts in.
+ */
+export const DEFAULT_OUTPUTS = 1;
+
+export function maxOutputsFor(
+  model: GenerationModelConfig | undefined,
+): number {
+  return model?.capabilities?.maxOutputs ?? MAX_OUTPUTS;
+}
+
+/** The count a request should carry: the user's choice, within the model's limit. */
+export function clampOutputs(
+  requested: number | null | undefined,
+  model: GenerationModelConfig | undefined,
+): number {
+  const wanted = Math.floor(Number(requested)) || DEFAULT_OUTPUTS;
+  return Math.max(1, Math.min(wanted, maxOutputsFor(model)));
 }
 
 export const MODEL_CONFIGS: GenerationModelConfig[] = [
@@ -138,6 +183,39 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
       ], // All
       supportedResolutions: ['1K', '2K', '4K'],
       supportedDurations: [],
+      supportsTemperature: true,
+      supportsGoogleSearch: true,
+      supportsVideoReference: true,
+    },
+  },
+  {
+    value: 'gemini-nano-banana-2.1',
+    viewValue: 'Nano Banana 2.1',
+    type: 'IMAGE',
+    imageSrc: 'assets/images/banana-peel.png',
+    isImage: true,
+    capabilities: {
+      supportedModes: ['Text to Image', 'Ingredients to Image'],
+      maxReferenceImages: 14,
+      supportedAspectRatios: [
+        '1:1',
+        '16:9',
+        '9:16',
+        '3:4',
+        '4:3',
+        '2:3',
+        '3:2',
+        '4:5',
+        '5:4',
+        '21:9',
+        '1:4',
+        '4:1',
+        '1:8',
+        '8:1',
+      ],
+      supportedResolutions: ['1K', '2K', '4K'],
+      supportedDurations: [],
+      // The API errors on temperature, seed, topK and topP for this model.
       supportsGoogleSearch: true,
       supportsVideoReference: true,
     },
@@ -170,6 +248,7 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
       ], // All
       supportedResolutions: ['1K'],
       supportedDurations: [],
+      supportsTemperature: true,
       supportsGoogleSearch: true,
       supportsVideoReference: true,
     },
@@ -198,6 +277,7 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
       ], // All
       supportedResolutions: ['1K', '2K', '4K'],
       supportedDurations: [],
+      supportsTemperature: true,
       supportsGoogleSearch: true,
       supportsVideoReference: true,
     },
@@ -227,6 +307,7 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
       supportedResolutions: ['1K', '2K', '4K'],
       supportedDurations: [],
       supportsVideoReference: true,
+      supportsTemperature: true,
     },
   },
 
@@ -441,12 +522,10 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
     type: 'VIDEO',
     icon: 'volume_up',
     capabilities: {
-      supportedModes: [
-        'Text to Video',
-        'Ingredients to Video',
-        'Frames to Video',
-        'Extend Video',
-      ],
+      // Vertex lists reference images as not supported on Veo 3.1 Lite, so
+      // the video page moves Ingredients to Video to a model that takes them.
+      // maxReferenceImages stays at 3 so the add slot opens before the switch.
+      supportedModes: ['Text to Video', 'Frames to Video', 'Extend Video'],
       maxReferenceImages: 3,
       maxReferenceVideos: 0,
       supportedAspectRatios: ['16:9', '9:16'],
@@ -461,12 +540,10 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
     type: 'VIDEO',
     icon: 'volume_up',
     capabilities: {
-      supportedModes: [
-        'Text to Video',
-        'Ingredients to Video',
-        'Frames to Video',
-        'Extend Video',
-      ],
+      // Vertex lists reference images as not supported on Veo 3.1 Lite, so
+      // the video page moves Ingredients to Video to a model that takes them.
+      // maxReferenceImages stays at 3 so the add slot opens before the switch.
+      supportedModes: ['Text to Video', 'Frames to Video', 'Extend Video'],
       maxReferenceImages: 3,
       maxReferenceVideos: 0,
       supportedAspectRatios: ['16:9', '9:16'],

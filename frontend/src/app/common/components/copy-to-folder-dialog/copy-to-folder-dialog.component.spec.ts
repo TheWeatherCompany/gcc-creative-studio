@@ -39,6 +39,7 @@ import {Component, Input} from '@angular/core';
 @Component({
   selector: 'studio-button',
   template: '<button [disabled]="disabled"><ng-content></ng-content></button>',
+  standalone: false,
 })
 class MockStudioButtonComponent {
   @Input() variant = 'primary';

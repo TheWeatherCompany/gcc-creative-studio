@@ -15,9 +15,13 @@
  */
 
 import {
+  clampOutputs,
   DEFAULT_IMAGE_MODEL_ID,
+  DEFAULT_OUTPUTS,
+  editWithOmniModel,
   getSupportedModelDurations,
   isNanoBanana3Model,
+  MAX_OUTPUTS,
   MODEL_CONFIGS,
   NANO_BANANA_3_ALIASES,
   NANO_BANANA_3_MODEL_ID,
@@ -98,5 +102,63 @@ describe('model-config Nano Banana 3 registry', () => {
   it('accepts 8K ResolutionTier in getSupportedModelDurations', () => {
     const veo = MODEL_CONFIGS.find(m => m.value === 'veo-3.1-generate-001');
     expect(getSupportedModelDurations(veo, 'Text to Video', '8K')).toEqual([8]);
+  });
+});
+
+describe('model-config fork surface', () => {
+  const imageValues = MODEL_CONFIGS.filter(m => m.type === 'IMAGE').map(
+    m => m.value,
+  );
+  const find = (value: string) => MODEL_CONFIGS.find(m => m.value === value);
+
+  it('keeps Nano Banana 2.1 after Nano Banana 2 and never first', () => {
+    // resetAllFilters selects the first image model, so 2.1 first would make it
+    // the default for everyone.
+    expect(imageValues[0]).toBe(NANO_BANANA_3_MODEL_ID);
+    expect(imageValues.indexOf('gemini-nano-banana-2.1')).toBe(
+      imageValues.indexOf('gemini-3.1-flash-image') + 1,
+    );
+  });
+
+  it('offers a temperature only on the image models whose API accepts one', () => {
+    expect(find('gemini-nano-banana-2.1')!.capabilities.supportsTemperature)
+      .withContext('2.1 rejects temperature')
+      .toBeFalsy();
+    expect(find(NANO_BANANA_3_MODEL_ID)!.capabilities.supportsTemperature)
+      .withContext('NB3 rejects temperature')
+      .toBeFalsy();
+    expect(find('gemini-3.1-flash-image')!.capabilities.supportsTemperature)
+      .withContext('NB2 accepts temperature')
+      .toBeTrue();
+  });
+
+  it('does not offer Ingredients to Video on Veo 3.1 Lite', () => {
+    for (const value of [
+      'veo-3.1-lite-generate-001',
+      'veo-3.1-lite-generate-preview',
+    ]) {
+      expect(find(value)!.capabilities.supportedModes)
+        .withContext(value)
+        .not.toContain('Ingredients to Video');
+    }
+  });
+
+  it('opens Edit with Omni on the model that made the item when the picker offers it, else the prefix', () => {
+    expect(editWithOmniModel('gemini-omni-1.1-flash-preview')).toBe(
+      'gemini-omni-1.1-flash-preview',
+    );
+    // A retired Omni id is not in the picker: fall back to the prefix, which
+    // resolves to the first (newest) Omni entry.
+    expect(editWithOmniModel('gemini-omni-flash-preview')).toBe('gemini-omni');
+    expect(editWithOmniModel('veo-3.1-generate-001')).toBe('gemini-omni');
+    expect(editWithOmniModel(null)).toBe('gemini-omni');
+  });
+
+  it('clamps the take count to the model limit and defaults a bad value to one take', () => {
+    const veo = find('veo-3.1-generate-001');
+    expect(clampOutputs(undefined, veo)).toBe(DEFAULT_OUTPUTS);
+    expect(clampOutputs(0, veo)).toBe(DEFAULT_OUTPUTS);
+    expect(clampOutputs(99, veo)).toBe(MAX_OUTPUTS);
+    expect(clampOutputs(2.9, veo)).toBe(2);
   });
 });

@@ -98,6 +98,17 @@ export function buildImagenPayload(
     googleSearch: state.googleSearch,
     temperature: state.temperature ?? undefined,
     resolution: state.resolution as ImagenRequest['resolution'],
+    // Nano Banana 3 controls; SearchService.sanitizeImagenRequest drops them
+    // for any other model.
+    background: state.background,
+    outputFormat: state.outputFormat,
+    imageSearch: state.imageSearch,
+    urlContext: state.urlContext,
+    thinkingLevel: state.thinkingLevel,
+    ultraHighReferenceDetail:
+      mode === 'Ingredients to Image' &&
+      references.length > 0 &&
+      state.ultraHighReferenceDetail,
     sourceMediaItems: sourceMediaItems.length ? sourceMediaItems : undefined,
     sourceAssetIds: sourceAssetIds.length ? sourceAssetIds : undefined,
     workspaceId,
@@ -127,7 +138,7 @@ export function buildTextToVideoPayload(
     numberOfMedia: clampOutputs(state.numberOfMedia, model),
     durationSeconds: state.durationSeconds,
     generateAudio: state.generateAudio,
-    resolution,
+    resolution: resolution as VeoRequest['resolution'],
     negativePrompt: state.negativePrompt,
     // Same rule as the image builder: a blank is no choice, not a value.
     style: state.style || null,

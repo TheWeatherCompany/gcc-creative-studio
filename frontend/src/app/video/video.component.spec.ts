@@ -162,9 +162,10 @@ describe('VideoComponent', () => {
         {
           provide: SearchService,
           useValue: {
-            activeVideoJob$: of(null),
+            activeVideoJobs$: of([]),
             videoPrompt: '',
-            clearActiveVideoJob: jasmine.createSpy('clearActiveVideoJob'),
+            restoreActiveVideoJobs: jasmine.createSpy('restoreActiveVideoJobs'),
+            removeVideoJob: jasmine.createSpy('removeVideoJob'),
             startVeoGeneration: jasmine
               .createSpy('startVeoGeneration')
               .and.returnValue(of({})),

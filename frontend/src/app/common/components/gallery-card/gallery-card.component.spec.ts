@@ -14,14 +14,19 @@
  * limitations under the License.
  */
 
-import {ComponentFixture, TestBed} from '@angular/core/testing';
+import {
+  ComponentFixture,
+  TestBed,
+  fakeAsync,
+  tick,
+} from '@angular/core/testing';
 import {RouterTestingModule} from '@angular/router/testing';
 import {MatDialogModule} from '@angular/material/dialog';
 import {MatIconModule} from '@angular/material/icon';
 import {MatChipsModule} from '@angular/material/chips';
 import {MatSnackBarModule} from '@angular/material/snack-bar';
-import {NO_ERRORS_SCHEMA} from '@angular/core';
-import {of} from 'rxjs';
+import {NO_ERRORS_SCHEMA, PLATFORM_ID} from '@angular/core';
+import {of, throwError} from 'rxjs';
 
 import {GalleryCardComponent} from './gallery-card.component';
 import {UserService} from '../../services/user.service';
@@ -198,7 +203,7 @@ describe('GalleryCardComponent', () => {
     expect(component.currentImageIndex).toBe(0);
   });
 
-  it('should render only initial thumbnail slide on multi-thumbnail video card', () => {
+  it('should render only initial thumbnail slide on multi-thumbnail video card', fakeAsync(() => {
     component.item = {
       ...mockItem,
       id: 105,
@@ -229,6 +234,7 @@ describe('GalleryCardComponent', () => {
 
     // Hovering after visiting slides 0 and 1 renders only the active video slide.
     component.onMouseEnter();
+    tick(150);
     fixture.detectChanges();
     const videos: NodeListOf<HTMLVideoElement> =
       fixture.nativeElement.querySelectorAll('video.media-element');
@@ -236,7 +242,7 @@ describe('GalleryCardComponent', () => {
     expect(videos[0].querySelector('source')?.getAttribute('src')).toBe(
       'https://example.com/v2.mp4',
     );
-  });
+  }));
 
   it('renders inline revision status text only in personal workspace outside selector mode', () => {
     const wsState = TestBed.inject(WorkspaceStateService);
@@ -527,4 +533,176 @@ describe('GalleryCardComponent', () => {
       (window as any).Audio = OriginalAudio;
     }
   });
+});
+
+describe('GalleryCardComponent favorite toggle', () => {
+  let component: GalleryCardComponent;
+  let fixture: ComponentFixture<GalleryCardComponent>;
+  let galleryService: jasmine.SpyObj<
+    Pick<GalleryService, 'favorite' | 'unfavorite'>
+  >;
+
+  const click = () => new MouseEvent('click');
+
+  beforeEach(async () => {
+    galleryService = jasmine.createSpyObj('GalleryService', [
+      'favorite',
+      'unfavorite',
+    ]);
+
+    await TestBed.configureTestingModule({
+      declarations: [GalleryCardComponent],
+      imports: [
+        RouterTestingModule,
+        MatDialogModule,
+        MatIconModule,
+        MatSnackBarModule,
+      ],
+      schemas: [NO_ERRORS_SCHEMA],
+      providers: [
+        {provide: GalleryService, useValue: galleryService},
+        {provide: UserService, useValue: {getUserDetails: () => null}},
+        {
+          provide: PromoteLauncherService,
+          useValue: {isPromoteAvailable: () => false},
+        },
+        {
+          provide: WorkspaceStateService,
+          useValue: {
+            isPersonalItem: () => false,
+            activeWorkspaceId$: of(1),
+          },
+        },
+      ],
+    }).compileComponents();
+
+    fixture = TestBed.createComponent(GalleryCardComponent);
+    component = fixture.componentInstance;
+    component.item = {
+      id: 42,
+      itemType: 'media_item',
+      isFavorite: false,
+    } as GalleryItem;
+  });
+
+  // The shipped bug: the optimistic flip lit the heart, then the response
+  // overwrote isFavorite with undefined and it went dark until a reload.
+  it('leaves the heart lit after a successful favorite', () => {
+    galleryService.favorite.and.returnValue(of(true));
+
+    component.toggleFavorite(click());
+
+    expect(galleryService.favorite).toHaveBeenCalledWith(42);
+    expect(component.item.isFavorite).toBeTrue();
+    expect(component.isFavoriteUpdating).toBeFalse();
+  });
+
+  it('leaves the heart unlit after a successful unfavorite', () => {
+    component.item.isFavorite = true;
+    galleryService.unfavorite.and.returnValue(of(false));
+
+    component.toggleFavorite(click());
+
+    expect(galleryService.unfavorite).toHaveBeenCalledWith(42);
+    expect(component.item.isFavorite).toBeFalse();
+  });
+
+  it('reverts the optimistic flip when the request fails', () => {
+    galleryService.favorite.and.returnValue(
+      throwError(() => new Error('boom')),
+    );
+
+    component.toggleFavorite(click());
+
+    expect(component.item.isFavorite).toBeFalse();
+    expect(component.isFavoriteUpdating).toBeFalse();
+  });
+
+  it('ignores a second toggle while one is in flight', () => {
+    component.isFavoriteUpdating = true;
+
+    component.toggleFavorite(click());
+
+    expect(galleryService.favorite).not.toHaveBeenCalled();
+  });
+});
+
+describe('GalleryCardComponent hover intent', () => {
+  let component: GalleryCardComponent;
+
+  const video = (overrides: Partial<GalleryItem> = {}): GalleryItem =>
+    ({
+      id: 42,
+      itemType: 'media_item',
+      mimeType: 'video/mp4',
+      presignedUrls: ['https://example.com/a.mp4'],
+      presignedThumbnailUrls: [],
+      ...overrides,
+    }) as unknown as GalleryItem;
+
+  const create = (platformId: 'browser' | 'server' = 'browser') => {
+    TestBed.configureTestingModule({
+      declarations: [GalleryCardComponent],
+      imports: [RouterTestingModule, MatDialogModule, MatSnackBarModule],
+      schemas: [NO_ERRORS_SCHEMA],
+      providers: [
+        {provide: PLATFORM_ID, useValue: platformId},
+        {provide: UserService, useValue: {getUserDetails: () => null}},
+        {provide: GalleryService, useValue: {}},
+        {
+          provide: PromoteLauncherService,
+          useValue: {isPromoteAvailable: () => false},
+        },
+        {
+          provide: WorkspaceStateService,
+          useValue: {isPersonalItem: () => false},
+        },
+      ],
+    });
+    component = TestBed.createComponent(GalleryCardComponent).componentInstance;
+  };
+
+  it('starts the preview only after the pointer lingers', fakeAsync(() => {
+    create();
+    component.item = video();
+    component.onMouseEnter();
+    expect(component.hoveredVideoId).toBeNull();
+    tick(150);
+    expect(component.hoveredVideoId).toBe(42);
+  }));
+
+  it('cancels the pending preview when the pointer leaves early', fakeAsync(() => {
+    create();
+    component.item = video();
+    component.onMouseEnter();
+    tick(100);
+    component.onMouseLeave();
+    tick(100);
+    expect(component.hoveredVideoId).toBeNull();
+  }));
+
+  it('does not schedule a preview for a video with no clips', fakeAsync(() => {
+    create();
+    component.item = video({presignedUrls: []});
+    component.onMouseEnter();
+    tick(150);
+    expect(component.hoveredVideoId).toBeNull();
+  }));
+
+  it('does not schedule a preview during server rendering', fakeAsync(() => {
+    create('server');
+    component.item = video();
+    component.onMouseEnter();
+    tick(150);
+    expect(component.hoveredVideoId).toBeNull();
+  }));
+
+  it('drops a pending preview when the card is destroyed', fakeAsync(() => {
+    create();
+    component.item = video();
+    component.onMouseEnter();
+    component.ngOnDestroy();
+    tick(150);
+    expect(component.hoveredVideoId).toBeNull();
+  }));
 });

@@ -29,6 +29,7 @@ import {
   shareReplay,
   switchMap,
   map,
+  tap,
 } from 'rxjs/operators';
 import {environment} from '../../environments/environment';
 import {
@@ -51,8 +52,20 @@ import {
   GalleryFiltersState,
   GallerySearchDto,
 } from '../common/models/search.model';
-import {ConflictStrategy} from '../common/models/folder.model';
+import {
+  BulkMoveFailureReason,
+  BulkMoveResponse,
+  ConflictStrategy,
+} from '../common/models/folder.model';
 import {WorkspaceStateService} from '../services/workspace/workspace-state.service';
+
+/** User-facing text for each reason a bulk-move item can come back failed. */
+export const BULK_MOVE_FAILURE_TEXT: Record<BulkMoveFailureReason, string> = {
+  NOT_FOUND: 'no longer exists',
+  ALREADY_IN_TARGET: 'already in that workspace',
+  UNSUPPORTED_TYPE: 'cannot be moved',
+  MOVE_FAILED: 'failed on the server',
+};
 
 @Injectable({
   providedIn: 'root',
@@ -64,6 +77,13 @@ export class GalleryService implements OnDestroy {
   private currentPage = 0;
   private pageSize = 40;
   private allFetchedImages: GalleryItem[] = [];
+  // Bumped by resetCache(). A response is applied only if no reset happened
+  // after its request went out, so a page from an old workspace or filter set
+  // can never advance the page counter or land in the grid.
+  private loadGeneration = 0;
+  // Loaded items the caller has since deleted (see removeLoadedItems). The
+  // backend no longer counts them, so later pages start that much earlier.
+  private removedCount = 0;
   private filters$ = new BehaviorSubject<GallerySearchDto | null>(null);
   private uiFiltersState: GalleryFiltersState | null = null;
   private dataLoadingSubscription: Subscription;
@@ -81,13 +101,30 @@ export class GalleryService implements OnDestroy {
       this.filters$,
     ])
       .pipe(
+        // Reset the paging as soon as the workspace or filters change, not
+        // when the debounce fires. A new search empties the grid, so the
+        // sentinel can call loadGallery() inside the debounce window; with the
+        // page back at 0, its page-1 gate turns that call away instead of
+        // fetching the new filters at the old offset.
+        tap(() => this.resetCache()),
         debounceTime(50),
         switchMap(([workspaceId, filters]) => {
-          if (!filters || !workspaceId) {
+          if (!filters) {
+            return of(null);
+          }
+          if (!workspaceId) {
+            // Wait for the workspace list. If it settled on no workspace
+            // (it failed to load or is empty), end in the empty state rather
+            // than a blank page with neither a spinner nor a message.
+            if (this.workspaceStateService.hasSettled()) {
+              this.isLoading$.next(false);
+              this.allImagesLoaded$.next(true);
+            }
             return of(null);
           }
           this.isLoading$.next(true);
           this.resetCache();
+          const generation = this.loadGeneration;
 
           const body: GallerySearchDto = {
             ...filters,
@@ -95,18 +132,17 @@ export class GalleryService implements OnDestroy {
           };
 
           return this.fetchImages(body).pipe(
+            map(response => ({response, generation})),
             catchError(err => {
-              console.error('Failed to fetch gallery images', err);
-              this.isLoading$.next(false);
-              this.allImagesLoaded$.next(true);
+              this.handleFetchError(err, generation);
               return of(null);
             }),
           );
         }),
       )
-      .subscribe(response => {
-        if (response) {
-          this.processFetchResponse(response);
+      .subscribe(result => {
+        if (result) {
+          this.processFetchResponse(result.response, result.generation);
         }
       });
   }
@@ -145,25 +181,33 @@ export class GalleryService implements OnDestroy {
       return;
     }
 
+    // Once filters are set, the workspace/filters pipeline owns the first
+    // page. The scroll sentinel is visible on an empty grid, so without this
+    // it would race the debounced pipeline for page 1. An explicit reset is
+    // a deliberate reload, so it may fetch page 1 itself.
+    if (!reset && this.filters$.value && this.currentPage === 0) {
+      return;
+    }
+
     const body: GallerySearchDto = {
       ...this.filters$.value,
       workspaceId: activeWorkspaceId,
-      offset: this.currentPage * this.pageSize,
+      offset: this.currentPage * this.pageSize - this.removedCount,
       limit: this.pageSize,
     };
 
+    const generation = this.loadGeneration;
+    const page = this.currentPage + 1;
     this.fetchImages(body)
       .pipe(
         catchError(err => {
-          console.error('Failed to fetch gallery images', err);
-          this.isLoading$.next(false);
-          this.allImagesLoaded$.next(true);
+          this.handleFetchError(err, generation);
           return of(null);
         }),
       )
       .subscribe(response => {
         if (response) {
-          this.processFetchResponse(response, true);
+          this.processFetchResponse(response, generation, true, page);
         }
       });
   }
@@ -241,28 +285,80 @@ export class GalleryService implements OnDestroy {
     return this.http.post<PromoteResponse>(url, request);
   }
 
+  /**
+   * Runs one search and returns its rows, leaving the paging and the loading
+   * state alone: for re-reading the newest rows without disturbing the pages
+   * already loaded.
+   */
+  searchOnce(body: GallerySearchDto): Observable<GalleryItem[]> {
+    const galleryUrl = `${environment.backendURL}/gallery/search`;
+    return this.http
+      .post<PaginatedGalleryResponse>(galleryUrl, body)
+      .pipe(map(response => this.mapUnifiedResponse(response.data)));
+  }
+
   private resetCache() {
+    this.loadGeneration++;
     this.allFetchedImages = [];
     this.currentPage = 0;
+    this.removedCount = 0;
     this.allImagesLoaded$.next(false);
     this.imagesCache$.next([]);
     this.audioAnalysisCache.clear();
   }
 
+  private handleFetchError(err: unknown, generation: number) {
+    if (generation !== this.loadGeneration) {
+      return;
+    }
+    console.error('Failed to fetch gallery images', err);
+    this.isLoading$.next(false);
+    this.allImagesLoaded$.next(true);
+  }
+
   private processFetchResponse(
     response: PaginatedGalleryResponse,
+    generation: number,
     append = false,
+    // The page that was asked for. After a removal the offset no longer sits
+    // on a page boundary, so the backend's own page number would be one short.
+    page = response.page,
   ) {
-    this.currentPage++;
+    if (generation !== this.loadGeneration) {
+      return;
+    }
+    // Set the page served (1-based) rather than counting responses, so the
+    // next offset is always the page after it.
+    this.currentPage = page;
     this.allFetchedImages = append
       ? [...this.allFetchedImages, ...this.mapUnifiedResponse(response.data)]
       : this.mapUnifiedResponse(response.data);
     this.imagesCache$.next(this.allFetchedImages);
 
-    if (this.currentPage >= response.totalPages) {
+    // Compare with `count`, not `totalPages`: after a removal the pages are
+    // shifted, and a last page can be counted while items remain after it.
+    if (
+      this.currentPage * this.pageSize - this.removedCount >=
+      response.count
+    ) {
       this.allImagesLoaded$.next(true);
     }
     this.isLoading$.next(false);
+  }
+
+  /**
+   * Drops deleted items from the loaded pages. The backend has stopped
+   * counting them, so every later item has moved up; the next page starts
+   * earlier by as many, or the items at the page boundary would be skipped.
+   */
+  removeLoadedItems(items: {id: number; type: string}[]): void {
+    const removed = new Set(items.map(item => `${item.type}:${item.id}`));
+    const kept = this.allFetchedImages.filter(
+      item => !removed.has(`${item.itemType}:${item.id}`),
+    );
+    this.removedCount += this.allFetchedImages.length - kept.length;
+    this.allFetchedImages = kept;
+    this.imagesCache$.next(kept);
   }
 
   getMedia(id: number): Observable<GalleryItem> {
@@ -398,7 +494,9 @@ export class GalleryService implements OnDestroy {
       workspaceId: item.workspaceId,
       workspaceName: item.workspaceName || item.workspace_name,
       workspaceScope: item.workspaceScope || item.workspace_scope,
-      folderId: item.folderId,
+      // Both casings, for the same reason as isFavorite below. A root item
+      // arrives as null, which GalleryItem types as absent.
+      folderId: item.folderId ?? item.folder_id ?? undefined,
       userId: item.userId,
       createdAt: item.createdAt,
       itemType: item.itemType || 'media_item',
@@ -444,6 +542,7 @@ export class GalleryService implements OnDestroy {
       promotions: Array.isArray(rawPromotions)
         ? rawPromotions.map(p => this.mapPromotionSummary(p))
         : [],
+      isFavorite: item.isFavorite ?? item.is_favorite ?? false,
       gcsUris: item.gcsUris,
       thumbnailUris: item.thumbnailUris,
       presignedUrls: item.presignedUrls,
@@ -507,6 +606,7 @@ export class GalleryService implements OnDestroy {
       seed: item.seed ?? metadata.seed,
       numMedia: item.numMedia || metadata.numMedia || metadata.num_media,
       duration: item.duration || metadata.duration,
+      durationSeconds: item.durationSeconds,
       resolution: item.resolution || metadata.resolution,
       googleSearch:
         item.googleSearch ?? metadata.googleSearch ?? metadata.google_search,
@@ -548,6 +648,47 @@ export class GalleryService implements OnDestroy {
       deletedAt: item.deletedAt || item.deleted_at || metadata.deleted_at, // Added mapping for soft delete
     };
     return galleryItem;
+  }
+
+  favorite(itemId: number): Observable<boolean> {
+    const url = `${environment.backendURL}/gallery/item/${itemId}/favorite`;
+    return this.http
+      .post<Record<string, unknown>>(url, {})
+      .pipe(map(response => this.readFavoriteState(response, true)));
+  }
+
+  unfavorite(itemId: number): Observable<boolean> {
+    const url = `${environment.backendURL}/gallery/item/${itemId}/favorite`;
+    return this.http
+      .delete<Record<string, unknown>>(url)
+      .pipe(map(response => this.readFavoriteState(response, false)));
+  }
+
+  /**
+   * Reads the favorite state out of a favorite/unfavorite response.
+   *
+   * The endpoint answers in camelCase (`isFavorite`), but it used to answer in
+   * snake_case, which silently produced `undefined` here and left the heart
+   * unlit even though the write had succeeded. `requested` is the state the
+   * caller asked for, and it is the right answer for any 2xx whose body does
+   * not carry the field.
+   */
+  private readFavoriteState(
+    response: Record<string, unknown> | null,
+    requested: boolean,
+  ): boolean {
+    const value = response?.['isFavorite'] ?? response?.['is_favorite'];
+    if (typeof value === 'boolean') {
+      return value;
+    }
+    // Warn rather than fall back silently: a 2xx with no state in it means
+    // the contract drifted again, and the whole point of the last drift was
+    // that it was invisible until someone clicked a heart.
+    console.warn(
+      'Favorite response carried no favorite state; assuming the requested one',
+      response,
+    );
+    return requested;
   }
 
   createTemplateFromMediaItem(mediaItemId: number): Observable<{id: string}> {
@@ -596,11 +737,18 @@ export class GalleryService implements OnDestroy {
     return this.http.post<{copied_count: number}>(url, body);
   }
 
+  /**
+   * Moves items to another workspace. The response is passed through as is:
+   * a partial move still answers 200, and only `failed` says which requested
+   * items stayed behind and why, so callers must read it rather than treat
+   * any success as "everything moved". `moved_count` counts rows (a folder
+   * counts everything it carried); use `moved.length` for requested items.
+   */
   bulkMove(
     items: {id: number; type: string}[],
     targetWorkspaceId: number,
     conflictStrategy?: ConflictStrategy | null,
-  ): Observable<{moved_count: number}> {
+  ): Observable<BulkMoveResponse> {
     const url = `${environment.backendURL}/gallery/bulk-move`;
     const body: Record<string, unknown> = {
       items,
@@ -609,7 +757,7 @@ export class GalleryService implements OnDestroy {
     if (conflictStrategy) {
       body['conflict_strategy'] = conflictStrategy;
     }
-    return this.http.post<{moved_count: number}>(url, body);
+    return this.http.post<BulkMoveResponse>(url, body);
   }
 
   restoreMediaItem(id: number, itemType: string): Observable<any> {

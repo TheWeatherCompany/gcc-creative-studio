@@ -145,7 +145,7 @@
                   <mat-icon>laptop</mat-icon>
                   <span>From this device</span>
                 </button>
-                <button mat-menu-item class="add-to-gallery-option" (click)="openGoogleDrivePicker()">
+                <button *ngIf="features.googleDrive" mat-menu-item class="add-to-gallery-option" (click)="openGoogleDrivePicker()">
                   <mat-icon svgIcon="drive-icon"></mat-icon>
                   <span>From Google Drive</span>
                 </button>
@@ -163,6 +163,11 @@
                 <span>New Folder</span>
               </studio-button>
             </ng-container>
+
+            <gallery-view-toggle
+              *ngIf="!isSelectorMode && !isSelectionMode"
+              active="grid"
+            ></gallery-view-toggle>
           </div>
 
           <!-- Select All Button -->
@@ -219,6 +224,9 @@
             <div class="flex items-center text-white text-sm">
               <mat-checkbox [checked]="onlyMyMedia" (change)="toggleOnlyMyMedia($event.checked)">
                 Select only my media
+              </mat-checkbox>
+              <mat-checkbox class="ml-4" [checked]="favoritesOnly" (change)="toggleFavoritesOnly($event.checked)">
+                Favorites only
               </mat-checkbox>
           </div>
         </div>

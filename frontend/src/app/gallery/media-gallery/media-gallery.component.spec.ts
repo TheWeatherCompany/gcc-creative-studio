@@ -48,6 +48,7 @@ import {Workspace, WorkspaceScope} from '../../common/models/workspace.model';
 import {FolderConflictDialogComponent} from '../../common/components/folder-conflict-dialog/folder-conflict-dialog.component';
 import {MatDialog} from '@angular/material/dialog';
 import {MatSnackBar} from '@angular/material/snack-bar';
+import {GalleryItem} from '../../common/models/gallery-item.model';
 
 const mockWorkspaces: Workspace[] = [
   {
@@ -84,6 +85,16 @@ const mockWorkspaces: Workspace[] = [
     currentUserRole: WorkspaceRole.EDITOR,
   } as Workspace,
 ];
+
+/** A bulk-move response in which all `count` requested items moved. */
+const bulkMoved = (count: number) => ({
+  moved_count: count,
+  moved: Array.from({length: count}, (_, i) => ({
+    id: i + 1,
+    type: 'media_item',
+  })),
+  failed: [],
+});
 
 describe('MediaGalleryComponent', () => {
   let component: MediaGalleryComponent;
@@ -181,7 +192,8 @@ describe('MediaGalleryComponent', () => {
             bulkDelete: () => of({deleted_count: 1}),
             bulkDownload: () => of(new Blob()),
             bulkCopy: () => of({}),
-            bulkMove: () => of({moved_count: 1}),
+            bulkMove: () => of(bulkMoved(1)),
+            removeLoadedItems: () => {},
           },
         },
         {
@@ -377,6 +389,115 @@ describe('MediaGalleryComponent', () => {
     });
   });
 
+  describe('favorites filter', () => {
+    it('restores favoritesOnly from the stored filters', () => {
+      (galleryService as unknown as {filtersState: unknown}).filtersState = {
+        query: '',
+        mimeType: '',
+        model: '',
+        itemType: '',
+        tags: [],
+        onlyMyMedia: false,
+        favoritesOnly: true,
+        startDate: null,
+        endDate: null,
+      };
+
+      component.ngOnInit();
+
+      expect(component.favoritesOnly).toBeTrue();
+    });
+
+    it('defaults favoritesOnly to false for state saved before the flag existed', () => {
+      component.favoritesOnly = true;
+      (galleryService as unknown as {filtersState: unknown}).filtersState = {
+        query: '',
+        mimeType: '',
+        model: '',
+        itemType: '',
+        tags: [],
+        onlyMyMedia: false,
+        startDate: null,
+        endDate: null,
+      };
+
+      component.ngOnInit();
+
+      expect(component.favoritesOnly).toBeFalse();
+    });
+
+    it('sends favoritesOnly in the search only while the toggle is on', () => {
+      const setFilters = spyOn(galleryService, 'setFilters');
+
+      component.toggleFavoritesOnly(true);
+      expect(setFilters.calls.mostRecent().args[0].favoritesOnly).toBeTrue();
+
+      component.toggleFavoritesOnly(false);
+      expect(
+        setFilters.calls.mostRecent().args[0].favoritesOnly,
+      ).toBeUndefined();
+    });
+  });
+
+  describe('partial workspace move', () => {
+    const row = (id: number, itemType: string) =>
+      ({id, itemType, workspaceId: 1}) as unknown as GalleryItem;
+
+    it('keeps what failed to move on screen and says why', () => {
+      const snackBar = TestBed.inject(MatSnackBar);
+      spyOn(galleryService, 'bulkMove').and.returnValue(
+        of({
+          moved_count: 1,
+          moved: [{id: 1, type: 'media_item'}],
+          failed: [
+            {id: 2, type: 'media_item', reason: 'NOT_FOUND'},
+            {id: 3, type: 'source_asset', reason: 'ALREADY_IN_TARGET'},
+          ],
+        }),
+      );
+      component.images = [
+        row(1, 'media_item'),
+        row(2, 'media_item'),
+        row(3, 'source_asset'),
+        row(4, 'media_item'),
+      ];
+
+      const removeLoadedItems = spyOn(galleryService, 'removeLoadedItems');
+
+      (
+        component as unknown as {
+          executeMoveToWorkspace(
+            media: number[],
+            assets: number[],
+            folders: number[],
+            workspaceId: number,
+            name: string,
+          ): void;
+        }
+      ).executeMoveToWorkspace([1, 2], [3], [], 88, 'Other');
+
+      // The service must drop what left too, or its offset and cached list go
+      // stale: the moved row would come back with the next page. The row that
+      // stayed (3) is not removed.
+      expect(removeLoadedItems).toHaveBeenCalledOnceWith([
+        {id: 1, type: 'media_item'},
+        jasmine.objectContaining({id: 2, type: 'media_item'}),
+      ]);
+      // Moved (1) and vanished (2) rows leave; the one that stayed is still
+      // there and still selected so the user can retry or move it elsewhere.
+      expect(component.images.map(i => `${i.itemType}:${i.id}`)).toEqual([
+        'source_asset:3',
+        'media_item:4',
+      ]);
+      expect(Array.from(component.selectedItems)).toEqual(['source_asset:3']);
+      expect(snackBar.open).toHaveBeenCalledWith(
+        '1 of 3 moved to "Other"; 2 not moved (1 no longer exists, 1 already in that workspace)',
+        'Close',
+        jasmine.anything(),
+      );
+    });
+  });
+
   describe('Drag and Drop moving', () => {
     it('should move items to a target folder on onItemDroppedOnFolder', () => {
       const targetFolder = {
@@ -480,7 +601,7 @@ describe('MediaGalleryComponent', () => {
     });
 
     it('should call galleryService.bulkMove when moving items across workspaces', () => {
-      spyOn(galleryService, 'bulkMove').and.returnValue(of({moved_count: 2}));
+      spyOn(galleryService, 'bulkMove').and.returnValue(of(bulkMoved(2)));
       spyOn(component, 'searchTerm');
       component.images = [
         {id: 1, itemType: 'media_item'} as any,
@@ -540,7 +661,7 @@ describe('MediaGalleryComponent', () => {
     });
 
     it('should call galleryService.bulkMove when moving folder across workspaces', () => {
-      spyOn(galleryService, 'bulkMove').and.returnValue(of({moved_count: 1}));
+      spyOn(galleryService, 'bulkMove').and.returnValue(of(bulkMoved(1)));
       spyOn(component, 'loadFolders');
       component.folders = [
         {id: 10, name: 'Folder 1', workspace_id: 1, parent_id: null} as any,
@@ -575,7 +696,7 @@ describe('MediaGalleryComponent', () => {
         component as any,
         'executeMoveToWorkspace',
       ).and.callThrough();
-      spyOn(galleryService, 'bulkMove').and.returnValue(of({moved_count: 1}));
+      spyOn(galleryService, 'bulkMove').and.returnValue(of(bulkMoved(1)));
 
       const folder = {
         id: 10,
@@ -894,7 +1015,7 @@ describe('MediaGalleryComponent', () => {
 
         spyOn(galleryService, 'bulkMove').and.returnValues(
           throwError(() => conflictErr),
-          of({moved_count: 1}),
+          of(bulkMoved(1)),
         );
 
         const mockDialogRef = {

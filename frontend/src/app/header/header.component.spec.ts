@@ -89,6 +89,37 @@ describe('HeaderComponent', () => {
     expect(component).toBeTruthy();
   });
 
+  describe('hidden features', () => {
+    beforeEach(() => {
+      // The nav is only rendered while hovered or pinned on desktop.
+      component.menuFixed = true;
+      fixture.detectChanges();
+    });
+
+    const navLabels = (): (string | null)[] =>
+      Array.from<HTMLElement>(
+        fixture.nativeElement.querySelectorAll('button[aria-label]'),
+      ).map(button => button.getAttribute('aria-label'));
+
+    it('should leave the Workbench and Workflows entries out while their backends are off', () => {
+      expect(navLabels()).not.toContain('Workbench');
+      expect(navLabels()).not.toContain('Workflows');
+      expect(navLabels()).toContain('Media Generation');
+    });
+
+    it('should show each entry once its feature is on', () => {
+      component.features = {workflows: true, agents: false, googleDrive: false};
+      fixture.detectChanges();
+      expect(navLabels()).toContain('Workflows');
+      expect(navLabels()).not.toContain('Workbench');
+
+      component.features = {workflows: false, agents: true, googleDrive: false};
+      fixture.detectChanges();
+      expect(navLabels()).toContain('Workbench');
+      expect(navLabels()).not.toContain('Workflows');
+    });
+  });
+
   describe('isGalleryActive', () => {
     it('should return true when router.isActive(/gallery, false) is true', () => {
       routerSpy.isActive.and.returnValue(true);

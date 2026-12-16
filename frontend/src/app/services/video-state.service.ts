@@ -18,11 +18,13 @@ import {Injectable} from '@angular/core';
 import {BehaviorSubject, Observable} from 'rxjs';
 
 import {ReferenceImage, ReferenceVideo} from '../common/models/search.model';
-import {MODEL_CONFIGS} from '../common/config/model-config';
+import {DEFAULT_OUTPUTS, MODEL_CONFIGS} from '../common/config/model-config';
 
 const STORAGE_KEY = 'video_state';
 
-interface VideoState {
+// Exported so the feed's prompt bar can type the state it shares with the
+// video page.
+export interface VideoState {
   prompt: string;
   aspectRatio: string;
   resolution: '1K' | '2K' | '4K';
@@ -41,10 +43,14 @@ interface VideoState {
   referenceImages: ReferenceImage[];
   referenceImagesType: 'ASSET' | 'STYLE';
   referenceVideos: ReferenceVideo[];
+  // The one-time move off Omni 1.1 has run, or was never needed (a new user,
+  // or a saved state on another model). A later pick of 1.1 survives reloads.
+  omniDefaultMigrated?: boolean;
 }
 
 export const DEFAULT_OMNI_MODEL = 'gemini-omni-1.2-flash';
 export const DEFAULT_VIDEO_MODEL = DEFAULT_OMNI_MODEL;
+const OMNI_1_1_MODEL = 'gemini-omni-1.1-flash-preview';
 
 @Injectable({
   providedIn: 'root',
@@ -60,10 +66,11 @@ export class VideoStateService {
       aspectRatio: '16:9',
       resolution: '1K',
       model: DEFAULT_OMNI_MODEL,
+      omniDefaultMigrated: true,
       style: null,
       colorAndTone: null,
       lighting: null,
-      numberOfMedia: 1,
+      numberOfMedia: DEFAULT_OUTPUTS,
       durationSeconds: 8,
       composition: null,
       generateAudio: true,
@@ -86,15 +93,21 @@ export class VideoStateService {
             const cleanedParsed = {...parsed};
             delete cleanedParsed.referenceVideo;
             delete cleanedParsed.referenceAudio;
+            const needsMigration = parsed.omniDefaultMigrated !== true;
+            if (needsMigration && cleanedParsed.model === OMNI_1_1_MODEL) {
+              cleanedParsed.model = DEFAULT_OMNI_MODEL;
+            }
 
             savedState = this.normalizeState({
               ...this.initialState,
               ...cleanedParsed,
+              omniDefaultMigrated: true,
               referenceVideos: [],
               referenceImages: [],
             });
 
             if (
+              needsMigration ||
               parsed.model !== savedState.model ||
               parsed.numberOfMedia !== savedState.numberOfMedia ||
               parsed.style !== savedState.style ||

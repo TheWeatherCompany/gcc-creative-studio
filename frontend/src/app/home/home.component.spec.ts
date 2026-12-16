@@ -24,6 +24,7 @@ import {FormsModule} from '@angular/forms';
 import {By} from '@angular/platform-browser';
 
 import {HomeComponent} from './home.component';
+import {GalleryService} from '../gallery/gallery.service';
 import {SearchService} from '../services/search/search.service';
 import {ImageStateService} from '../services/image-state.service';
 import {WorkspaceStateService} from '../services/workspace/workspace-state.service';
@@ -59,7 +60,7 @@ describe('HomeComponent', () => {
   let mockMatDialog: jasmine.SpyObj<MatDialog>;
   let mockMatSnackBar: jasmine.SpyObj<MatSnackBar>;
   let mockNotificationService: jasmine.SpyObj<NotificationService>;
-  let activeImageJobSubject: BehaviorSubject<MediaItem | null>;
+  let activeImageJobSubject: BehaviorSubject<MediaItem[]>;
   let activeWorkspaceIdSubject: BehaviorSubject<number | null>;
   let brandCacheClearedSubject: Subject<void>;
 
@@ -68,6 +69,7 @@ describe('HomeComponent', () => {
     negativePrompt: '',
     aspectRatio: '1:1',
     model: 'gemini-nano-banana-3',
+    temperature: null,
     lighting: null,
     watermark: false,
     googleSearch: false,
@@ -90,14 +92,19 @@ describe('HomeComponent', () => {
   };
 
   beforeEach(async () => {
-    activeImageJobSubject = new BehaviorSubject<MediaItem | null>(null);
+    activeImageJobSubject = new BehaviorSubject<MediaItem[]>([]);
     activeWorkspaceIdSubject = new BehaviorSubject<number | null>(1);
     brandCacheClearedSubject = new Subject<void>();
     mockSearchService = jasmine.createSpyObj(
       'SearchService',
-      ['startImagenGeneration', 'getRandomPrompt'],
+      [
+        'startImagenGeneration',
+        'getRandomPrompt',
+        'restoreActiveImageJobs',
+        'removeImageJob',
+      ],
       {
-        activeImageJob$: activeImageJobSubject.asObservable(),
+        activeImageJobs$: activeImageJobSubject.asObservable(),
         imagePrompt: '',
       },
     );
@@ -233,13 +240,14 @@ describe('HomeComponent', () => {
       outputFormat: 'AUTO' as const,
       thinkingLevel: null,
       ultraHighReferenceDetail: false,
+      temperature: undefined,
     };
     expect(component.searchRequest).toEqual(defaultSearchRequest);
   });
 
   it('should initialize with default UI state', () => {
     expect(component.isLoading).toBeFalse();
-    expect(component.isImageGenerating).toBeFalse();
+    expect(component.isSubmittingImage).toBeFalse();
     expect(component.currentMode).toBe('Text to Image');
   });
 
@@ -544,7 +552,8 @@ describe('HomeComponent', () => {
     );
     component.searchTerm();
     expect(mockSearchService.startImagenGeneration).toHaveBeenCalled();
-    expect(component.isImageGenerating).toBeTrue();
+    // The submit settled; the generation itself is tracked as a card.
+    expect(component.isSubmittingImage).toBeFalse();
   });
 
   it('should show snackbar if prompt is empty on searchTerm', () => {
@@ -685,13 +694,58 @@ describe('HomeComponent', () => {
       m => m.value === 'gemini-2.5-flash-image',
     )!;
 
+    // Nano Banana 3 is the default today, but the fork can fall back to
+    // Nano Banana 2 (fallback/nb2-default); the controls must follow the
+    // selected model, not the default.
+    describe('when Nano Banana 3 is not the default model', () => {
+      const nb2 = MODEL_CONFIGS.find(
+        m => m.value === 'gemini-3.1-flash-image',
+      )!;
+      const hasControl = (id: string) =>
+        !!fixture.debugElement.query(By.css(`[data-testid="${id}"]`));
+
+      beforeEach(() => {
+        fixture.destroy();
+        (
+          Object.getOwnPropertyDescriptor(mockImageStateService, 'state$')!
+            .get as jasmine.Spy
+        ).and.returnValue(of({...initialState, model: nb2.value}));
+        fixture = TestBed.createComponent(HomeComponent);
+        component = fixture.componentInstance;
+        fixture.detectChanges();
+      });
+
+      it('starts on the default model without the NB3 controls', () => {
+        expect(component.isNanoBanana3Selected).toBeFalse();
+        expect(hasControl('nb3-grounding-control')).toBeFalse();
+        expect(hasControl('nb3-output-format-control')).toBeFalse();
+        expect(hasControl('google-search-control')).toBeTrue();
+      });
+
+      it('shows the NB3 controls once Nano Banana 3 is picked, and drops them again on the way back', () => {
+        component.selectModel(nb3);
+        fixture.detectChanges();
+        expect(component.isNanoBanana3Selected).toBeTrue();
+        expect(hasControl('nb3-grounding-control')).toBeTrue();
+        expect(hasControl('nb3-output-format-control')).toBeTrue();
+        expect(hasControl('google-search-control')).toBeFalse();
+
+        component.selectModel(nb2);
+        fixture.detectChanges();
+        expect(hasControl('nb3-grounding-control')).toBeFalse();
+        expect(hasControl('google-search-control')).toBeTrue();
+      });
+    });
+
     it('renders standalone Google Search on non-NB3 models, grouped Grounding on NB3, and hides both on legacy Nano Banana', () => {
       const stripEl = () =>
         fixture.debugElement.query(
           By.css('[data-testid="home-control-options"]'),
         ).nativeElement as HTMLElement;
 
-      // Default model (NB3) groups Google Search, Image Search, and URL Context into Grounding
+      // NB3 groups Google Search, Image Search, and URL Context into Grounding
+      component.selectModel(nb3);
+      fixture.detectChanges();
       expect(stripEl().children.length).toBe(6);
       expect(
         fixture.debugElement.query(
@@ -1069,7 +1123,7 @@ describe('HomeComponent', () => {
       expect('externalUrl' in payload).toBeFalse();
     });
 
-    it('renders all N aggregated batchItems results from activeImageJob$ and maps per-item actions cleanly', () => {
+    it('opens all N aggregated batchItems results from a job card and maps per-item actions cleanly', () => {
       const batchJob: MediaItem = {
         id: 101,
         status: JobStatus.COMPLETED,
@@ -1109,10 +1163,11 @@ describe('HomeComponent', () => {
         ],
       };
 
-      activeImageJobSubject.next(batchJob);
+      activeImageJobSubject.next([batchJob]);
+      component.openJob(batchJob);
       fixture.detectChanges();
 
-      expect(component.isImageGenerating).toBeFalse();
+      expect(component.isSubmittingImage).toBeFalse();
       expect(component.imagenDocuments?.presignedUrls?.length).toBe(3);
       expect(component.imagenDocuments?.gcsUris?.length).toBe(3);
 
@@ -1140,6 +1195,47 @@ describe('HomeComponent', () => {
         mediaIndex: 0,
         role: 'start_frame',
       });
+    });
+
+    it('keeps every take of a batch card, so delete and edit reach the right rows', () => {
+      const take = (id: number) => ({
+        id,
+        status: JobStatus.COMPLETED,
+        presignedUrls: [`https://cdn.example.com/${id}.png`],
+        gcsUris: [`gs://bucket/${id}.png`],
+      });
+      const batchJob: MediaItem = {
+        id: 301,
+        status: JobStatus.COMPLETED,
+        model: NANO_BANANA_3_MODEL_ID,
+        mimeType: 'image/png',
+        workspaceId: 1,
+        presignedUrls: [301, 302, 303, 304].map(
+          id => `https://cdn.example.com/${id}.png`,
+        ),
+        gcsUris: [301, 302, 303, 304].map(id => `gs://bucket/${id}.png`),
+        batchId: 'batch-4',
+        batchItems: [301, 302, 303, 304].map(take),
+      };
+      // The card the user sees is what the page maps the tracked job to.
+      let card: MediaItem | undefined;
+      component.activeImageJobs$.subscribe(jobs => (card = jobs[0]));
+      activeImageJobSubject.next([batchJob]);
+
+      component.openJob(card!);
+
+      component.editResultImage(2);
+      expect(component.parentMediaItemId).toBe(303);
+
+      const gallery = TestBed.inject(GalleryService);
+      const bulkDelete = spyOn(gallery, 'bulkDelete').and.returnValue(
+        of({deleted_count: 4}),
+      );
+      spyOn(window, 'confirm').and.returnValue(true);
+      component.deleteGeneratedMedia();
+      expect(bulkDelete.calls.mostRecent().args[0]).toEqual(
+        [301, 302, 303, 304].map(id => ({id, type: 'media_item'})),
+      );
     });
 
     it('displays completed batch results and stops loading on STOPPED/FAILED', () => {
@@ -1178,41 +1274,26 @@ describe('HomeComponent', () => {
         ],
       };
 
-      activeImageJobSubject.next(partialBatchJob);
+      activeImageJobSubject.next([partialBatchJob]);
+      component.openJob(partialBatchJob);
       fixture.detectChanges();
 
-      expect(component.isImageGenerating).toBeFalse();
+      expect(component.isSubmittingImage).toBeFalse();
       expect(component.imagenDocuments?.presignedUrls?.length).toBe(2);
 
-      // STOPPED batch terminates loading cleanly (no hang)
-      activeImageJobSubject.next({
-        id: 301,
-        status: JobStatus.PROCESSING,
-        gcsUris: [],
-        presignedUrls: [],
-      });
-      expect(component.isImageGenerating).toBeTrue();
-
-      activeImageJobSubject.next({
-        id: 301,
-        status: JobStatus.STOPPED,
-        gcsUris: [],
-        presignedUrls: [],
-      });
-      fixture.detectChanges();
-      expect(component.isImageGenerating).toBeFalse();
-
-      // Total failure stops loading cleanly without rendering an overlapping top banner
-      activeImageJobSubject.next({
+      // A failed or stopped job never opens in the lightbox.
+      component.backToResults();
+      const failedJob = {
         id: 302,
         status: JobStatus.FAILED,
         gcsUris: [],
         presignedUrls: [],
         errorMessage: 'Backend quota exceeded',
-      });
+      } as MediaItem;
+      activeImageJobSubject.next([failedJob]);
+      component.openJob(failedJob);
       fixture.detectChanges();
-      expect(component.isImageGenerating).toBeFalse();
-      expect(component.showDefaultDocuments).toBeTrue();
+      expect(component.imagenDocuments).toBeNull();
     });
 
     it('exposes valid thinkingLevelOptions and sanitizes unknown thinkingLevel values to null', () => {

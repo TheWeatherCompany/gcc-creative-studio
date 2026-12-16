@@ -66,6 +66,11 @@ export type ImagenRequest = {
   imageSearch?: boolean;
   urlContext?: boolean;
   ultraHighReferenceDetail?: boolean;
+  /**
+   * Sampling temperature for Gemini image models. Undefined means the
+   * model's own default. Imagen and Gemini Omni do not accept it.
+   */
+  temperature?: number;
 };
 
 export type SourceMediaItemLink = {
@@ -170,6 +175,7 @@ export interface GallerySearchDto {
   tags?: string[];
   folderId?: number;
   isRoot?: boolean;
+  favoritesOnly?: boolean;
 }
 
 export interface GalleryFiltersState {
@@ -181,6 +187,7 @@ export interface GalleryFiltersState {
   itemType: string;
   tags: string[];
   onlyMyMedia: boolean;
+  favoritesOnly: boolean;
 }
 
 export interface ReferenceVideo {

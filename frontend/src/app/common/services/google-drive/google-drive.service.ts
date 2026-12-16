@@ -21,6 +21,13 @@ import {Observable, from, forkJoin, of} from 'rxjs';
 import {catchError, finalize, map, switchMap} from 'rxjs/operators';
 import {environment} from '../../../../environments/environment';
 
+// Google Drive ships hidden and our environments carry no Google client id, so
+// the key is read loosely: it types when an environment defines it, and the
+// service reports it unconfigured when not.
+function clientIdFromEnvironment(): string | undefined {
+  return (environment as {GOOGLE_CLIENT_ID?: string}).GOOGLE_CLIENT_ID;
+}
+
 declare const google: any;
 declare const gapi: any;
 
@@ -93,7 +100,7 @@ export class GoogleDriveService {
         return;
       }
 
-      const client_id = environment.GOOGLE_CLIENT_ID;
+      const client_id = clientIdFromEnvironment();
       if (!client_id) {
         reject(new Error('GOOGLE_CLIENT_ID is not configured in environment.'));
         return;
@@ -178,7 +185,7 @@ export class GoogleDriveService {
           builder.setDeveloperKey((environment as any).PICKER_API_KEY);
         }
 
-        const appId = environment.GOOGLE_CLIENT_ID?.split('-')[0];
+        const appId = clientIdFromEnvironment()?.split('-')[0];
         if (appId) {
           builder.setAppId(appId);
         }

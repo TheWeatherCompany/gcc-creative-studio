@@ -48,6 +48,11 @@ export class WorkspaceStateService {
   public readonly workspaces$: Observable<Workspace[]> =
     this.workspacesSubject.asObservable();
 
+  // The id is null both while the workspace list is loading and after it
+  // failed or came back empty. This tells the two apart: it turns true on the
+  // first explicit choice, including a choice of none.
+  private settled = false;
+
   private boundUserKey: string | null = null;
   private lastRawStorageUser: string | null = null;
 
@@ -119,6 +124,7 @@ export class WorkspaceStateService {
     }
     this.clearSessionWorkspace(this.boundUserKey);
     this.boundUserKey = nextKey;
+    this.settled = false;
     this.activeWorkspaceId.set(null);
     this.activeWorkspaceIdSubject.next(null);
     this.workspaces.set([]);
@@ -225,11 +231,25 @@ export class WorkspaceStateService {
     this.workspacesSubject.next(list);
   }
 
-  setActiveWorkspaceId(workspaceId: number | null): void {
+  hasSettled(): boolean {
+    return this.settled;
+  }
+
+  /**
+   * `persist: false` settles on the id for this page only, leaving the saved
+   * choice alone: for a null that means "could not load", not "no workspace".
+   */
+  setActiveWorkspaceId(
+    workspaceId: number | null,
+    options?: {persist?: boolean},
+  ): void {
     this.reconcileStorageUser();
+    this.settled = true;
     this.activeWorkspaceId.set(workspaceId);
     this.activeWorkspaceIdSubject.next(workspaceId);
-    this.persistActiveWorkspaceId(workspaceId);
+    if (options?.persist !== false) {
+      this.persistActiveWorkspaceId(workspaceId);
+    }
   }
 
   getActiveWorkspaceId(): number | null {

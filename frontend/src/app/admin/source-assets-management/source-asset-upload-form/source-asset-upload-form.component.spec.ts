@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import {ApplicationRef, Injector} from '@angular/core';
+import {ApplicationRef} from '@angular/core';
 import {ComponentFixture, TestBed} from '@angular/core/testing';
 import {ReactiveFormsModule, FormsModule} from '@angular/forms';
 import {
@@ -33,7 +33,7 @@ import {provideHttpClient} from '@angular/common/http';
 import {provideHttpClientTesting} from '@angular/common/http/testing';
 import {SourceAssetUploadFormComponent} from './source-asset-upload-form.component';
 import {SourceAssetsService} from '../source-assets.service';
-import {setAppInjector} from '../../../app-injector';
+import {useTestBedAppInjector} from '../../../testing/app-injector.testing';
 import {NotificationService} from '../../../common/services/notification.service';
 import {FileDropDirective} from '../../../common/upload/file-drop.directive';
 import {FilePasteDirective} from '../../../common/upload/file-paste.directive';
@@ -80,7 +80,7 @@ describe('SourceAssetUploadFormComponent', () => {
       ],
     }).compileComponents();
 
-    setAppInjector(TestBed.inject(Injector));
+    useTestBedAppInjector();
     fixture = TestBed.createComponent(SourceAssetUploadFormComponent);
     component = fixture.componentInstance;
     fixture.detectChanges();

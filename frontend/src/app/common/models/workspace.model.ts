@@ -30,4 +30,6 @@ export interface Workspace {
   members: WorkspaceMember[];
   memberIds: string[];
   currentUserRole?: WorkspaceRole | null;
+  /** ISO timestamp; the list endpoint returns it, older stubs may not. */
+  createdAt?: string;
 }

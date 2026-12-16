@@ -15,15 +15,20 @@
  */
 
 import {OverlayContainer} from '@angular/cdk/overlay';
-import {PLATFORM_ID} from '@angular/core';
+import {PLATFORM_ID, CUSTOM_ELEMENTS_SCHEMA} from '@angular/core';
 import {
   ComponentFixture,
   fakeAsync,
   flush,
   TestBed,
 } from '@angular/core/testing';
-import {MatDialog, MatDialogRef} from '@angular/material/dialog';
-import {MatMenuModule, MatMenuTrigger} from '@angular/material/menu';
+import {
+  MatDialog,
+  MatDialogRef,
+  MatDialogModule,
+} from '@angular/material/dialog';
+import {MatMenuModule} from '@angular/material/menu';
+import {WorkspacePickerDialogData} from '../workspace-picker-dialog/workspace-picker-dialog.component';
 import {MatDividerModule} from '@angular/material/divider';
 import {MatIconModule} from '@angular/material/icon';
 import {
@@ -31,12 +36,15 @@ import {
   HttpTestingController,
 } from '@angular/common/http/testing';
 import {environment} from '../../../../environments/environment';
-import {MatSnackBar} from '@angular/material/snack-bar';
+import {MatSnackBar, MatSnackBarModule} from '@angular/material/snack-bar';
 import {MatTooltipModule} from '@angular/material/tooltip';
-import {By} from '@angular/platform-browser';
 import {NoopAnimationsModule} from '@angular/platform-browser/animations';
-import {ActivatedRoute, convertToParamMap} from '@angular/router';
-import {of} from 'rxjs';
+import {
+  ActivatedRoute,
+  convertToParamMap,
+  provideRouter,
+} from '@angular/router';
+import {of, BehaviorSubject, Subject, throwError} from 'rxjs';
 import {BrandGuidelineModel} from '../../models/brand-guideline.model';
 import {JobStatus} from '../../models/media-item.model';
 import {UserModel, UserRolesEnum} from '../../models/user.model';
@@ -49,7 +57,9 @@ import {WorkspaceStateService} from '../../../services/workspace/workspace-state
 import {WorkspaceService} from '../../../services/workspace/workspace.service';
 import {useTestBedAppInjector} from '../../../testing/app-injector.testing';
 import {WorkspaceSwitcherComponent} from './workspace-switcher.component';
-
+import {CommonModule} from '@angular/common';
+import {MatProgressSpinnerModule} from '@angular/material/progress-spinner';
+import {AuthService} from '../../services/auth.service';
 describe('WorkspaceSwitcherComponent', () => {
   const SESSION_KEY_PREFIX = 'cs_active_workspace_id';
   const SESSION_KEY = `${SESSION_KEY_PREFIX}:10`;
@@ -181,6 +191,7 @@ describe('WorkspaceSwitcherComponent', () => {
       providers: [
         WorkspaceStateService,
         {provide: WorkspaceService, useValue: workspaceServiceSpy},
+        {provide: AuthService, useValue: {sessionReady$: of(true)}},
         {provide: BrandGuidelineService, useValue: brandGuidelineServiceSpy},
         {
           provide: UserService,
@@ -352,7 +363,7 @@ describe('WorkspaceSwitcherComponent', () => {
     expect(component.activeWorkspace?.name).toBe('Brand Launch');
   });
 
-  it('hides Invite Users from menu DOM unless canInvite is true and blocks handler bypasses', async () => {
+  it('offers Invite in the picker only when canInvite is true and blocks handler bypasses', async () => {
     await setup({
       workspaces: [
         publicWs,
@@ -364,30 +375,23 @@ describe('WorkspaceSwitcherComponent', () => {
     });
     fixture.detectChanges();
 
-    const getMenuLabels = async (): Promise<string[]> => {
-      fixture.detectChanges();
-      const trigger = fixture.debugElement
-        .query(By.directive(MatMenuTrigger))
-        .injector.get(MatMenuTrigger);
-      trigger.openMenu();
-      fixture.detectChanges();
-      await fixture.whenStable();
-      const labels = Array.from(
-        overlayContainer
-          .getContainerElement()
-          .querySelectorAll('button[mat-menu-item]'),
-      ).map(el => el.textContent ?? '');
-      trigger.closeMenu();
-      fixture.detectChanges();
-      await fixture.whenStable();
-      return labels;
+    // The picker dialog receives the permission flags; it renders Invite only
+    // when canInvite is true.
+    const pickerData = (): WorkspacePickerDialogData => {
+      dialogSpy.open.calls.reset();
+      dialogSpy.open.and.returnValue({
+        afterClosed: () => of(undefined),
+      } as MatDialogRef<unknown>);
+      component.openWorkspacePicker();
+      return dialogSpy.open.calls.mostRecent().args[1]
+        ?.data as WorkspacePickerDialogData;
     };
 
     for (const workspaceId of [privateViewerWs.id, privateEditorWs.id]) {
       component.setActiveWorkspace(workspaceId);
-      const labels = await getMenuLabels();
-      expect(labels.some(text => text.includes('Invite Users'))).toBeFalse();
-      expect(labels.some(text => text.includes('Brand Guidelines'))).toBeTrue();
+      const data = pickerData();
+      expect(data.canInvite).toBeFalse();
+      expect(data.canAccessBrandGuidelines).toBeTrue();
 
       dialogSpy.open.calls.reset();
       component.openInviteDialog(new MouseEvent('click'));
@@ -395,8 +399,8 @@ describe('WorkspaceSwitcherComponent', () => {
     }
 
     component.setActiveWorkspace(privateAdminWs.id);
-    const adminLabels = await getMenuLabels();
-    expect(adminLabels.some(text => text.includes('Invite Users'))).toBeTrue();
+    expect(pickerData().canInvite).toBeTrue();
+    dialogSpy.open.calls.reset();
 
     dialogSpy.open.and.returnValue({
       afterClosed: () => of(null),
@@ -511,6 +515,7 @@ describe('WorkspaceSwitcherComponent', () => {
         WorkspaceStateService,
         BrandGuidelineService,
         {provide: WorkspaceService, useValue: wsSvc},
+        {provide: AuthService, useValue: {sessionReady$: of(true)}},
         {provide: UserService, useValue: {getUserDetails: () => activeUser}},
         {
           provide: ActivatedRoute,
@@ -575,3 +580,176 @@ describe('WorkspaceSwitcherComponent', () => {
     httpMock.verify();
   });
 });
+
+describe('WorkspaceSwitcherComponent session readiness gate', () => {
+  let component: WorkspaceSwitcherComponent;
+  let fixture: ComponentFixture<WorkspaceSwitcherComponent>;
+
+  /** Not a BehaviorSubject and not `of(...)`: nothing is ready at ngOnInit. */
+  let sessionReady$: Subject<boolean>;
+  let getWorkspaces: jasmine.Spy;
+
+  const publicWorkspace: Workspace = {
+    id: 1,
+    name: 'Google',
+    ownerId: '1',
+    scope: WorkspaceScope.PUBLIC,
+    members: [],
+    memberIds: [],
+  };
+
+  beforeEach(async () => {
+    sessionReady$ = new Subject<boolean>();
+    getWorkspaces = jasmine
+      .createSpy('getWorkspaces')
+      .and.returnValue(of([publicWorkspace]));
+
+    await TestBed.configureTestingModule({
+      declarations: [WorkspaceSwitcherComponent],
+      imports: [
+        CommonModule,
+        NoopAnimationsModule,
+        MatDialogModule,
+        MatDividerModule,
+        MatIconModule,
+        MatMenuModule,
+        MatProgressSpinnerModule,
+        MatSnackBarModule,
+        MatTooltipModule,
+      ],
+      providers: [
+        provideRouter([]),
+        {
+          provide: AuthService,
+          useValue: {sessionReady$: sessionReady$.asObservable()},
+        },
+        {
+          provide: WorkspaceService,
+          useValue: {
+            getWorkspaces,
+            createWorkspace: jasmine.createSpy('createWorkspace'),
+            inviteUser: jasmine.createSpy('inviteUser'),
+          },
+        },
+        {
+          provide: WorkspaceStateService,
+          useValue: {
+            activeWorkspaceId$: new BehaviorSubject<number | null>(null),
+            workspaces$: of([]),
+            syncUser: jasmine.createSpy('syncUser'),
+            setWorkspaces: jasmine.createSpy('setWorkspaces'),
+            readStoredWorkspaceId: () => null,
+            setActiveWorkspaceId: jasmine.createSpy('setActiveWorkspaceId'),
+            getActiveWorkspaceId: () => null,
+          },
+        },
+        {
+          provide: BrandGuidelineService,
+          useValue: {
+            activeBrandGuidelineJob$: of(null),
+            clearActiveJob: jasmine.createSpy('clearActiveJob'),
+            clearCache: jasmine.createSpy('clearCache'),
+            syncUser: jasmine.createSpy('syncUser'),
+            getBrandGuidelineForWorkspace: jasmine
+              .createSpy('getBrandGuidelineForWorkspace')
+              .and.returnValue(of(null)),
+          },
+        },
+        {
+          provide: UserService,
+          useValue: {
+            getUserDetails: () => ({
+              id: '1',
+              name: 'Test User',
+              email: 'test@example.com',
+              roles: [],
+            }),
+          },
+        },
+      ],
+      schemas: [CUSTOM_ELEMENTS_SCHEMA],
+    }).compileComponents();
+
+    fixture = TestBed.createComponent(WorkspaceSwitcherComponent);
+    component = fixture.componentInstance;
+    // Clear any workspace preference a sibling spec left behind, so
+    // initializeActiveWorkspace takes a deterministic path.
+    localStorage.removeItem('activeWorkspaceId');
+  });
+
+  // A successful load writes the chosen workspace back to localStorage, and
+  // Karma shares one browser context across every spec file. Clean up after
+  // the fact too, so nothing downstream inherits this spec's preference.
+  afterEach(() => {
+    localStorage.removeItem('activeWorkspaceId');
+  });
+
+  it('does not fetch workspaces before the session is ready', () => {
+    fixture.detectChanges(); // runs ngOnInit
+
+    expect(getWorkspaces).not.toHaveBeenCalled();
+  });
+
+  it('does not fetch workspaces while the session reports not ready', () => {
+    fixture.detectChanges();
+
+    sessionReady$.next(false);
+
+    expect(getWorkspaces).not.toHaveBeenCalled();
+  });
+
+  it('fetches workspaces exactly once when the session becomes ready', () => {
+    fixture.detectChanges();
+    expect(getWorkspaces).not.toHaveBeenCalled();
+
+    sessionReady$.next(true);
+
+    expect(getWorkspaces).toHaveBeenCalledTimes(1);
+    expect(component.workspaces).toEqual([publicWorkspace]);
+  });
+
+  // `take(1)` matters: sessionReady$ flips back to false on logout and to true
+  // again on the next login, and a re-fetch per emission would hammer the API
+  // from a component that is only ever built once.
+  it('does not re-fetch on later session-ready emissions', () => {
+    fixture.detectChanges();
+
+    sessionReady$.next(true);
+    sessionReady$.next(true);
+    sessionReady$.next(false);
+    sessionReady$.next(true);
+
+    expect(getWorkspaces).toHaveBeenCalledTimes(1);
+  });
+
+  // The gallery waits for the active workspace. If the list fails to load or
+  // is empty, the switcher must still settle on none, or the gallery stays
+  // blank with neither a spinner nor "No media items found".
+  it('settles on no workspace when the list fails to load', () => {
+    getWorkspaces.and.returnValue(throwError(() => ({status: 500})));
+    fixture.detectChanges();
+    sessionReady$.next(true);
+
+    // Settled for this page, but the saved workspace stays for the next load.
+    expect(
+      TestBed.inject(WorkspaceStateService).setActiveWorkspaceId,
+    ).toHaveBeenCalledOnceWith(null, {persist: false});
+  });
+
+  it('settles on no workspace when the list is empty', () => {
+    getWorkspaces.and.returnValue(of([]));
+    fixture.detectChanges();
+    sessionReady$.next(true);
+
+    expect(
+      TestBed.inject(WorkspaceStateService).setActiveWorkspaceId,
+    ).toHaveBeenCalledOnceWith(null);
+  });
+});
+
+/**
+ * Which workspace wins once the list arrives. The session gate above delays
+ * that moment, so something else (a folder deep link switching to the
+ * folder's own workspace) may already have set the active workspace; a stale
+ * localStorage value must not override it.
+ */

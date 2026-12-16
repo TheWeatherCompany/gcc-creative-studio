@@ -31,7 +31,7 @@ import {StepInput} from '../../step.model';
 import {StepInputFieldComponent} from './step-input-field.component';
 
 /** Records the bindings the field passes to the folder control. */
-@Component({selector: 'app-step-folder-input', template: ''})
+@Component({selector: 'app-step-folder-input', template: '', standalone: false})
 class StepFolderInputStubComponent {
   @Input() control: FormControl<FolderControlValue> | null = null;
   @Input() inputName = '';

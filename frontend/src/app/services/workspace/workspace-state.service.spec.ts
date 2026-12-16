@@ -196,6 +196,21 @@ describe('WorkspaceStateService', () => {
     expect(service.readStoredWorkspaceId()).toBeNull();
   });
 
+  it('settles on no workspace without forgetting the saved one when asked not to persist', () => {
+    service.syncUser({id: 1, email: 'user1@example.com'});
+    service.setActiveWorkspaceId(40);
+
+    service.setActiveWorkspaceId(null, {persist: false});
+
+    expect(service.getActiveWorkspaceId()).toBeNull();
+    expect(service.hasSettled()).toBeTrue();
+    expect(service.readStoredWorkspaceId()).toBe(40);
+
+    // A plain null still forgets it.
+    service.setActiveWorkspaceId(null);
+    expect(service.readStoredWorkspaceId()).toBeNull();
+  });
+
   it('automatically resets active workspace when localStorage USER_DETAILS clears or changes account', () => {
     localStorage.setItem(
       'USER_DETAILS',

@@ -18,6 +18,7 @@ import {Injectable} from '@angular/core';
 import {BehaviorSubject, Observable} from 'rxjs';
 import {
   DEFAULT_IMAGE_MODEL_ID,
+  DEFAULT_OUTPUTS,
   MODEL_CONFIGS,
   normalizeImageModelId,
   ResolutionTier,
@@ -126,6 +127,8 @@ export interface ImageState {
   composition: string | null;
   useBrandGuidelines: boolean;
   enhancePrompt: boolean;
+  /** null means "use the model's default" rather than a chosen value. */
+  temperature: number | null;
   mode: string;
   referenceVideo: ReferenceVideo | null;
   externalUrl: string | null;
@@ -157,10 +160,11 @@ export class ImageStateService {
       resolution: '1K',
       style: null,
       colorAndTone: null,
-      numberOfMedia: 1,
+      numberOfMedia: DEFAULT_OUTPUTS,
       composition: null,
       useBrandGuidelines: false,
       enhancePrompt: false,
+      temperature: null,
       mode: 'Text to Image',
       referenceVideo: null,
       externalUrl: null,
