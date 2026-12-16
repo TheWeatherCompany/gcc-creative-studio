@@ -32,7 +32,11 @@ import {MatSnackBar} from '@angular/material/snack-bar';
 import {DomSanitizer, SafeResourceUrl} from '@angular/platform-browser';
 import {NavigationExtras, Router} from '@angular/router';
 import {isPlatformBrowser} from '@angular/common';
-import {finalize, Observable, Subscription} from 'rxjs';
+import {finalize, map, Observable, Subscription} from 'rxjs';
+import {
+  PendingUploads,
+  uploadReferenceFiles,
+} from '../common/components/flow-prompt-box/prompt-box-uploads';
 import {AssetTypeEnum} from '../admin/source-assets-management/source-asset.model';
 import {ImageCropperDialogComponent} from '../common/components/image-cropper-dialog/image-cropper-dialog.component';
 import {
@@ -93,7 +97,12 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
   // --- Component State ---
   imagenDocuments: MediaItem | null = null;
   isLoading = false;
-  isImageGenerating = false;
+  /** True only while the generation request itself is in flight. */
+  isSubmittingImage = false;
+  /** Reference uploads from a drop or paste; Generate waits for them. */
+  private uploads = new PendingUploads();
+  activeImageJobs$: Observable<MediaItem[]>;
+  public readonly JobStatus = JobStatus; // Expose enum to the template
   templateParams: GenerationParameters | undefined;
   showDefaultDocuments = false;
   referenceImages: ReferenceImage[] = [];
@@ -111,7 +120,7 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
   @HostListener('window:keydown.control.enter', ['$event'])
   handleCtrlEnter(event: Event) {
     const keyboardEvent = event as KeyboardEvent;
-    if (!this.isLoading) {
+    if (!this.isLoading && !this.isSubmittingImage) {
       keyboardEvent.preventDefault();
       this.searchTerm();
     }
@@ -475,25 +484,15 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
 
     this.activeWorkspaceId$ = this.workspaceStateService.activeWorkspaceId$;
 
-    // Subscribe to the active image job to update the UI
-    this.subscriptions.add(
-      this.service.activeImageJob$.subscribe(job => {
-        if (job) {
-          this.processSearchResults(job);
-          if (
-            job.status === JobStatus.COMPLETED ||
-            job.status === JobStatus.FAILED ||
-            job.status === JobStatus.STOPPED
-          ) {
-            this.isImageGenerating = false;
-          } else {
-            this.isImageGenerating = true;
-          }
-        } else {
-          this.isImageGenerating = false;
-        }
-      }),
+    this.activeImageJobs$ = this.service.activeImageJobs$.pipe(
+      map(jobs =>
+        jobs.map(
+          job =>
+            this.galleryService.mapUnifiedItem(job) as unknown as MediaItem,
+        ),
+      ),
     );
+    this.restoreInFlightGenerations();
   }
 
   ngAfterViewInit(): void {
@@ -586,6 +585,7 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
         this.clearLegacyPromptModifiers();
         this.searchRequest.googleSearch = state.googleSearch;
         this.searchRequest.numberOfMedia = state.numberOfMedia;
+        this.searchRequest.temperature = state.temperature ?? undefined;
         this.searchRequest.useBrandGuidelines = state.useBrandGuidelines;
         this.searchRequest.enhancePrompt = state.enhancePrompt;
         this.searchRequest.imageSearch = Boolean(state.imageSearch);
@@ -662,6 +662,7 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
       style: null,
       colorAndTone: null,
       numberOfMedia: effectiveNumberOfMedia,
+      temperature: this.searchRequest.temperature ?? null,
       composition: null,
       useBrandGuidelines: this.searchRequest.useBrandGuidelines,
       enhancePrompt: this.searchRequest.enhancePrompt || false,
@@ -809,6 +810,36 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
     window.open(url, '_blank');
   }
 
+  /**
+   * Rebuilds cards for generations that are still running server-side. Job
+   * state lives in memory in the service, so a reload (or a second tab) would
+   * otherwise show nothing while those jobs still count against the per-user
+   * cap.
+   */
+  private restoreInFlightGenerations(): void {
+    if (!isPlatformBrowser(this.platformId)) return;
+    this.service.restoreActiveImageJobs();
+  }
+
+  /** Opens a completed generation in the inline lightbox. */
+  openJob(job: MediaItem) {
+    if (job.status === JobStatus.COMPLETED) {
+      this.processSearchResults(job);
+    }
+  }
+
+  /** Removes a single job card (e.g. dismissing a failed generation). */
+  dismissJob(job: MediaItem) {
+    this.service.removeImageJob(job.id);
+    if (this.imagenDocuments?.id === job.id) {
+      this.imagenDocuments = null;
+    }
+  }
+
+  trackJobById(_index: number, job: MediaItem): number {
+    return job.id;
+  }
+
   private processSearchResults(searchResponse: MediaItem) {
     const batchItems = searchResponse.batchItems ?? [];
     const completedBatchItems = batchItems.filter(
@@ -903,6 +934,10 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
     }
 
     // Reset capability-gated params when switching to models that do not support them
+    // A temperature saved for another model would make the API reject this one.
+    if (!capabilities.supportsTemperature) {
+      this.searchRequest.temperature = undefined;
+    }
     if (!capabilities.supportsGoogleSearch) {
       this.searchRequest.googleSearch = false;
     }
@@ -977,6 +1012,11 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
     this.saveState();
   }
 
+  onTemperatureChanged(value: number | null): void {
+    this.searchRequest.temperature = value ?? undefined;
+    this.saveState();
+  }
+
   onOutputsChanged(count: number) {
     this.selectNumberOfImages(count);
   }
@@ -987,6 +1027,34 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
 
   onReferenceImageDrop(event: DragEvent) {
     this.onDrop(event);
+  }
+
+  /** Reference images dropped or pasted onto the prompt box. */
+  onReferenceFilesAdded(files: File[]) {
+    const uploadWorkspaceId =
+      this.workspaceStateService.personalWorkspaceId() ??
+      this.workspaceStateService.getActiveWorkspaceId();
+    uploadReferenceFiles(
+      files,
+      {
+        maxReferences: () =>
+          this.selectedGenerationModelObject?.capabilities.maxReferenceImages ??
+          10,
+        referenceCount: () => this.referenceImages.length,
+        takesReferences: () => this.currentMode === 'Ingredients to Image',
+        upload: file =>
+          this.uploads.track(
+            this.sourceAssetService.uploadAsset(
+              file,
+              {assetType: AssetTypeEnum.GENERIC_IMAGE},
+              uploadWorkspaceId,
+              null,
+            ),
+          ),
+        add: asset => this.processInput(asset),
+      },
+      this._snackBar,
+    );
   }
 
   onPromptChanged(prompt: string) {
@@ -1102,6 +1170,13 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   searchTerm() {
+    if (this.uploads.any) {
+      handleInfoSnackbar(
+        this._snackBar,
+        'Wait for the image to finish uploading, then generate.',
+      );
+      return;
+    }
     if (!this.searchRequest.prompt) {
       handleInfoSnackbar(
         this._snackBar,
@@ -1219,15 +1294,23 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
       delete payload.ultraHighReferenceDetail;
     }
 
-    this.isImageGenerating = true;
+    // Only the submit is awaited here: the generation itself runs server-side
+    // and is tracked as its own card, so the user can queue another one
+    // immediately.
+    this.isSubmittingImage = true;
     this.imagenDocuments = null;
 
     this.service
       .startImagenGeneration(payload)
-      .pipe(finalize(() => (this.isLoading = false)))
+      .pipe(finalize(() => (this.isSubmittingImage = false)))
       .subscribe({
         error: error => {
-          this.isImageGenerating = false;
+          if (error?.status === 429) {
+            // The cap counts jobs the user may have hidden, so bring their
+            // cards back rather than pairing "you already have N running"
+            // with an empty screen.
+            this.service.restoreActiveImageJobs();
+          }
           handleErrorSnackbar(this._snackBar, error, 'Search');
         },
       });
@@ -1777,7 +1860,8 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   deleteGeneratedMedia() {
-    if (!this.imagenDocuments?.id) return;
+    const mediaItemId = this.imagenDocuments?.id;
+    if (!mediaItemId || !this.imagenDocuments) return;
 
     const workspaceId =
       this.imagenDocuments.workspaceId ??
@@ -1809,9 +1893,9 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
           this._snackBar,
           'Generation results deleted successfully',
         );
+        this.service.removeImageJob(mediaItemId);
         this.imagenDocuments = null;
         this.showDefaultDocuments = true;
-        this.service.clearActiveImageJob();
       },
       error: err => {
         handleErrorSnackbar(this._snackBar, err, 'Delete results');

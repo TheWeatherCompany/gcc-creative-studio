@@ -31,7 +31,11 @@ import {MatSnackBar} from '@angular/material/snack-bar';
 import {DomSanitizer, SafeResourceUrl} from '@angular/platform-browser';
 import {Router} from '@angular/router';
 import {isPlatformBrowser} from '@angular/common';
-import {finalize, first, map, Observable, Subscription} from 'rxjs';
+import {finalize, map, Observable, Subscription} from 'rxjs';
+import {
+  PendingUploads,
+  uploadReferenceFiles,
+} from '../common/components/flow-prompt-box/prompt-box-uploads';
 import {AssetTypeEnum} from '../admin/source-assets-management/source-asset.model';
 import {ImageCropperDialogComponent} from '../common/components/image-cropper-dialog/image-cropper-dialog.component';
 import {ConfirmationDialogComponent} from '../common/components/confirmation-dialog/confirmation-dialog.component';
@@ -89,7 +93,11 @@ import {NumPos} from '../common/components/flow-prompt-box/flow-prompt-box.compo
 })
 export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
   // This observable will always reflect the current job's state
-  activeVideoJob$: Observable<MediaItem | null>;
+  activeVideoJobs$: Observable<MediaItem[]>;
+  /** The generation currently open in the inline lightbox, if any. */
+  selectedJob: MediaItem | null = null;
+  /** Reference uploads from a drop or paste; Generate waits for them. */
+  private uploads = new PendingUploads();
   public readonly JobStatus = JobStatus; // Expose enum to the template
   isBrowser = false;
 
@@ -200,13 +208,15 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
         ?.viewValue || this.generationModels[0].viewValue;
 
     this.isBrowser = isPlatformBrowser(this.platformId);
-    this.activeVideoJob$ = this.service.activeVideoJob$.pipe(
-      map(job =>
-        job
-          ? (this.galleryService.mapUnifiedItem(job) as unknown as MediaItem)
-          : null,
+    this.activeVideoJobs$ = this.service.activeVideoJobs$.pipe(
+      map(jobs =>
+        jobs.map(
+          job =>
+            this.galleryService.mapUnifiedItem(job) as unknown as MediaItem,
+        ),
       ),
     );
+    this.restoreInFlightGenerations();
 
     const navigation = this.router.getCurrentNavigation();
     this.templateParams =
@@ -633,6 +643,13 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   searchTerm() {
+    if (this.uploads.any) {
+      handleInfoSnackbar(
+        this._snackBar,
+        'Wait for the image to finish uploading, then generate.',
+      );
+      return;
+    }
     const {workspaceId, contextWorkspaceId} =
       this.workspaceStateService.getReferencedGenerationWorkspaceParams();
     if (!workspaceId) {
@@ -1326,7 +1343,7 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
     this.referenceVideos = [];
     this.isExtensionMode = false;
     this.isConcatenateMode = false;
-    this.service.clearActiveVideoJob();
+    this.selectedJob = null;
   }
 
   private clearStartEndFramesForIngredients(targetLabel: string): void {
@@ -1977,6 +1994,55 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
+  /** A file dropped or pasted onto a start/end slot of the prompt box. */
+  onSlotFileAdded({num, file}: {num: NumPos; file: File}) {
+    this.handleFileUpload(file, num);
+  }
+
+  /** What the prompt box's start/end slots accept from a drop or paste. */
+  get slotAcceptTypes(): string {
+    return this.getMimeTypeForSelector() ?? 'image/*,video/*';
+  }
+
+  /**
+   * Reference images dropped or pasted onto the prompt box. They upload
+   * straight away; the edit overlay on each thumbnail opens the cropper.
+   */
+  onReferenceFilesAdded(files: File[]): void {
+    const uploadWorkspaceId =
+      this.workspaceStateService.personalWorkspaceId() ??
+      this.workspaceStateService.getActiveWorkspaceId();
+    uploadReferenceFiles(
+      files,
+      {
+        maxReferences: () =>
+          MODEL_CONFIGS.find(
+            cfg => cfg.value === this.searchRequest.generationModel,
+          )?.capabilities.maxReferenceImages ?? 3,
+        referenceCount: () => this.referenceImages.length,
+        takesReferences: () => this.currentMode === 'Ingredients to Video',
+        upload: file =>
+          this.uploads.track(
+            this.sourceAssetService.uploadAsset(
+              file,
+              {assetType: AssetTypeEnum.GENERIC_IMAGE},
+              uploadWorkspaceId,
+              null,
+            ),
+          ),
+        add: asset => {
+          this.referenceImages.push({
+            sourceAssetId: asset.id,
+            previewUrl: asset.presignedUrl || '',
+          });
+          this.handleReferenceImageAdded();
+          this.saveState();
+        },
+      },
+      this._snackBar,
+    );
+  }
+
   private handleReferenceImageAdded(): void {
     if (this.referenceImages.length > 0) {
       this.clearStartEndFramesForIngredients('reference images');
@@ -2192,39 +2258,73 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
     // this.promptText.set(this.promptText() + ' ' + preset);
   }
 
+  /**
+   * Re-attaches cards and polling to generations that are still running
+   * server-side, so a reload does not leave an empty grid while the backend
+   * still counts those jobs against the per-user cap.
+   */
+  private restoreInFlightGenerations(): void {
+    if (!this.isBrowser) return;
+    this.service.restoreActiveVideoJobs();
+  }
+
+  /** Opens a completed job in the inline lightbox. */
+  openJob(job: MediaItem) {
+    if (job.status === JobStatus.COMPLETED) {
+      this.selectedJob = job;
+    }
+  }
+
+  /** Returns from the inline lightbox to the grid of job cards. */
+  backToResults() {
+    this.selectedJob = null;
+  }
+
+  /** Removes a single job card (e.g. dismissing a failed generation). */
+  dismissJob(job: MediaItem) {
+    this.service.removeVideoJob(job.id);
+    if (this.selectedJob?.id === job.id) {
+      this.selectedJob = null;
+    }
+  }
+
+  trackJobById(_index: number, job: MediaItem): number {
+    return job.id;
+  }
+
   deleteGeneratedMedia() {
-    this.activeVideoJob$.pipe(first()).subscribe(job => {
-      if (!job?.id) return;
+    const job = this.selectedJob;
+    if (!job?.id) return;
 
-      const workspaceId =
-        job.workspaceId ?? this.workspaceStateService.getActiveWorkspaceId();
-      if (workspaceId === null || workspaceId === undefined) return;
+    const workspaceId =
+      job.workspaceId ?? this.workspaceStateService.getActiveWorkspaceId();
+    if (workspaceId === null || workspaceId === undefined) return;
 
-      const dialogRef = this.dialog.open(ConfirmationDialogComponent, {
-        data: {
-          title: 'Delete Video',
-          message: 'Are you sure you want to delete this generation result?',
-        },
-      });
+    const dialogRef = this.dialog.open(ConfirmationDialogComponent, {
+      data: {
+        title: 'Delete Video',
+        message: 'Are you sure you want to delete this generation result?',
+      },
+    });
 
-      dialogRef.afterClosed().subscribe(result => {
-        if (result) {
-          this.galleryService
-            .bulkDelete([{id: job.id, type: 'media_item'}], workspaceId)
-            .subscribe({
-              next: () => {
-                handleSuccessSnackbar(
-                  this._snackBar,
-                  'Video deleted successfully',
-                );
-                this.service.clearActiveVideoJob();
-              },
-              error: err => {
-                handleErrorSnackbar(this._snackBar, err, 'Delete results');
-              },
-            });
-        }
-      });
+    dialogRef.afterClosed().subscribe(result => {
+      if (result) {
+        this.galleryService
+          .bulkDelete([{id: job.id, type: 'media_item'}], workspaceId)
+          .subscribe({
+            next: () => {
+              handleSuccessSnackbar(
+                this._snackBar,
+                'Video deleted successfully',
+              );
+              this.service.removeVideoJob(job.id);
+              this.selectedJob = null;
+            },
+            error: err => {
+              handleErrorSnackbar(this._snackBar, err, 'Delete results');
+            },
+          });
+      }
     });
   }
 }
