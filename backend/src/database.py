@@ -149,11 +149,14 @@ async def cleanup_connector():
 
 # Connection pool settings to prevent stale/closed connections in serverless/container
 # environments (Cloud Run) when instances idle or Cloud SQL drops idle TCP connections.
+# 5 + 10 is SQLAlchemy's default and what prod has run on. Up to 20 worker
+# instances share one Cloud SQL instance, so check max_connections first
+# before raising it.
 POOL_SETTINGS = {
     "pool_pre_ping": True,
     "pool_recycle": 1800,
-    "pool_size": 10,
-    "max_overflow": 20,
+    "pool_size": 5,
+    "max_overflow": 10,
     "pool_timeout": 30.0,
 }
 

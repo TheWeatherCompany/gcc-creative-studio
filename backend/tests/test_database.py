@@ -217,8 +217,8 @@ def test_pool_settings():
 
     assert POOL_SETTINGS["pool_pre_ping"] is True
     assert POOL_SETTINGS["pool_recycle"] == 1800
-    assert POOL_SETTINGS["pool_size"] == 10
-    assert POOL_SETTINGS["max_overflow"] == 20
+    assert POOL_SETTINGS["pool_size"] == 5
+    assert POOL_SETTINGS["max_overflow"] == 10
     assert POOL_SETTINGS["pool_timeout"] == 30.0
 
 
