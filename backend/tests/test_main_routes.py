@@ -22,10 +22,13 @@ refuse. The Okta tokens are genuine RS256 tokens checked by the real
 verifier; only the JWKS fetch is stubbed.
 """
 
+import ast
+import contextlib
 import importlib.util
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -245,6 +248,17 @@ async def test_workflow_hooks_are_registered_only_when_enabled(enabled):
     assert get_dispatch_hook() is None
 
 
+@contextlib.contextmanager
+def _lifespan_patches(module, failed):
+    """Startup checks stubbed and in-flight job failing recorded."""
+    with (
+        patch.object(module, "fail_inflight_jobs", failed),
+        patch("src.auth.okta_verifier.validate_configuration"),
+        patch("src.common.adc_health_check.check_adc_authentication"),
+    ):
+        yield
+
+
 @pytest.mark.anyio
 async def test_shutdown_fails_jobs_and_stops_the_pool_even_when_serving_fails():
     # Code after a bare yield is skipped when the app exits on an exception,
@@ -252,9 +266,7 @@ async def test_shutdown_fails_jobs_and_stops_the_pool_even_when_serving_fails():
     module = _load_main(False)
     failed = AsyncMock()
     with (
-        patch.object(module, "fail_inflight_jobs", failed),
-        patch("src.auth.okta_verifier.validate_configuration"),
-        patch("src.common.adc_health_check.check_adc_authentication"),
+        _lifespan_patches(module, failed),
         pytest.raises(RuntimeError, match="serving failed"),
     ):
         async with module.lifespan(module.app):
@@ -262,6 +274,116 @@ async def test_shutdown_fails_jobs_and_stops_the_pool_even_when_serving_fails():
     failed.assert_awaited_once()
     with pytest.raises(RuntimeError, match="after shutdown"):
         module.app.state.executor.submit(print)
+
+
+@pytest.mark.anyio
+async def test_shutdown_cancels_queued_jobs_instead_of_running_them():
+    # Shutdown has just marked this process's jobs FAILED; one that starts
+    # anyway would generate media for a row already shown as failed.
+    module = _load_main(False)
+    started, ran = threading.Event(), []
+
+    def running_job():
+        started.set()
+        time.sleep(0.3)
+
+    failed = AsyncMock()
+    with (
+        _lifespan_patches(module, failed),
+        patch.object(config_service, "GENERATION_MAX_WORKERS", 1),
+    ):
+        async with module.lifespan(module.app):
+            module.app.state.executor.submit(running_job)
+            module.app.state.executor.submit(ran.append, "queued job")
+            assert started.wait(timeout=5)
+    assert not ran
+
+
+@pytest.mark.anyio
+async def test_shutdown_fails_jobs_before_waiting_on_workflow_tasks():
+    # The post-auth drain has no timeout; failing the jobs after it could
+    # leave them for the sweep when SIGKILL lands first.
+    module = _load_main(True)
+    order = []
+    failed = AsyncMock(side_effect=lambda _: order.append("fail jobs"))
+    drained = AsyncMock(side_effect=lambda: order.append("drain"))
+    with (
+        _lifespan_patches(module, failed),
+        patch.object(config_service, "ENABLE_WORKFLOWS", True),
+        patch(
+            "src.workflows.queue.workflow_dispatcher.drain_post_auth_tasks",
+            drained,
+        ),
+    ):
+        async with module.lifespan(module.app):
+            pass
+    assert order == ["fail jobs", "drain"]
+
+
+def _env_model_imports() -> str:
+    """The model imports alembic/env.py makes before it imports main."""
+    tree = ast.parse((BACKEND / "alembic" / "env.py").read_text())
+    return "\n".join(
+        ast.unparse(node)
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom)
+        and (node.module or "").startswith("src.")
+    )
+
+
+def _tables_the_migrations_create() -> set[str]:
+    created, dropped = set(), set()
+    for path in (BACKEND / "alembic" / "versions").glob("*.py"):
+        upgrades = [
+            node
+            for node in ast.parse(path.read_text()).body
+            if isinstance(node, ast.FunctionDef) and node.name == "upgrade"
+        ]
+        for node in (n for fn in upgrades for n in ast.walk(fn)):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "op"
+                and node.func.attr in ("create_table", "drop_table")
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+            ):
+                table = node.args[0].value
+                (created if node.func.attr == "create_table" else dropped).add(
+                    table
+                )
+    return created - dropped
+
+
+def test_alembic_sees_every_migrated_table_with_the_flags_off():
+    # Autogenerate diffs the database against Base.metadata as env.py leaves
+    # it; a table missing there (a hidden feature's) becomes a drop_table.
+    probe = (
+        f"{_env_model_imports()}\n"
+        "import main\n"
+        "from src.database import Base\n"
+        "print(sorted(Base.metadata.tables))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=BACKEND,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "PROJECT_ID": "dummy-project-id",
+            "ENVIRONMENT": "local",
+            "ENABLE_AGENTS": "false",
+            "ENABLE_WORKFLOWS": "false",
+        },
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    registered = set(ast.literal_eval(result.stdout.strip().splitlines()[-1]))
+    migrated = _tables_the_migrations_create()
+    assert {"agent_sessions", "projects", "timelines"} <= migrated
+    assert migrated - registered == set()
 
 
 def test_importing_main_with_agents_off_never_initialises_vertex_agents():

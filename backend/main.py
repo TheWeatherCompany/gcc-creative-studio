@@ -23,6 +23,14 @@ logger = logging.getLogger(__name__)
 # Register SQLAlchemy event listeners
 from src.common import events  # noqa: F401
 
+# The hidden features' tables stay registered while their routers are not
+# mounted: alembic/env.py autogenerates from Base.metadata after importing
+# main, and would otherwise propose dropping them. Models only, no services.
+from src.agents import agent_chat_event_model  # noqa: F401
+from src.agents import agent_session_model  # noqa: F401
+from src.projects.schema import project_model  # noqa: F401
+from src.workbench.schema import timeline_model  # noqa: F401
+
 from contextlib import asynccontextmanager
 from os import getenv
 
@@ -171,16 +179,17 @@ async def lifespan(app: FastAPI):
     finally:
         clear_post_auth_hooks()
         set_dispatch_hook(None)
-        await drain_post_auth_tasks()
-        shutdown_signing_executor()
 
         logger.info("Application shutdown terminating")
 
-        # Fail this process's in-flight jobs first: shutdown(wait=True) blocks
-        # until running jobs return, and on Cloud Run SIGKILL usually lands
-        # before that. The shared engine is never disposed here, so it is
-        # still usable.
+        # Fail this process's in-flight jobs before anything that can wait:
+        # the post-auth drain and shutdown(wait=True) both block, and on
+        # Cloud Run SIGKILL usually lands first. The shared engine is never
+        # disposed here, so it is still usable.
         await fail_inflight_jobs(app.state.executor.inflight_job_ids())
+
+        await drain_post_auth_tasks()
+        shutdown_signing_executor()
 
         logger.info("Closing ThreadPoolExecutor...")
         # Queued jobs were just marked failed, so don't start them.
