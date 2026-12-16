@@ -1,8 +1,9 @@
 # Phase 3 handoff: rehearsal and cutover
 
 This is what Phase 2 hands to Phase 3 (the migration rehearsal on a prod snapshot, then the
-cutover). The plan is `docs/superpowers/plans/2026-12-04-upstream-v26-12-03-alignment.md`; where
-this file and the plan differ, this file is newer and says why.
+cutover). It is self-contained: everything Phase 3 relies on from the alignment plan, which is Max's
+working document and is not in the repository, is written out here. Where this file and that plan
+differ, this file is newer and says why.
 
 Phase 2's integration branch is `merge/v26.12.08`: upstream's `v26.12.08` (`8a8a5f7`, upstream's
 merge of develop, PR #402) plus the fork's behaviour. It has not reached `main`. `main` is still
@@ -19,8 +20,9 @@ What you run:
 
 ## Owner checks before the rehearsal
 
-Read-only, run by Max. The first five come from the plan; the rest I added after reading the
-migrations. Expected results are what the plan or the code assumes, not something I have seen in prod.
+Read-only, run by Max. Checks 1, 3, 8, 9, 10, 11 and the model-ID check (5) come from the alignment
+plan; the rest I added after reading the migrations. Expected results are what the plan or the code
+assumes, not something I have seen in prod.
 
 | # | Check | Expected | If not |
 | --- | --- | --- | --- |
@@ -29,7 +31,7 @@ migrations. Expected results are what the plan or the code assumes, not somethin
 | 3 | Row counts for `media_items`, `source_assets`, `users`, `workspaces`, `workflow_runs`, `folders` | any; they size the lock windows | They go in the rehearsal log. |
 | 4 | `SELECT count(*) AS media_items, count(*) FILTER (WHERE jsonb_typeof(source_assets) = 'array' AND jsonb_array_length(source_assets) > 0) AS with_source_assets, count(*) FILTER (WHERE jsonb_typeof(source_media_items) = 'array' AND jsonb_array_length(source_media_items) > 0) AS with_source_media_items FROM media_items;` | any | Sizes the `item_lineage` backfill (step 8), which reads every `media_items` row once. |
 | 5 | `SELECT model, count(*) FROM media_items WHERE model IN ('imagen-4.0-upscale-preview', 'gemini-3.1-flash-preview') GROUP BY model;` | zero rows, or rows the creative team can live with | Upstream removed both IDs from its model list; Layer 4 keeps them readable, but the UI may not offer them. |
-| 6 | `SELECT indexname FROM pg_indexes WHERE indexname LIKE 'uq_folders_%' ORDER BY 1;` | two rows: `uq_folders_workspace_parent_name_active` and `uq_folders_workspace_root_name_active` | Replaces the plan's "any folder with two same-named children" check; see the note below this table. |
+| 6 | `SELECT indexname FROM pg_indexes WHERE indexname LIKE 'uq_folders_%' ORDER BY 1;` | two rows: `uq_folders_workspace_parent_name_active` and `uq_folders_workspace_root_name_active` | Replaces the plan's "any folder with two same-named children" check (upstream's `e5f6a7b8c9d0` adds a unique constraint and the plan feared it would fail on duplicates); see the note below this table. |
 | 7 | `SELECT owner_id, count(*) FROM workspaces WHERE scope = 'personal' GROUP BY owner_id HAVING count(*) > 1;` | zero rows | Step 6 (`c8f3a1b2d4e5`) creates a unique index on personal workspaces per owner and fails on a duplicate. |
 | 8 | Whether `gemini-omni-1.1-flash-preview` still serves | yes | Decides whether saved 1.1 selections still work before the one-time move to 1.2. |
 | 9 | Whether Omni 1.2 accepts an audio reference | yes or no | Decides whether Layer 4 keeps audio references. |
@@ -42,6 +44,30 @@ same names, expressions and `WHERE` clauses, so prod cannot hold two active fold
 (case and whitespace folded) name under one parent. `e5f6a7b8c9d0`'s renaming `UPDATE`s match no
 rows and its `CREATE UNIQUE INDEX IF NOT EXISTS` statements do nothing. If check 6 returns fewer
 than two rows, prod is not at the schema this reads from; stop.
+
+## Decisions this handoff relies on
+
+Made by Max (2026-12-04 and 2026-12-16), repeated here so Phase 3 does not need the plan:
+
+- **Workflows ship hidden.** A read-only check of prod (`twco-creative-studio`, 2026-12-04) found one
+  deployed Cloud Workflow, created 2026-10-15, with one execution ever (succeeded the same day), and 85
+  `/api/workflows*` requests in 30 days of retained logs, 84 of them from one browser in one hour. So
+  `ENABLE_WORKFLOWS=false` (unmounts the workflow and executor routers and their post-auth and dispatch
+  hooks, hides the nav entry) and `WORKFLOW_TOKEN_ENCRYPTION_KEY` stays unset. Un-hiding later needs
+  three things: the Okta token contract test passing, the key set, and the fix for the per-user cap's
+  429 burning workflow step retries. Enabling agents (`ENABLE_AGENTS`) is its own auth review.
+- **Generation routing stays shared.** Upstream's private-first routing is behind
+  `GENERATION_PRIVATE_FIRST`, default `false`. Flipping it needs a Slack notice to the creative team first.
+- **Folder gates are upstream's.** Non-admins can manage only folders they created and move only items
+  they own. The cutover notice says so.
+- **Nano Banana 3:** upstream's path replaces our routing and its model is the default image model, gated
+  on Max's adapter smoke test (check 10). If the smoke test fails, cutover ships the prepared
+  `fallback/nb2-default` branch (one commit that sets the backend and the frontend default image model back to Nano Banana 2,
+  built from the Layer 4 and Layer 5 patches; the backend and frontend defaults must agree in both states).
+  Nano Banana 2.1 stays fork-only.
+- **Omni 1.2** is the default video model, and a saved 1.1 selection is moved once.
+- **Soft-delete admin endpoints keep answering 410.** Okta stays the only access control; the soft-delete
+  403 gate is set and cleared by SQL only.
 
 ## Migration checkpoints
 
@@ -59,16 +85,16 @@ failed step rolls back to the previous checkpoint and nothing half-applies.
 
 | Step | Upgrade to | Applies, in Alembic order | Why it is its own stop |
 | --- | --- | --- | --- |
-| 1 | `e5f6a7b8c9d0` | `26d7faae3788`, `5ec709cf70e9`, `4ab6682d4db9`, `ae0287db1562`, `8493cfe9111e`, `5c8041789c36`, `9c836db56fb1`, `0f876fc3e07a`, `f7df23ff0c1d`, `c3d4e5f6a7b8`, `03595bfbe826`, `2fb2b1601608`, `7ec3aed70c3f`, `582bbd507011`, `7a8b9c0d1e2f`, `d4e5f6a7b8c9`, `e5f6a7b8c9d0` | Upstream's storyboard, timeline, title and description, and view changes, ending with the folders tie-in. It must be one run: upstream's view rebuilds drop `folder_id` from `unified_gallery_view` and only `d4e5f6a7b8c9` puts it back, and the old code selects it. |
+| 1 | `e5f6a7b8c9d0` | `26d7faae3788`, `5ec709cf70e9`, `4ab6682d4db9`, `ae0287db1562`, `8493cfe9111e`, `5c8041789c36`, `9c836db56fb1`, `0f876fc3e07a`, `f7df23ff0c1d`, `c3d4e5f6a7b8`, `03595bfbe826`, `2fb2b1601608`, `7ec3aed70c3f`, `582bbd507011`, `7a8b9c0d1e2f`, `d4e5f6a7b8c9`, `e5f6a7b8c9d0` | Upstream's storyboard, timeline, title and description, and view changes, ending with the folders tie-in. It must be one run: upstream's view rebuilds drop `folder_id` from `unified_gallery_view` and only `d4e5f6a7b8c9` puts it back, and the old code selects it. `03595bfbe826` adds columns to `media_items` and `source_assets`, so from there to commit the step holds `ACCESS EXCLUSIVE` on both (reads and writes wait), alongside the view drops and rebuilds. |
 | 2 | `8fc57c521452` | `e5b7a1c93f20`, `8fc57c521452` | Workflow templates table, then a merge of the two heads. |
 | 3 | `31a0c8217a51` | `31a0c8217a51` | The lossy one. See [The lossy step](#the-lossy-step). |
 | 4 | `b7e2d9c4f1a3` | `a1c2e3f4b5d6`, `b7e2d9c4f1a3` | `scenes.scene_id`, then a merge of the two heads. |
-| 5 | `c8f4a2e91d05` | `c8f4a2e91d05` | Eight `CREATE INDEX` statements, not `CONCURRENTLY`: four on `media_items`, two on `source_assets`, two on tag tables. Each blocks writes to its table while it builds; reads continue. The old API creates a `media_items` row for every generation request, so generations stall for the length of this step. Size from check 3. |
-| 6 | `c8f3a1b2d4e5` | `c8f3a1b2d4e5` | Creates a personal workspace per user, adds five columns and foreign keys and five indexes on `media_items`, one column and index on `source_assets`, rebuilds the view. The second step that holds `media_items` write locks. |
+| 5 | `c8f4a2e91d05` | `c8f4a2e91d05` | Eight `CREATE INDEX` statements, not `CONCURRENTLY`: four on `media_items`, two on `source_assets`, two on tag tables. Each takes a `SHARE` lock on its table while it builds, so writes wait and reads continue. The old API creates a `media_items` row for every generation request, so generations stall for the length of this step. Size from check 3. |
+| 6 | `c8f3a1b2d4e5` | `c8f3a1b2d4e5` | Creates a personal workspace per user, adds five columns with foreign keys to `media_items` (`ADD COLUMN`, `ACCESS EXCLUSIVE`), then builds five indexes on it, adds a column and index to `source_assets`, and rebuilds the view. Because the whole step is one transaction, `media_items` is locked `ACCESS EXCLUSIVE` from the first `ADD COLUMN` to commit: reads and writes both wait through the index builds, so the gallery hangs. |
 | 7 | `a9e4c2f18b07` | `b3f1c9d2e8a4`, `d7e3b1a9c5f2`, `a9e4c2f18b07` | Projects and agent sessions tables; re-creates foreign keys on the storyboard, scene, timeline and clip tables with `ON DELETE CASCADE`. Small tables. |
 | 8 | `c8d4e2f1a9b0` | `c8d4e2f1a9b0` | Builds `item_lineage` and backfills it from `media_items` in a block that swallows every error. Run [the invariant](#the-item_lineage-invariant) right after. |
 | 9 | `b3d9f7e2a1c6` | `b3d9f7e2a1c6` | One index on `lower(users.email)`. Last but one, as the plan asks. |
-| 10 | `d4f9a2b7c1e3` | `d4f9a2b7c1e3` | Eight nullable Nano Banana 3 columns and one index on `media_items`, then the view rebuild. Last. |
+| 10 | `d4f9a2b7c1e3` | `d4f9a2b7c1e3` | Eight nullable Nano Banana 3 columns on `media_items` (`ACCESS EXCLUSIVE` from the first `ADD COLUMN` to commit, reads and writes), then one index on `batch_id` and the view drop and rebuild. Last. |
 
 The order is the plan's (graph order, `31a0c8217a51` alone, `b3d9f7e2a1c6` and `d4f9a2b7c1e3` last)
 with one change: the plan did not say where the first stops go, and stopping at `f7df23ff0c1d`,
@@ -78,8 +104,18 @@ list in `old_code_on_new_schema.sh` and the Alembic graph in agreement.
 
 What each step is expected to cost is a reading of the SQL, not a measurement: the local run used
 14 media rows, took 5 to 10 seconds per step, and almost all of that is Python and Alembic start-up.
-The rehearsal supplies the real numbers. Steps 5, 6, 8 and 10 are the ones to watch; 5 and 6 are the
-ones that block `media_items` writes.
+The rehearsal supplies the real numbers. Steps 1, 5, 6, 8 and 10 are the ones to watch:
+
+- Steps 1, 6 and 10 take `ACCESS EXCLUSIVE` on `media_items` (reads and writes wait) for as long as it
+  takes to reach commit; steps 6 and 10 build indexes inside that lock. The rehearsal must time each
+  of these three steps end to end and note the longest wait a concurrent `SELECT` and `INSERT` on
+  `media_items` sees (run a read and an insert loop against the snapshot during the step).
+- Step 5 takes `SHARE` locks: writes wait, reads continue.
+- Step 8 only reads `media_items` (the backfill) and builds a new table's indexes.
+
+If the measured lock window is longer than the creative team can tolerate, that is a decision for Max
+before cutover (for example a maintenance banner, or rewriting the index builds as `CONCURRENTLY` in a
+fork-owned migration, which this stack does not do).
 
 ### The lossy step
 
@@ -88,8 +124,7 @@ ones that block `media_items` writes.
 `needs_attention` and `step_failed` back to `failed` and `queued` to `canceled`, then drops the new
 columns, so the original `failed` versus `scheduled` split and anything written into the new columns
 are gone (its own docstring says so). Take a backup and a point-in-time marker before step 3 as well
-as before step 1. Workflows ship hidden and prod has had one workflow run (plan, "Open Decisions
-Resolved"), so the data at risk is small, but the step is kept apart so a problem in it can be
+as before step 1. Workflows ship hidden and prod has had one workflow run (see "Decisions this handoff relies on"), so the data at risk is small, but the step is kept apart so a problem in it can be
 undone by restore without losing steps 1 and 2.
 
 I have not run any `downgrade()` in this phase. Treat a restore from the backup as the only rollback.
@@ -110,7 +145,7 @@ stop and confirms `alembic_version` is unchanged.
 ## Old code on the new schema
 
 ```
-scripts/upstream-sync/old_code_on_new_schema.sh [--old-ref REF] [--skip-suite] [--report-dir DIR]
+scripts/upstream-sync/old_code_on_new_schema.sh [--old-ref REF] [--skip-suite] [--report-dir DIR] [--keep-work-dir]
 ```
 
 Run it with the sandbox off. It needs `uv`, `git` and network access for `uv` to fetch `pgserver` and
@@ -125,7 +160,10 @@ the old tree's locked dependencies. It takes about two and a half minutes.
    that to fail.
 6. Runs the old tree's whole backend suite with `DB_*` pointing at the migrated database.
 7. Stops Postgres, removes the worktree and the temporary directory in an `EXIT` trap, and checks no
-   postmaster for its data directory is left.
+   postmaster for its data directory is left. The directory is kept, and its path printed, in two cases:
+   you passed `--keep-work-dir`, or the postmaster refused to stop (the script then prints the
+   `pg_ctl stop -m immediate` command to run). Check `ps -Ao command | grep 'pginstall/bin/postgres -D'`
+   is empty before you walk away.
 
 What the probe checks at each stop: every column the old ORM maps is selectable on every mapped table
 and view; rows are read through the old ORM into the old pydantic models (so an enum value the old
@@ -143,7 +181,7 @@ the migrations leave as it was.
 
 ### Result of the local run (integration stack tip, Layers 1 to 5 and this layer, 2026-12-16)
 
-Every probe passed at the start state and at all ten checkpoints; the invariant held and failed when an
+Every probe passed at the start state and at all 10 checkpoints; the invariant held and failed when an
 edge was deleted; the old suite passed (1072). Failures: none. The earlier run that stopped at the three
 intermediate revisions failed the probe three times for the one reason above, and that is the evidence
 for the step 1 grouping.
@@ -156,6 +194,24 @@ Limits of this result: 14 synthetic media rows, not prod data; Postgres 16.2 loc
 unknown (check 2); no concurrent traffic, so lock waits are not measured at all. Rerun it on the final
 tip of the integration branch before the rehearsal, because the last follow-ups to Layers 4 and 5 land
 after this run.
+
+### Against the rehearsal snapshot
+
+`old_code_on_new_schema.sh` is a local run: it always starts its own Postgres and builds its own database,
+and has no option to point at Cloud SQL. Against the restored snapshot, run the probe alone, with the old
+tree, after each step:
+
+```
+git worktree add /tmp/old-8c09b52 8c09b52 && cd /tmp/old-8c09b52/backend && uv sync --all-extras --frozen
+# DB_HOST, DB_PORT, DB_USER, DB_PASS and DB_NAME point at the snapshot instance
+# (through the Cloud SQL Auth Proxy: USE_CLOUD_SQL_AUTH_PROXY=true); PROJECT_ID is any value
+PYTHONPATH=. uv run python <repo>/scripts/upstream-sync/old_code_schema_probe.py --label "after step N"
+```
+
+It has only been run against local Postgres. Its write check inserts and rolls back, and its startup
+check runs the old tree's `run_pending_migrations`, which takes the migration advisory lock, so run it only
+against the throwaway instance, never against prod. The probe needs rows to read: on a real snapshot it
+reads whatever is there, which is a better test than the synthetic seed.
 
 ## The item_lineage invariant
 
@@ -173,17 +229,34 @@ psql -v ON_ERROR_STOP=1 -f scripts/upstream-sync/item_lineage_invariant.sql "$DA
 ```
 
 It only reads. Run it on the snapshot after step 8 and again on prod after the real step 8, before the
-queue resumes. After the new code has written lineage for new generations it can report extra edges if
-new code derives them from something other than those two JSON columns; read the printed keys before
-treating that as a failure. A failure on the rehearsal snapshot means step 8 needs a fix before the
-cutover, because there is no later point at which the backfill runs again (it only runs while the table
-is empty).
+queue resumes.
+
+**Use a `created_at` cutoff on prod.** The old API keeps serving after step 8 and writes
+`source_assets` and `source_media_items` on new `media_items` rows (a video request does it when it
+creates its placeholder row) but has no `item_lineage` code, so every such row shows up as a missing
+edge. That is not a backfill failure. Record the time just before you run step 8 (`SELECT now();`,
+and take a minute off to cover a transaction that started earlier and had not committed), then run:
+
+```
+psql -v ON_ERROR_STOP=1 -v lineage_cutoff='2026-12-17 03:00:00+00' \
+  -f scripts/upstream-sync/item_lineage_invariant.sql "$DATABASE_URL"
+```
+
+With `lineage_cutoff` set, both sides of the comparison only count rows created before it (the backfill
+copies each item's `created_at` onto its edges, so the filter is the same on both sides); without it
+every row counts. Rows written after the cutoff are not covered by the check. After the new code has
+written lineage for new generations it can also report extra edges if new code derives them from
+something other than those two JSON columns; read the printed keys before treating that as a failure.
+A failure on the rehearsal snapshot (no cutoff needed there: nothing writes to it) means step 8 needs a
+fix before the cutover, because there is no later point at which the backfill runs again (it only runs
+while the table is empty).
 
 ## Jobs that need the queue paused, and why
 
 Jobs run on the worker through Cloud Tasks. A task carries a job name and its arguments. During the
 cutover the API and the worker deploy concurrently and in no fixed order, so for a while the new API
-can enqueue a task the old worker receives. These differences make that fail:
+can enqueue a task the old worker receives. Two kinds of difference make that fail. The first is
+specific to a few jobs:
 
 | Job | Difference | What goes wrong on an old worker |
 | --- | --- | --- |
@@ -198,18 +271,62 @@ An old worker fails each of these at bind time and marks the row `FAILED` with "
 started on the worker". The list is Layer 3's (it names all three signature changes; the plan named two)
 and matches my own signature comparison of every registered job on `8c09b52` against Layer 1's head.
 
-The reverse direction, an old API's task on the new worker, is safe except for one case Layer 4 closed:
-every new parameter has a default, so a task queued before the pause runs (the audio job falls back to
-the job's own workspace, the stricter reading), and `CreateImagenDto` keeps `temperature`, which the old
-API still sends and upstream's DTO would have rejected (`extra="forbid"`). `backend/tests/jobs/test_recorded_payloads.py`
+The second kind covers nearly every job: a job's DTO argument gained fields, and `BaseDto` forbids
+extra fields (`extra="forbid"`). The new job codec dumps the whole model, defaults included, so the
+body always carries the new keys and the old worker's validation rejects it with the same "could not
+be started" failure. Compared field by field, `8c09b52` against Layer 1's head:
+
+| Job argument | Fields the new DTO has and the old one lacks |
+| --- | --- |
+| `CreateImagenDto` (image generation) | `background`, `context_workspace_id`, `descriptions`, `external_url`, `file_name`, `folder_id`, `image_search`, `metadata_generation_model`, `output_format`, `parent_media_item_id`, `reference_video`, `thinking_level`, `titles`, `ultra_high_reference_detail`, `url_context` |
+| `CreateVeoDto` (video generation) | `context_workspace_id`, `descriptions`, `file_name`, `folder_id`, `metadata_generation_model`, `reference_videos`, `titles` |
+| `VtoDto` (virtual try-on) | `context_workspace_id`, `folder_id`, `parent_media_item_id` |
+| `CreateAudioDto` (audio) | `descriptions`, `enhance_prompt`, `file_name`, `folder_id`, `metadata_generation_model`, `parent_media_item_id`, `reference_audio`, `source_asset_ids`, `source_media_items`, `titles` |
+| `ConcatenateVideosDto` (video concatenation) | `parent_media_item_id` |
+
+Only the upload-upscale job takes no changed DTO (its arguments are plain values plus `UserModel`, which
+is unchanged), and it fails on an old worker only when `media_index` is non-zero. So the pause covers
+**every job**, not just the six rows above: do not let any task through to an old worker, and do not
+shorten the pause because a job is not in the first table. The field lists above come from the Layer 1
+head comparison; the integration tip can differ by what Layers 4 and 5 add, so rerun the comparison when the
+stack is final (the recorded-payload replay in `backend/tests/jobs/test_recorded_payloads.py` is the
+test that notices a DTO change).
+
+The reverse direction, an old API's task on the new worker, is safe except for one case Layer 4 closed,
+as long as the row is still `PROCESSING` when the task runs (see the sweep below): every new parameter
+and DTO field has a default, so an old task body binds (the audio job falls back to the job's own
+workspace, the stricter reading), and `CreateImagenDto` keeps `temperature`, which the old API still
+sends and upstream's DTO would have rejected (`extra="forbid"`). `backend/tests/jobs/test_recorded_payloads.py`
 replays task bodies recorded from `8c09b52`'s own codec through the new worker, one per registered job,
 with and without `media_index`. Two further rules from the same layer: the internal job endpoint now
 refuses unknown envelope fields (`RunJobRequest`), so a future envelope field has to reach every worker
 before any API sends it; and a retried batch is narrowed to the rows still `PROCESSING`, so a redelivery
 after a crash does not redo finished rows.
 
-Rule: pause the queue before step 1, keep it paused through the merge and the deploy, and resume it only
-when the API and the worker both serve the new revision at 100 percent. The frontend follows the backend.
+### The stuck-job sweep must be paused with the queue
+
+Cloud Scheduler job `cs-<env>-sweep-stuck-jobs` (`infra/modules/platform/main.tf`, schedule
+`*/10 * * * *`) calls `/internal/jobs/sweep`, which marks every `PROCESSING` generation row whose
+`created_at` is older than 40 minutes (`STUCK_JOB_STALE_AFTER` in `backend/src/common/job_policy.py`)
+`FAILED`. While the queue is paused the old API keeps creating `PROCESSING` rows and enqueueing tasks that
+wait in the queue. A window that outlasts 40 minutes (10 migration steps, the merge, a Cloud Build and
+the wait for 100 percent will usually do that) gets those rows failed by the sweep, and when the queue
+resumes the worker answers `skipped` for any row that is no longer `PROCESSING`, so the task never runs.
+The user sees a failed generation that was never attempted.
+
+So the sweep is paused with the queue and resumed last:
+
+- Pause: `gcloud scheduler jobs pause cs-<env>-sweep-stuck-jobs --location <region>` and the queue
+  `cs-<env>-generation` (`gcloud tasks queues pause`). Do not run the admin "cleanup stuck jobs" action
+  during the window either; it applies the same 40-minute rule.
+- Resume, in this order: the queue first, then the sweep job once the queue's backlog has drained. A
+  backlog that takes more than 40 minutes to drain would otherwise be failed by the first sweep.
+- With the sweep paused, a worker that really died leaves a row `PROCESSING` until the sweep resumes.
+  That is accepted for the length of the window.
+
+Rule: pause the queue and the sweep before step 1, keep both paused through the merge and the deploy, and
+resume the queue only when the API and the worker both serve the new revision at 100 percent, then the
+sweep. The frontend follows the backend.
 
 ## The merge commit rule
 
@@ -230,27 +347,54 @@ The merge base must be `8a8a5f7` (upstream's merge of develop, the `v26.12.08` t
 else the merge was not a merge commit, or `main` was rewritten; stop before deploying. The repository
 setting that allows merge commits was inferred from the Phase 1 merge (`8c09b52` is one) and not read.
 
-## Cutover order, as this stack needs it
+## Cutover order
 
-The plan's Phase 3 is the authority; this is the order with the corrections found while writing the
-scripts.
+The order, with the plan's Phase 3 written out and the corrections found while writing the scripts. The
+rehearsal comes first and is Max's, with an agent writing the scripts.
 
-1. Rehearse on a throwaway Cloud SQL instance restored from a prod snapshot: owner checks, then the ten
-   steps with timings and lock waits, the invariant after step 8, the old-code script against it
-   (`--old-ref 8c09b52`), worker memory with a workbench render and an NB3 batch.
-2. Infra-config (separate repo): `RUN_MIGRATIONS_ON_STARTUP=false`, `ENABLE_WORKFLOWS=false`,
-   `ENABLE_AGENTS=false`, `WORKFLOW_TOKEN_ENCRYPTION_KEY` unset, memory from the rehearsal.
-3. Slack notice to the creative team; backup and a point-in-time marker; pause the queue and wait for
-   in-flight jobs to finish.
+**A. Rehearsal** on a throwaway Cloud SQL instance restored from a prod snapshot:
+
+1. Owner checks (above).
+2. The 10 steps with durations and lock waits; steps 1, 6 and 10 end to end with a concurrent read and
+   insert on `media_items`.
+3. The invariant after step 8; `old_code_schema_probe.py` against the instance after each step.
+4. Size the worker: memory with a workbench timeline render (it now runs on the worker) and an NB3 batch.
+   The plan assumed 2 GiB is enough and left it unmeasured.
+5. Rerun `old_code_on_new_schema.sh` locally on the final tip of the integration branch.
+
+**B. Infra-config** (a separate repo and its own change window): `RUN_MIGRATIONS_ON_STARTUP=false`,
+`ENABLE_WORKFLOWS=false`, `ENABLE_AGENTS=false`, `WORKFLOW_TOKEN_ENCRYPTION_KEY` unset, worker memory from
+the rehearsal.
+
+**C. Cutover:**
+
+1. Slack notice to the creative team, drafted for the stakeholder channel: the window, upstream's folder
+   ownership gates (non-admins manage only folders they created and move only items they own), Nano
+   Banana 3 as the new default image model if the smoke test passed, workflows hidden for now.
+2. Backup and a point-in-time marker.
+3. Pause the Cloud Tasks queue `cs-<env>-generation` **and** the Cloud Scheduler job
+   `cs-<env>-sweep-stuck-jobs`, then wait for in-flight jobs to finish. A job gets 2 attempts of 900
+   seconds plus backoff, about 31 minutes at most.
 4. Steps 1 to 10, one `alembic upgrade` each. The old API and worker keep serving; the old code is safe
-   at every stop (see above). Backup marker again before step 3.
-5. Run the invariant after step 8, and `alembic heads` against the database once finished
-   (`SELECT version_num FROM alembic_version` returns only `d4f9a2b7c1e3`).
+   at every stop (see above). Another backup marker before step 3 (the lossy one). Expect writes to
+   `media_items` to wait at steps 1, 5, 6 and 10 and reads at steps 1, 6 and 10.
+5. Run the invariant after step 8 (with the cutoff, see above), and when step 10 is done confirm the
+   database is at the head with `alembic current` (prints `d4f9a2b7c1e3 (head)`) or
+   `SELECT version_num FROM alembic_version`, which returns only `d4f9a2b7c1e3`. Do not use
+   `alembic heads`: it reads the migration files, never the database, and reports the same head
+   whether or not the steps ran.
 6. Merge the integration PR with a merge commit; check the merge base.
-7. Deploy backend and worker; wait for both at 100 percent on the new revision; then the frontend;
-   then resume the queue.
-8. Smoke tests, then a stated point-of-no-return window: after it, restoring the backup discards every
+7. Deploy backend and worker; wait for both at 100 percent on the new revision; then the frontend.
+   Keep the queue and the sweep paused until then.
+8. Resume the queue, then (once its backlog has drained) the sweep scheduler job.
+9. Smoke tests, then a stated point-of-no-return window: after it, restoring the backup discards every
    generation and favorite written since cutover.
+
+**D. After** (not part of this stack): enable the `FORK_SURFACE.md` CI gate on `git diff v26.12.08 HEAD`;
+rebuild the sync bot to build "upstream tag plus manifest plus codemod" and open a PR with the hazard
+report (it replaces PR #90); let Dependabot regenerate against the new base; revisit #78 (private IP) as
+its own infra project. Un-hiding workflows, enabling agents and flipping `GENERATION_PRIVATE_FIRST` are
+separate changes (see "Decisions this handoff relies on").
 
 The fork's startup check is still in place on the integration branch: `run_pending_migrations()` in
 `backend/src/database_migrations.py` runs `check_schema_head` on every startup, including with
@@ -264,4 +408,4 @@ deploying before step 10 fails to start instead of half working.
   checks.
 - Running any `downgrade()`.
 - The sync bot rebuild, the `FORK_SURFACE.md` CI gate on `git diff v26.12.08 HEAD`, and un-hiding
-  workflows or agents. Those are Phase 3 "after" work in the plan.
+  workflows or agents (cutover order, D).

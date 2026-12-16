@@ -29,6 +29,14 @@
 --
 -- Run right after the migration, before the job queue resumes:
 --     psql -v ON_ERROR_STOP=1 -f item_lineage_invariant.sql "$DATABASE_URL"
+--
+-- On prod, pass a cutoff: the old API keeps writing media_items rows after the
+-- backfill and has no item_lineage code, so those rows would read as missing
+-- edges. Set it to the time just before the backfill's migration started:
+--     psql -v ON_ERROR_STOP=1 -v lineage_cutoff='2026-12-17 03:00:00+00' -f ...
+-- With it, only media_items rows created before it (and the item_lineage rows
+-- the backfill copied from them, which carry the same created_at) are compared.
+-- Without it every row counts.
 -- It only reads. It exits non-zero (psql exit status 3) when a check fails,
 -- after printing the offending keys.
 --
@@ -37,6 +45,11 @@
 -- the same code from the same JSON columns match.
 
 \set ON_ERROR_STOP on
+
+\if :{?lineage_cutoff}
+\else
+    \set lineage_cutoff infinity
+\endif
 
 CREATE TEMP TABLE _lineage_derived ON COMMIT PRESERVE ROWS AS
 WITH raw_edges AS (
@@ -64,6 +77,7 @@ WITH raw_edges AS (
         END
     ) AS sa_elem
     WHERE jsonb_typeof(sa_elem) = 'object'
+      AND mi.created_at < :'lineage_cutoff'::timestamptz
     UNION ALL
     SELECT
         mi.workspace_id,
@@ -98,6 +112,7 @@ WITH raw_edges AS (
         END
     ) AS smi_elem
     WHERE jsonb_typeof(smi_elem) = 'object'
+      AND mi.created_at < :'lineage_cutoff'::timestamptz
 ),
 deduped AS (
     SELECT DISTINCT ON (
@@ -117,6 +132,7 @@ CREATE TEMP TABLE _lineage_actual ON COMMIT PRESERVE ROWS AS
 SELECT workspace_id, child_type, child_id, parent_type, parent_id, parent_index,
        COUNT(*) AS edges
 FROM item_lineage
+WHERE created_at < :'lineage_cutoff'::timestamptz
 GROUP BY workspace_id, child_type, child_id, parent_type, parent_id, parent_index;
 
 CREATE TEMP TABLE _lineage_result (

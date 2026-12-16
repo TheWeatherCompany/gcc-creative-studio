@@ -223,13 +223,36 @@ else
 fi
 save_report "$WORK_DIR/invariant.log" invariant.log
 
-step "Negative control: the invariant must fail when an edge is missing"
-if psql_db -v ON_ERROR_STOP=1 -c "BEGIN" \
-  -c "DELETE FROM item_lineage WHERE id = (SELECT min(id) FROM item_lineage)" \
-  -f "$SCRIPT_DIR/item_lineage_invariant.sql" >/dev/null 2>&1; then
+step "Negative control: the invariant must fail, with its own message, when an edge is missing"
+# One psql session, so the BEGIN and the DELETE are in force when the file runs
+# and everything rolls back when the session ends. The DELETE reports how many
+# rows it removed; the run only counts if exactly one went and the failure is
+# the invariant's own, not a connection or SQL error.
+if control_out=$(psql_db -v ON_ERROR_STOP=1 -c "BEGIN" \
+  -c "WITH d AS (DELETE FROM item_lineage WHERE id = (SELECT min(id) FROM item_lineage) RETURNING 1) SELECT 'deleted=' || count(*) AS control FROM d" \
+  -f "$SCRIPT_DIR/item_lineage_invariant.sql" 2>&1); then
   fail "item_lineage invariant passed with an edge deleted (it cannot fail)"
+elif [[ "$control_out" != *"deleted=1"* ]]; then
+  echo "$control_out" | tail -5
+  fail "negative control did not delete exactly one item_lineage row"
+elif [[ "$control_out" != *"item_lineage invariant failed: edges missing from item_lineage=1"* ]]; then
+  echo "$control_out" | tail -5
+  fail "negative control failed for a reason other than the invariant's own message"
 else
-  echo "invariant failed as it should with one edge deleted"
+  echo "invariant failed with its own message after one edge was deleted"
+fi
+
+step "Cutoff control: a row the old API writes after step 8 is missing an edge, unless the cutoff excludes it"
+cutoff="$(psql_db -At -c "SELECT now()")"
+late_row="INSERT INTO media_items (workspace_id, user_email, user_id, mime_type, model, aspect_ratio, status, gcs_uris, thumbnail_uris, source_media_items) VALUES (1, 'late@example.com', 1, 'image/png', 'gemini-3-pro-image-preview', '1:1', 'processing', ARRAY[]::varchar[], ARRAY[]::varchar[], '[{\"media_item_id\": 1, \"media_index\": 0, \"role\": \"input\"}]')"
+if psql_db -v ON_ERROR_STOP=1 -c "BEGIN" -c "$late_row" \
+  -f "$SCRIPT_DIR/item_lineage_invariant.sql" >/dev/null 2>&1; then
+  fail "a media item written after the backfill did not read as a missing edge without a cutoff"
+elif ! psql_db -v ON_ERROR_STOP=1 -v lineage_cutoff="$cutoff" -c "BEGIN" -c "$late_row" \
+  -f "$SCRIPT_DIR/item_lineage_invariant.sql" >/dev/null 2>&1; then
+  fail "the invariant still failed with a cutoff before the late media item"
+else
+  echo "the late row fails the invariant without a cutoff and passes with one"
 fi
 
 # --- The old suite ----------------------------------------------------------

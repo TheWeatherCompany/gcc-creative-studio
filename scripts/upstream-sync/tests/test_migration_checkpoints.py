@@ -177,3 +177,27 @@ def test_the_folders_tie_in_is_in_the_first_step(graph):
     start, checkpoints = script_checkpoints()
     first = applied_per_step(graph, start, checkpoints)[0]
     assert "d4e5f6a7b8c9" in first
+
+
+def test_handoff_prose_names_the_graphs_head_and_counts(graph):
+    """The sentences an operator reads and checks prod against must not go stale.
+
+    The head the doc says the database ends at, the number of new revisions and
+    the number of steps are free text, so a new migration would otherwise leave
+    them wrong while every table test still passes.
+    """
+    text = HANDOFF.read_text(encoding="utf-8")
+    start, checkpoints = script_checkpoints()
+    children = {parent for parents in graph.values() for parent in parents}
+    (head,) = [revision for revision in graph if revision not in children]
+    new_revisions = len(graph) - len({start} | ancestors(graph, start))
+
+    assert f"one head, `{head}`" in text
+    assert f"{new_revisions} revision files are new" in text
+    assert re.findall(r"prints `([0-9a-f]{12}) \(head\)`", text) == [head]
+    assert re.findall(r"returns only `([0-9a-f]{12})`", text) == [head]
+    step_counts = re.findall(
+        r"\b(\d+) (?:migration )?(?:steps|checkpoints)\b", text
+    )
+    assert step_counts
+    assert set(step_counts) == {str(len(checkpoints))}
