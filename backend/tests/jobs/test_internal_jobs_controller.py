@@ -145,7 +145,13 @@ def test_a_delivery_must_name_its_rows_one_way(client, ids):
 
 @pytest.mark.parametrize(
     "setup",
-    ["unknown job", "undecodable arguments", "signature drift", "batch"],
+    [
+        "unknown job",
+        "undecodable arguments",
+        "signature drift",
+        "batch",
+        "unknown envelope field",
+    ],
 )
 def test_an_unreadable_delivery_fails_the_row_without_retrying(client, setup):
     http, gcs, _, fail, resolve = client
@@ -155,6 +161,10 @@ def test_an_unreadable_delivery_fails_the_row_without_retrying(client, setup):
     elif setup == "batch":
         body, failed = BATCH_BODY, [5, 6]
         resolve.side_effect = UnknownJobError("x")
+    elif setup == "unknown envelope field":
+        # A newer API's envelope: FastAPI's own 422 would be retried with the
+        # row left PROCESSING, so the handler refuses it and fails the row.
+        body = {**BODY, "added_upstream": 1}
     elif setup == "undecodable arguments":
         gcs.download_bytes_from_gcs.return_value = None
     else:

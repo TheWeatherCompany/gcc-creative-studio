@@ -26,8 +26,8 @@ import logging
 from functools import partial
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, ConfigDict
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.common.storage_service import GcsService
@@ -60,14 +60,23 @@ class RunJobRequest(BaseModel):
     """A single-ID job sends media_item_id; a batch job, media_item_ids."""
 
     # Fields an API adds to the envelope need a worker that reads them, so
-    # an unknown one is refused rather than ignored. kwargs stays open: job
-    # signature drift is caught when the arguments are bound.
+    # an unknown one is refused rather than ignored (run_job fails the rows;
+    # FastAPI's 422 would be retried). kwargs stays open: job signature
+    # drift is caught when the arguments are bound.
     model_config = ConfigDict(extra="forbid")
 
     job: str
     media_item_id: int | None = None
     media_item_ids: list[int] | None = None
     kwargs: dict[str, Any]
+
+
+def _named_ids(payload: dict[str, Any]) -> list[int]:
+    """The row IDs an envelope that failed validation still names."""
+    ids = payload.get("media_item_ids")
+    if not isinstance(ids, list):
+        ids = [payload.get("media_item_id")]
+    return [i for i in ids if isinstance(i, int) and not isinstance(i, bool)]
 
 
 def _load_staged(gcs: GcsService, uri: str) -> bytes:
@@ -79,10 +88,23 @@ def _load_staged(gcs: GcsService, uri: str) -> bytes:
 
 @router.post("/run")
 async def run_job(
-    body: RunJobRequest,
     request: Request,
+    payload: dict[str, Any] = Body(...),
     db: AsyncSession = Depends(get_db),
 ):
+    try:
+        body = RunJobRequest.model_validate(payload)
+    except ValidationError:
+        # Validated here rather than by FastAPI: its 422 is retried by Cloud
+        # Tasks until the queue gives up, with the rows left PROCESSING.
+        ids = _named_ids(payload)
+        logger.exception(
+            "Rejected a job envelope.",
+            extra={"json_fields": {"media_ids": ids}},
+        )
+        for rejected_id in ids:
+            await fail_processing_job(db, rejected_id, JOB_REJECTED_MESSAGE)
+        return {"status": "rejected"}
     if (body.media_item_id is None) == (not body.media_item_ids):
         raise HTTPException(
             status_code=400,
