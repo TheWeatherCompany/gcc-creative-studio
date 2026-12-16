@@ -91,6 +91,7 @@ import {ProjectStateService} from './services/project-state.service';
   templateUrl: './workbench.component.html',
   styleUrls: ['./workbench.component.scss'],
   providers: [ProjectStateService],
+  standalone: false,
 })
 export class WorkbenchComponent implements OnInit, OnDestroy {
   // Signals for State

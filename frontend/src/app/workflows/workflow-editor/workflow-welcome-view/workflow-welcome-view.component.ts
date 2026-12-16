@@ -34,6 +34,7 @@ export type WelcomeTab = 'all' | 'predefined' | 'user';
   selector: 'app-workflow-welcome-view',
   templateUrl: './workflow-welcome-view.component.html',
   styleUrls: ['./workflow-welcome-view.component.scss'],
+  standalone: false,
 })
 export class WorkflowWelcomeViewComponent implements OnInit {
   @Input() canClose = false;

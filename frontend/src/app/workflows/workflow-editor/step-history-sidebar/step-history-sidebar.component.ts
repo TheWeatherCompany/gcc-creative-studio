@@ -54,6 +54,7 @@ const EMPTY_RECORD: DynamicStepRecord = {};
   selector: 'app-step-history-sidebar',
   templateUrl: './step-history-sidebar.component.html',
   styleUrls: ['./step-history-sidebar.component.scss'],
+  standalone: false,
 })
 export class StepHistorySidebarComponent {
   private readonly entryState = signal<StepEntry | null>(null);

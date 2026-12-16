@@ -29,6 +29,7 @@ export interface CreateFolderDialogData {
   selector: 'app-create-folder-dialog',
   templateUrl: './create-folder-dialog.component.html',
   styleUrls: ['./create-folder-dialog.component.scss'],
+  standalone: false,
 })
 export class CreateFolderDialogComponent implements OnInit {
   folderName = '';

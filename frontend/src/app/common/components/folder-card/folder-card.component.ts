@@ -31,6 +31,7 @@ import {Folder, GalleryDragPayload} from '../../models/folder.model';
   selector: 'app-folder-card',
   templateUrl: './folder-card.component.html',
   styleUrl: './folder-card.component.scss',
+  standalone: false,
 })
 export class FolderCardComponent {
   @Input() folder!: Folder;

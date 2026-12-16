@@ -45,6 +45,7 @@ const DEFAULT_EMPTY_MEDIA_MESSAGE = 'At least one input is required';
   selector: 'app-step-media-input',
   templateUrl: './step-media-input.component.html',
   styleUrls: ['./step-media-input.component.scss'],
+  standalone: false,
 })
 export class StepMediaInputComponent implements OnInit {
   @Input() control!: AbstractControl;

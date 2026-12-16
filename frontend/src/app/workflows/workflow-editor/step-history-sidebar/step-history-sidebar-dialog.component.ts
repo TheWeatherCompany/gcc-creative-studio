@@ -28,6 +28,7 @@ import {StepHistorySidebarDialogData} from './step-history-sidebar.models';
   selector: 'app-step-history-sidebar-dialog',
   templateUrl: './step-history-sidebar-dialog.component.html',
   styles: [':host { display: block; height: 100%; }'],
+  standalone: false,
 })
 export class StepHistorySidebarDialogComponent {
   /** Live entry of the inspected step. */

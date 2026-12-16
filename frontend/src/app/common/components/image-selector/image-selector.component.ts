@@ -93,6 +93,7 @@ const FOLDER_PATH_SEPARATOR = ' / ';
   selector: 'app-image-selector',
   templateUrl: './image-selector.component.html',
   styleUrls: ['./image-selector.component.scss'],
+  standalone: false,
 })
 export class ImageSelectorComponent implements OnInit {
   isUploading = false;

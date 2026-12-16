@@ -59,6 +59,7 @@ export interface CopyToFolderDialogResult {
   selector: 'app-copy-to-folder-dialog',
   templateUrl: './copy-to-folder-dialog.component.html',
   styleUrl: './copy-to-folder-dialog.component.scss',
+  standalone: false,
 })
 export class CopyToFolderDialogComponent implements OnInit {
   folderOptions: FlattenedFolderOption[] = [];

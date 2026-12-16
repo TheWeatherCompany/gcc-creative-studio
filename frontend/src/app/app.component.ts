@@ -52,6 +52,7 @@ import {MediaUploadService} from './common/services/media-upload/media-upload.se
       ]),
     ]),
   ],
+  standalone: false,
 })
 export class AppComponent {
   title = 'creative-studio';

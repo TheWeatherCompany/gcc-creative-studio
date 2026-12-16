@@ -29,6 +29,7 @@ import {resolveFeedbackFormUrl} from '../../config/feedback-config';
   templateUrl: './feedback-fab.component.html',
   styleUrl: './feedback-fab.component.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,
+  standalone: false,
 })
 export class FeedbackFabComponent {
   /** Effective form URL; empty string hides the button. */

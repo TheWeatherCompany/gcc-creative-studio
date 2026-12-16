@@ -42,6 +42,7 @@ export interface SaveTemplateDialogResult {
   selector: 'app-save-template-modal',
   templateUrl: './save-template-modal.component.html',
   styleUrls: ['./save-template-modal.component.scss'],
+  standalone: false,
 })
 export class SaveTemplateModalComponent {
   readonly templateForm: FormGroup;

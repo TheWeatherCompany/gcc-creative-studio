@@ -164,6 +164,7 @@ interface DraggedEdgeCacheEntry {
   templateUrl: './workflow-editor.component.html',
   styleUrls: ['./workflow-editor.component.scss'],
   providers: [WorkflowFormService, WorkflowFolderTreeStore],
+  standalone: false,
 })
 export class WorkflowEditorComponent
   implements OnInit, AfterViewInit, OnDestroy

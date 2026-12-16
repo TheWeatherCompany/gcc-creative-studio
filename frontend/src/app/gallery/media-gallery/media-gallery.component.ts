@@ -114,6 +114,7 @@ import {
       ]),
     ]),
   ],
+  standalone: false,
 })
 export class MediaGalleryComponent
   implements OnInit, OnChanges, OnDestroy, AfterViewInit

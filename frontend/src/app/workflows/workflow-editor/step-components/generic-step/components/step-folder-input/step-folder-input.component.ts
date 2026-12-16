@@ -104,6 +104,7 @@ function buildFolderDomNames(prefix: FolderDomPrefix): FolderDomNames {
   selector: 'app-step-folder-input',
   templateUrl: './step-folder-input.component.html',
   styleUrls: ['./step-folder-input.component.scss'],
+  standalone: false,
 })
 export class StepFolderInputComponent {
   /** The step's input control (folder id, link or `null`). */

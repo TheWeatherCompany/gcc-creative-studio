@@ -20,6 +20,7 @@ import {AdminVersionService} from '../admin-version.service';
 @Component({
   selector: 'app-admin-version-banner',
   templateUrl: './admin-version-banner.component.html',
+  standalone: false,
 })
 export class AdminVersionBannerComponent implements OnInit {
   readonly isBrowserAdmin: AdminVersionService['isAdmin'];

@@ -28,6 +28,7 @@ import {filter} from 'rxjs';
   selector: 'app-upload-progress-widget',
   templateUrl: './upload-progress-widget.component.html',
   styleUrls: ['./upload-progress-widget.component.scss'],
+  standalone: false,
 })
 export class UploadProgressWidgetComponent {
   readonly isExpanded = signal<boolean>(true);

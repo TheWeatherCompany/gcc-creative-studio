@@ -57,6 +57,7 @@ export interface MoveToFolderDialogResult {
   selector: 'app-move-to-folder-dialog',
   templateUrl: './move-to-folder-dialog.component.html',
   styleUrls: ['./move-to-folder-dialog.component.scss'],
+  standalone: false,
 })
 export class MoveToFolderDialogComponent implements OnInit {
   folderOptions: FlattenedFolderOption[] = [];

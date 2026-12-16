@@ -105,6 +105,7 @@ const SOURCE_ROLE_BADGES: Record<string, string> = {
   selector: 'app-media-detail',
   templateUrl: './media-detail.component.html',
   styleUrls: ['./media-detail.component.scss'],
+  standalone: false,
 })
 export class MediaDetailComponent implements OnDestroy {
   private routeSub?: Subscription;

@@ -46,6 +46,7 @@ import {
   selector: 'app-workspace-switcher',
   templateUrl: './workspace-switcher.component.html',
   styleUrls: ['./workspace-switcher.component.scss'],
+  standalone: false,
 })
 export class WorkspaceSwitcherComponent implements OnInit, OnDestroy {
   private readonly destroy$ = new Subject<void>();
