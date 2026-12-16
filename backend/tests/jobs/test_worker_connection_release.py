@@ -379,3 +379,76 @@ def test_concatenation_job_releases_its_connection_while_it_downloads(probe):
 
     assert len(probe.held_during_call) == 2
     probe.assert_released_and_completed()
+
+
+def test_uploaded_nb3_upscale_job_releases_its_connection_during_the_upscale(
+    probe, monkeypatch
+):
+    """The upload's own writes open a transaction; it is ended before the
+    upstream NB3 upscale call, which runs for minutes."""
+    monkeypatch.setattr(
+        "src.images.imagen_service.config_service.NANO_BANANA_3_MODEL_ID",
+        "gemini-nano-banana-3",
+    )
+
+    class _Uploader:
+        def __init__(self, **_):
+            pass
+
+        async def upload_asset(self, **_):
+            # Like the real upload, this reads and writes through the session.
+            await probe.sessions[0].execute(text("SELECT 1"))
+            assert probe.sessions[0].in_transaction()
+            return SimpleNamespace(
+                id=7,
+                gcs_uri="gs://bucket/source.png",
+                original_gcs_uri="gs://bucket/source.png",
+                titles=[],
+                descriptions=[],
+            )
+
+    async def nb3_upscale(*args, **kwargs):
+        return probe.record(("png", "image/png", "gs://bucket/up.png"))(
+            *args, **kwargs
+        )
+
+    with (
+        patch(
+            "src.images.imagen_service.WorkerDatabase",
+            probe.worker_database(),
+        ),
+        patch("src.images.imagen_service.MediaRepository", probe.repository()),
+        patch(
+            "src.images.imagen_service.SourceAssetRepository",
+            probe.repository(),
+        ),
+        patch("src.images.imagen_service.GcsService"),
+        patch("src.images.imagen_service.IamSignerCredentials"),
+        patch("src.images.imagen_service.GeminiService"),
+        patch("src.images.imagen_service.ImagenService"),
+        patch(
+            "src.source_assets.source_asset_service.SourceAssetService",
+            _Uploader,
+        ),
+        patch(
+            "src.images.imagen_service.upscale_bytes_via_nb3",
+            side_effect=nb3_upscale,
+        ),
+        patch(
+            "src.images.imagen_service.generate_image_thumbnail_from_gcs",
+            return_value="gs://bucket/thumb.png",
+        ),
+    ):
+        _process_upload_upscale_in_background(
+            media_item_id=1,
+            workspace_id=1,
+            user=USER,
+            gcs_uri="gs://bucket/source.png",
+            file_bytes=b"png",
+            filename="in.png",
+            upscale_factor="x2",
+            aspect_ratio=None,
+            source_asset_id=None,
+        )
+
+    probe.assert_released_and_completed()

@@ -837,8 +837,9 @@ async def test_clone_folder_structure_walk_is_bounded_and_refuses_a_truncated_on
         )
 
     assert exc_info.value.status_code == 409
-    params = db.execute.call_args_list[0].args[1]
+    statement, params = db.execute.call_args_list[0].args
     assert params["depth_ceiling"] == FOLDER_WALK_DEPTH_CEILING
+    assert "d.depth < :depth_ceiling" in str(statement)
 
 
 @pytest.mark.anyio
