@@ -16,14 +16,21 @@
 Upstream's ``d4e5f6a7b8c9`` revises both ``7a8b9c0d1e2f`` (upstream) and our
 ``651c4819409e``, so prod (at ``651c4819409e``) upgrades along upstream's
 graph to a single head. The schema test proves that path ends in the same
-schema as a fresh database. It needs an embedded Postgres from ``pgserver``,
-which is not a project dependency, so it skips unless run with
-``uv run --with pgserver pytest tests/alembic/test_fork_tie_in.py``.
+schema as a fresh database.
+
+The schema test needs a Postgres server and a ``pg_dump`` of the same major
+version. With ``DB_HOST`` set (CI's service database) it uses that server and
+``PG_DUMP`` (default ``pg_dump`` on PATH). Otherwise it starts an embedded
+server from ``pgserver``, which is not a project dependency:
+``uv run --with pgserver pytest tests/alembic/test_fork_tie_in.py``. Under
+``REQUIRE_POSTGRES_TESTS=1`` a missing server or ``pg_dump`` fails the test
+instead of skipping it.
 """
 
 import asyncio
 import difflib
 import os
+import shutil
 import socket
 import subprocess
 from collections.abc import Iterator
@@ -35,6 +42,7 @@ from alembic.script import ScriptDirectory
 
 from tests.postgres_harness import (
     connect_throwaway_db,
+    drop_throwaway_db,
     in_worker_thread,
     recreate_throwaway_db,
     run_alembic_upgrade,
@@ -74,10 +82,30 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
+def _unavailable(reason: str) -> None:
+    if os.environ.get("REQUIRE_POSTGRES_TESTS") == "1":
+        pytest.fail(f"Postgres required (REQUIRE_POSTGRES_TESTS=1): {reason}")
+    pytest.skip(reason)
+
+
 @pytest.fixture(scope="module")
-def embedded_postgres(tmp_path_factory) -> Iterator[Path]:
+def pg_dump(tmp_path_factory) -> Iterator[str]:
+    """The pg_dump to use, with DB_* pointing at a server it can dump."""
+    if os.environ.get("DB_HOST"):
+        binary = shutil.which(os.environ.get("PG_DUMP", "pg_dump"))
+        if binary is None:
+            _unavailable("DB_HOST is set but no pg_dump was found")
+        yield binary
+        return
+    try:
+        import pgserver  # pylint: disable=import-outside-toplevel
+    except ImportError:
+        _unavailable("no DB_HOST and pgserver is not installed")
+    yield from _embedded_postgres(pgserver, tmp_path_factory)
+
+
+def _embedded_postgres(pgserver, tmp_path_factory) -> Iterator[str]:
     """A throwaway Postgres on a loopback TCP port, stopped in `finally`."""
-    pgserver = pytest.importorskip("pgserver")
     bin_dir = Path(pgserver.__file__).parent / "pginstall" / "bin"
     data_dir = tmp_path_factory.mktemp("tie_in_pg") / "data"
     port = _free_port()
@@ -115,7 +143,7 @@ def embedded_postgres(tmp_path_factory) -> Iterator[Path]:
             mp.setenv("DB_PORT", str(port))
             mp.setenv("DB_USER", "postgres")
             mp.setenv("DB_PASS", "")
-            yield bin_dir
+            yield str(bin_dir / "pg_dump")
     finally:
         subprocess.run(
             [
@@ -215,10 +243,10 @@ async def _seed_prod_shaped(db_name: str) -> None:
         await conn.close()
 
 
-def _schema_dump(bin_dir: Path, db_name: str) -> list[str]:
+def _schema_dump(pg_dump_bin: str, db_name: str) -> list[str]:
     result = subprocess.run(
         [
-            str(bin_dir / "pg_dump"),
+            pg_dump_bin,
             "--schema-only",
             "--no-owner",
             "--no-privileges",
@@ -233,6 +261,7 @@ def _schema_dump(bin_dir: Path, db_name: str) -> list[str]:
         check=True,
         capture_output=True,
         text=True,
+        env={**os.environ, "PGPASSWORD": os.environ.get("DB_PASS", "")},
     )
     # Newer pg_dump builds add a random \restrict key per run.
     lines = [
@@ -268,23 +297,27 @@ def _ignore_column_order(lines: list[str]) -> list[str]:
     return normalized
 
 
-def test_prod_shaped_upgrade_matches_a_fresh_schema(embedded_postgres):
+def test_prod_shaped_upgrade_matches_a_fresh_schema(pg_dump):
     """Prod's path to head ends in the same schema as a fresh database.
 
     Prod upgrades from 651c4819409e with live rows; a fresh database runs the
     whole graph. A data-dependent migration step, or a tie-in that applies
     upstream's folders DDL in a different order, shows up as a schema diff.
     """
-    _run(recreate_throwaway_db(FRESH_DB))
-    run_alembic_upgrade(FRESH_DB, "head")
+    try:
+        _run(recreate_throwaway_db(FRESH_DB))
+        run_alembic_upgrade(FRESH_DB, "head")
 
-    _run(recreate_throwaway_db(PROD_SHAPED_DB))
-    run_alembic_upgrade(PROD_SHAPED_DB, PROD_REVISION)
-    _run(_seed_prod_shaped(PROD_SHAPED_DB))
-    run_alembic_upgrade(PROD_SHAPED_DB, "head")
+        _run(recreate_throwaway_db(PROD_SHAPED_DB))
+        run_alembic_upgrade(PROD_SHAPED_DB, PROD_REVISION)
+        _run(_seed_prod_shaped(PROD_SHAPED_DB))
+        run_alembic_upgrade(PROD_SHAPED_DB, "head")
 
-    fresh = _schema_dump(embedded_postgres, FRESH_DB)
-    prod_shaped = _schema_dump(embedded_postgres, PROD_SHAPED_DB)
+        fresh = _schema_dump(pg_dump, FRESH_DB)
+        prod_shaped = _schema_dump(pg_dump, PROD_SHAPED_DB)
+    finally:
+        for name in (FRESH_DB, PROD_SHAPED_DB):
+            _run(drop_throwaway_db(name))
 
     diff = "\n".join(
         difflib.unified_diff(fresh, prod_shaped, "fresh", "prod-shaped", n=2)
