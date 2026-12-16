@@ -35,7 +35,7 @@ import {WorkflowListComponent} from './workflows/workflow-list/workflow-list.com
 import {WorkbenchComponent} from './workbench/workbench.component';
 import {UpscaleComponent} from './upscale/upscale.component';
 
-const routes: Routes = [
+export const routes: Routes = [
   {path: 'login', component: LoginComponent},
   {path: 'login/callback', component: AuthCallbackComponent},
   {path: '', component: HomeComponent, canActivate: [AuthGuardService]},
