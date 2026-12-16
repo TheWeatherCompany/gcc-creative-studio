@@ -94,7 +94,7 @@ describe('PREDEFINED_WORKFLOW_TEMPLATES', () => {
         .toBe(DEFAULT_IMAGE_MODEL_ID);
       expect(step.settings['model'])
         .withContext(step.stepId)
-        .toBe('gemini-nano-banana-3');
+        .toBe('gemini-3.1-flash-image');
     });
   });
 });

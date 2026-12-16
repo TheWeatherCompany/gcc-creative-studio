@@ -50,11 +50,11 @@ describe('model-config Nano Banana 3 registry', () => {
     expect(caps.supportsUltraHighRef).toBeTrue();
     expect(caps.supportsVideoReference).toBeTrue();
 
+    expect(DEFAULT_IMAGE_MODEL_ID).toBe('gemini-3.1-flash-image');
     const defaultModel = MODEL_CONFIGS.find(
-      m => m.type === 'IMAGE' && m.value === DEFAULT_IMAGE_MODEL_ID,
+      m => m.type === 'IMAGE' && m.value === NANO_BANANA_3_MODEL_ID,
     );
     expect(defaultModel).toBeDefined();
-    expect(DEFAULT_IMAGE_MODEL_ID).toBe('gemini-nano-banana-3');
     expect(defaultModel!.capabilities.supportedResolutions).toEqual([
       '1K',
       '2K',

@@ -295,7 +295,7 @@ describe('HomeComponent', () => {
       expect(component.referenceImages[0].sourceAssetId).toBe(123);
     });
 
-    it('should fall back to gemini-nano-banana-3 on applyRemixState when generationModel is omitted or unknown', () => {
+    it('should fall back to the default model on applyRemixState when generationModel is omitted or unknown', () => {
       component.selectModel(
         MODEL_CONFIGS.find(m => m.value === 'gemini-3-pro-image')!,
       );
@@ -305,7 +305,7 @@ describe('HomeComponent', () => {
         aspectRatio: '1:1',
       });
       expect(component.searchRequest.generationModel).toBe(
-        'gemini-nano-banana-3',
+        'gemini-3.1-flash-image',
       );
 
       component.selectModel(
@@ -317,7 +317,7 @@ describe('HomeComponent', () => {
         aspectRatio: '1:1',
       });
       expect(component.searchRequest.generationModel).toBe(
-        'gemini-nano-banana-3',
+        'gemini-3.1-flash-image',
       );
     });
 
@@ -612,7 +612,7 @@ describe('HomeComponent', () => {
     component.resetAllFilters();
     expect(component.searchRequest.prompt).toBe('');
     expect(component.searchRequest.generationModel).toBe(
-      'gemini-nano-banana-3',
+      'gemini-3.1-flash-image',
     );
     expect(component.searchRequest.resolution).toBe('1K');
     expect(component.referenceImages.length).toBe(0);

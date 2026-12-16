@@ -654,7 +654,7 @@ describe('CharacterPanelComponent', () => {
       expect(searchService.searchImagen).toHaveBeenCalledWith(
         jasmine.objectContaining({
           prompt: 'A headshot of Noor',
-          generationModel: 'gemini-nano-banana-3',
+          generationModel: 'gemini-3.1-flash-image',
           aspectRatio: '9:16',
           resolution: '1K',
           numberOfMedia: 1,

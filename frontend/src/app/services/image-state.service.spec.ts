@@ -57,7 +57,7 @@ describe('ImageStateService', () => {
     const state = service.getState();
     expect(state.prompt).toBe('');
     expect(state.aspectRatio).toBe('1:1');
-    expect(state.model).toBe('gemini-nano-banana-3');
+    expect(state.model).toBe('gemini-3.1-flash-image');
     expect(state.numberOfMedia).toBe(1);
   });
 
@@ -121,7 +121,7 @@ describe('ImageStateService', () => {
     const consoleSpy = spyOn(console, 'error');
     service = TestBed.inject(ImageStateService);
     expect(service.getState().prompt).toBe('');
-    expect(service.getState().model).toBe('gemini-nano-banana-3');
+    expect(service.getState().model).toBe('gemini-3.1-flash-image');
     expect(setItemSpy).not.toHaveBeenCalled();
     expect(consoleSpy).toHaveBeenCalledWith(
       'Failed to load saved image state from localStorage',
@@ -362,12 +362,12 @@ describe('ImageStateService', () => {
     );
 
     service = TestBed.inject(ImageStateService);
-    expect(service.getState().model).toBe('gemini-nano-banana-3');
+    expect(service.getState().model).toBe('gemini-3.1-flash-image');
     expect(service.getState().resolution).toBe('1K');
     expect(service.getState().prompt).toBe('existing prompt');
 
     const persisted = JSON.parse(localStorage.getItem('image_state') || '{}');
-    expect(persisted.model).toBe('gemini-nano-banana-3');
+    expect(persisted.model).toBe('gemini-3.1-flash-image');
     expect(persisted.resolution).toBe('1K');
     expect(localStorage.getItem('image_state_nb3_default_migrated_v1')).toBe(
       '1',
@@ -406,7 +406,7 @@ describe('ImageStateService', () => {
 
   it('should start brand-new users on gemini-nano-banana-3, set migration flag, and keep explicit switch to Flash Lite across reloads', () => {
     service = TestBed.inject(ImageStateService);
-    expect(service.getState().model).toBe('gemini-nano-banana-3');
+    expect(service.getState().model).toBe('gemini-3.1-flash-image');
     expect(localStorage.getItem('image_state_nb3_default_migrated_v1')).toBe(
       '1',
     );
@@ -435,7 +435,7 @@ describe('ImageStateService', () => {
     expect(() => {
       service = new ImageStateService();
     }).not.toThrow();
-    expect(service.getState().model).toBe('gemini-nano-banana-3');
+    expect(service.getState().model).toBe('gemini-3.1-flash-image');
     expect(
       localStorage.getItem('image_state_nb3_default_migrated_v1'),
     ).toBeNull();
@@ -448,7 +448,7 @@ describe('ImageStateService', () => {
     spyOn(console, 'error');
 
     service = TestBed.inject(ImageStateService);
-    expect(service.getState().model).toBe('gemini-nano-banana-3');
+    expect(service.getState().model).toBe('gemini-3.1-flash-image');
     expect(localStorage.getItem('image_state_nb3_default_migrated_v1')).toBe(
       '1',
     );
