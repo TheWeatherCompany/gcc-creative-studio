@@ -235,12 +235,21 @@ export class WorkspaceStateService {
     return this.settled;
   }
 
-  setActiveWorkspaceId(workspaceId: number | null): void {
+  /**
+   * `persist: false` settles on the id for this page only, leaving the saved
+   * choice alone: for a null that means "could not load", not "no workspace".
+   */
+  setActiveWorkspaceId(
+    workspaceId: number | null,
+    options?: {persist?: boolean},
+  ): void {
     this.reconcileStorageUser();
     this.settled = true;
     this.activeWorkspaceId.set(workspaceId);
     this.activeWorkspaceIdSubject.next(workspaceId);
-    this.persistActiveWorkspaceId(workspaceId);
+    if (options?.persist !== false) {
+      this.persistActiveWorkspaceId(workspaceId);
+    }
   }
 
   getActiveWorkspaceId(): number | null {

@@ -187,9 +187,9 @@ export class WorkspaceSwitcherComponent implements OnInit, OnDestroy {
         }
         handleErrorSnackbar(this.snackBar, error, 'Could not load workspaces');
         // Settle on no workspace so the gallery can end in its empty state.
-        // Not setActiveWorkspace(null): that also forgets the saved workspace,
-        // and this failure may be transient.
-        this.workspaceStateService.setActiveWorkspaceId(null);
+        // Without persisting: a saved null would erase the user's saved
+        // workspace, and this failure may be transient.
+        this.workspaceStateService.setActiveWorkspaceId(null, {persist: false});
       },
     });
   }

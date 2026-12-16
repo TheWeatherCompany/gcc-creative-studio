@@ -730,9 +730,10 @@ describe('WorkspaceSwitcherComponent session readiness gate', () => {
     fixture.detectChanges();
     sessionReady$.next(true);
 
+    // Settled for this page, but the saved workspace stays for the next load.
     expect(
       TestBed.inject(WorkspaceStateService).setActiveWorkspaceId,
-    ).toHaveBeenCalledOnceWith(null);
+    ).toHaveBeenCalledOnceWith(null, {persist: false});
   });
 
   it('settles on no workspace when the list is empty', () => {
