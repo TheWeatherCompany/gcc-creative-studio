@@ -35,9 +35,11 @@ jobs:
     runs-on: ubuntu-latest
     # Upstream's tests under tests/e2e and its Postgres harness tests need a
     # real database. Same major version as prod Cloud SQL (POSTGRES_18).
+    # Pulled from AWS's public mirror of the official Docker image (same
+    # digest): anonymous Docker Hub pulls from shared runner IPs get refused.
     services:
       postgres:
-        image: postgres:18.7-alpine@sha256:5a7b763f3942d5a6fb42d1d966db8b86de69dfb6ebe7a95670231bc110622a9d
+        image: public.ecr.aws/docker/library/postgres:18.7-alpine@sha256:5a7b763f3942d5a6fb42d1d966db8b86de69dfb6ebe7a95670231bc110622a9d
         env:
           POSTGRES_DB: creative_studio
           POSTGRES_USER: studio_user
