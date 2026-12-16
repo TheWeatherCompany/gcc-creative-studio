@@ -195,6 +195,27 @@ describe('VideoComponent takes, paste and drop', () => {
     });
   });
 
+  describe('restoring saved takes', () => {
+    it('keeps more than one take on Omni after a reload', () => {
+      const store = TestBed.inject(VideoStateService) as unknown as {
+        getState: () => Record<string, unknown>;
+      };
+      const defaults = store.getState();
+      store.getState = () => ({
+        ...defaults,
+        model: 'gemini-omni-1.2-flash',
+        numberOfMedia: 4,
+      });
+
+      const reloadedFixture = TestBed.createComponent(VideoComponent);
+      reloadedFixture.detectChanges();
+
+      expect(
+        reloadedFixture.componentInstance.searchRequest.numberOfMedia,
+      ).toBe(4);
+    });
+  });
+
   describe('dropped and pasted files', () => {
     const veo = MODEL_CONFIGS.find(m => m.value === 'veo-3.1-generate-001')!;
     const file = (name: string, type = 'image/png') =>
