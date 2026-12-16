@@ -1961,3 +1961,54 @@ class TestWorkflowCollapsedState:
         )
         assert fetched is not None
         assert fetched.steps[0].collapsed is True
+
+
+class TestRunsWrittenBeforeTheUpgrade:
+    """Runs this fork wrote with `failed` or `scheduled` before the upgrade.
+
+    Upstream's service reads every run through WorkflowRunStatusEnum, so a
+    row whose status is not a member would fail the whole listing or detail
+    request. The enum keeps those two values readable.
+    """
+
+    @staticmethod
+    def _run(status: str) -> WorkflowRunModel:
+        now = datetime.datetime(2026, 6, 15, 12, 0, 0, tzinfo=datetime.UTC)
+        return WorkflowRunModel.model_validate(
+            {
+                "id": f"run-{status}",
+                "workflow_id": "id-123",
+                "user_id": 1,
+                "status": status,
+                "started_at": now,
+                "workflow_snapshot": {"name": "WF", "steps": []},
+            }
+        )
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("status", ["failed", "scheduled"])
+    async def test_list_runs_returns_a_legacy_status_row(
+        self, workflow_service, mock_run_repo, status
+    ):
+        mock_run_repo.list_by_workflow.return_value = (
+            [self._run(status)],
+            1,
+        )
+
+        page = await workflow_service.list_runs("id-123", 1, workspace_id=1)
+
+        assert [run.status for run in page.data] == [status]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("status", ["failed", "scheduled"])
+    async def test_run_details_load_a_legacy_status_row(
+        self, workflow_service, mock_run_repo, status
+    ):
+        mock_run_repo.get_by_id.return_value = self._run(status)
+
+        detail = await workflow_service.get_run_details(
+            "id-123", f"run-{status}", 1
+        )
+
+        assert detail is not None
+        assert detail.status == status

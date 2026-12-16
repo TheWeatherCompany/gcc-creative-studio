@@ -1635,3 +1635,59 @@ def test_generate_media_metadata_with_audio_profile_compacts_and_infers_audio_mi
             None,
         ],
     }
+
+
+@pytest.mark.parametrize(
+    ("requested", "sent"),
+    [
+        ("gemini-2.5-pro", "gemini-4-argon"),
+        ("gemini-2.5-flash", "gemini-4-hydrogen"),
+        ("gemini-3.7-flash", "gemini-3.7-flash"),
+    ],
+)
+def test_generate_text_maps_retired_model_before_vertex(
+    gemini_service, requested, sent
+):
+    gemini_service.client.models.generate_content.return_value = MagicMock(
+        text="ok"
+    )
+
+    gemini_service.generate_text("Hello", model_id=requested)
+
+    kwargs = gemini_service.client.models.generate_content.call_args.kwargs
+    assert kwargs["model"] == sent
+
+
+def test_default_rewriter_model_is_gemini_4(gemini_service):
+    assert gemini_service.rewriter_model == "gemini-4-argon"
+
+
+def test_env_override_to_retired_model_still_reaches_vertex_mapped():
+    """A deployed GEMINI_MODEL_ID=gemini-2.5-pro must not reach Vertex as is,
+    for the rewrite path or for brand-guideline extraction.
+    """
+    with (
+        patch(
+            "src.multimodal.gemini_service.GeminiModelSetup.init"
+        ) as mock_init,
+        patch("src.multimodal.gemini_service.config_service") as mock_cfg,
+    ):
+        mock_cfg.GEMINI_MODEL_ID = "gemini-2.5-pro"
+        client = MagicMock()
+        client.models.generate_content.return_value = MagicMock(
+            text='{"prompt": "x"}'
+        )
+        mock_init.return_value = client
+        service = GeminiService()
+
+    service.generate_structured_prompt(
+        original_prompt="test",
+        target_type=PromptTargetEnum.IMAGE,
+        prompt_template="enhance:",
+    )
+    service.extract_brand_info_from_pdf("gs://bucket/file.pdf")
+
+    sent = [
+        c.kwargs["model"] for c in client.models.generate_content.call_args_list
+    ]
+    assert sent == ["gemini-4-argon", "gemini-4-argon"]

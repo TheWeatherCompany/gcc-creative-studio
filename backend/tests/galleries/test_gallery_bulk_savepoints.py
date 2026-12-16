@@ -21,7 +21,7 @@ statement fails. These run the service on aiosqlite, with SAVEPOINT
 support, and read the outcome back from the database.
 """
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException, status
@@ -44,6 +44,7 @@ from src.source_assets.schema.source_asset_model import SourceAsset
 from src.tags.repository.tags_repository import TagsRepository
 from src.tags.schema.tags_model import Tag, media_item_tags, source_asset_tags
 from src.users.user_model import UserModel, UserRoleEnum
+from src.workspaces.schema.workspace_model import WorkspaceScopeEnum
 
 SOURCE_WS = 1
 TARGET_WS = 2
@@ -188,6 +189,11 @@ async def _authorize(workspace_id, user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
 
 
+async def _authorize_write(workspace_id, user):
+    await _authorize(workspace_id, user)
+    return MagicMock(scope=WorkspaceScopeEnum.PRIVATE)
+
+
 def _service(session):
     svc = GalleryService.__new__(GalleryService)
     svc.db = session
@@ -197,6 +203,7 @@ def _service(session):
     svc.folder_repo = FolderRepository(db=session)
     svc.workspace_auth = AsyncMock()
     svc.workspace_auth.authorize.side_effect = _authorize
+    svc.workspace_auth.authorize_write.side_effect = _authorize_write
     return svc
 
 

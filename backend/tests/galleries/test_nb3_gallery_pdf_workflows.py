@@ -97,11 +97,15 @@ async def test_cross_workspace_folder_moves_clear_batch_id():
         await f_repo.move_folder_to_workspace(
             folder_id=1, target_workspace_id=target_ws_id, commit=False
         )
+        # The detach of trashed rows is a second UPDATE that never carries
+        # batch_id, so the move itself is the one that does not match it.
         update_sqls = [
             str(c.args[0].compile(dialect=postgresql.dialect()))
             for c in f_db.execute.call_args_list
             if "UPDATE media_items"
             in str(c.args[0].compile(dialect=postgresql.dialect()))
+            and "deleted_at IS NOT NULL"
+            not in str(c.args[0].compile(dialect=postgresql.dialect()))
         ]
         assert len(update_sqls) == 1
         assert ("batch_id" in update_sqls[0]) is expect_clear
@@ -131,7 +135,17 @@ async def test_cross_workspace_folder_moves_clear_batch_id():
             SimpleNamespace(rowcount=1),
             SimpleNamespace(rowcount=1),
         ]
-        m_db.execute = AsyncMock(side_effect=exec_returns)
+        queued_returns = iter(exec_returns)
+
+        async def _execute(stmt, *_args, **_kwargs):
+            # Leaving the workspace detaches trashed media and assets first.
+            if "deleted_at IS NOT NULL" in str(
+                stmt.compile(dialect=postgresql.dialect())
+            ):
+                return SimpleNamespace(rowcount=0)
+            return next(queued_returns)
+
+        m_db.execute = AsyncMock(side_effect=_execute)
         m_repo = FolderRepository(db=m_db)
         m_repo.get_folder_by_id = AsyncMock(
             side_effect=lambda fid: src_folder if fid == 1 else dst_folder
@@ -149,6 +163,8 @@ async def test_cross_workspace_folder_moves_clear_batch_id():
             for c in m_db.execute.call_args_list
             if "UPDATE media_items"
             in str(c.args[0].compile(dialect=postgresql.dialect()))
+            and "deleted_at IS NOT NULL"
+            not in str(c.args[0].compile(dialect=postgresql.dialect()))
         ]
         assert len(media_updates) == (2 if expect_clear else 1)
         for sql in media_updates:

@@ -13,11 +13,12 @@
 # limitations under the License.
 
 import copy
+import logging
 import re
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import Depends
+from fastapi import Depends, HTTPException, status
 from sqlalchemy import (
     delete,
     func,
@@ -53,6 +54,60 @@ from src.source_assets.schema.source_asset_model import (
 )
 from src.tags.schema.tags_model import media_item_tags, source_asset_tags
 
+logger = logging.getLogger(__name__)
+
+# Ceiling for every recursive folder walk in this module. This is a safety net
+# against parent cycles and corrupt data, not a product rule: the user-facing
+# nesting limit is MAX_FOLDER_DEPTH (20) in folder_service.py. A WITH RECURSIVE
+# over a cycle never terminates, so each walk stops one level past this
+# ceiling, and reaching that level raises rather than returning a prefix.
+FOLDER_WALK_DEPTH_CEILING = 100
+
+# First key of the transaction-scoped advisory lock that serializes changes to
+# folder structure within a workspace; the second key is the workspace id. The
+# only other advisory lock in the codebase is the migration lock
+# (database_migrations.MIGRATION_LOCK_ID), which takes the single bigint key
+# form, and PostgreSQL keeps that key space apart from this two int4 key form.
+# The value is "Fold" in ASCII.
+FOLDER_STRUCTURE_LOCK_NAMESPACE = 0x466F6C64
+
+
+class FolderSubtreeTooDeepError(HTTPException):
+    """Raised when a recursive folder walk passes FOLDER_WALK_DEPTH_CEILING.
+
+    Callers treat these walks as complete: a subtree move or soft delete
+    would strand the remainder, and a cycle check could miss the cycle it
+    exists to catch. A truncated walk is therefore an error, never a shorter
+    answer. It is an HTTPException so that it reaches the client as a 409
+    from every route, including through the per-item handlers in
+    GalleryService.bulk_copy and bulk_move, which re-raise HTTPException but
+    log and skip anything else.
+    """
+
+    def __init__(self, folder_id: int | list[int]):
+        super().__init__(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "This folder hierarchy is nested too deeply, or contains a"
+                " cycle, and cannot be processed."
+            ),
+        )
+        self.folder_id = folder_id
+
+
+def _raise_if_walk_truncated(
+    deepest_level: int, folder_id: int | list[int]
+) -> None:
+    """Raises when a walk reached the level past FOLDER_WALK_DEPTH_CEILING."""
+    if deepest_level > FOLDER_WALK_DEPTH_CEILING:
+        logger.warning(
+            "Folder walk from %s passed %d levels; parent cycle or corrupt"
+            " hierarchy suspected",
+            folder_id,
+            FOLDER_WALK_DEPTH_CEILING,
+        )
+        raise FolderSubtreeTooDeepError(folder_id)
+
 
 def generate_disambiguated_name(
     base_name: str, existing_names_lower: set[str]
@@ -83,6 +138,41 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
 
     def __init__(self, db: AsyncSession = Depends(get_db)):
         super().__init__(model=Folder, schema=FolderModel, db=db)
+
+    async def lock_workspace_structure(self, *workspace_ids: int) -> None:
+        """Serializes folder structure changes in the given workspaces.
+
+        Takes pg_advisory_xact_lock once per distinct workspace, in ascending
+        id order, so two requests that need an overlapping set always queue
+        in the same order and cannot deadlock on these locks. PostgreSQL
+        releases them at commit or rollback, so they must be taken in the
+        transaction that commits the change, before any row lock, and never
+        inside a savepoint that can roll back without it.
+
+        Without this, two reparents lock only their own destinations: each
+        cycle check passes against the other's pre-commit tree and both
+        commit a cycle. A reparent racing a cross-workspace move likewise
+        lands a parent from the old workspace. Callers must re-read what they
+        validate after this returns, since the wait may have been behind a
+        request that changed it.
+
+        A no-op on any dialect but PostgreSQL: the unit tests run on mocks and
+        on SQLite, neither of which has advisory locks.
+        """
+        bind = getattr(self.db, "bind", None)
+        if bind is None or bind.dialect.name != "postgresql":
+            return
+        for workspace_id in sorted(set(workspace_ids)):
+            await self.db.execute(
+                text(
+                    "SELECT pg_advisory_xact_lock("
+                    "CAST(:namespace AS integer), CAST(:workspace_id AS integer))"
+                ),
+                {
+                    "namespace": FOLDER_STRUCTURE_LOCK_NAMESPACE,
+                    "workspace_id": workspace_id,
+                },
+            )
 
     async def is_folder_name_taken(
         self,
@@ -235,11 +325,18 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
         folder_ids: list[int],
         workspace_id: int | None = None,
         include_deleted: bool = False,
+        populate_existing: bool = False,
     ) -> list[Folder]:
-        """Fetch multiple active folders by IDs, optionally scoped to a workspace."""
+        """Fetch multiple active folders by IDs, optionally scoped to a workspace.
+
+        populate_existing overwrites copies already in the identity map, for a
+        re-read after lock_workspace_structure.
+        """
         if not folder_ids:
             return []
         query = select(self.model).where(self.model.id.in_(folder_ids))
+        if populate_existing:
+            query = query.execution_options(populate_existing=True)
         if not include_deleted:
             query = query.where(self.model.deleted_at.is_(None))
         if workspace_id is not None:
@@ -420,13 +517,21 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
                 SELECT f.id, f.name, f.parent_id, f.workspace_id, b.depth + 1
                 FROM folders f
                 JOIN breadcrumbs b ON f.id = b.parent_id
-                WHERE f.deleted_at IS NULL
+                WHERE f.deleted_at IS NULL AND b.depth <= :depth_ceiling
             )
-            SELECT id, name, parent_id, workspace_id FROM breadcrumbs ORDER BY depth DESC;
+            SELECT id, name, parent_id, workspace_id, depth FROM breadcrumbs ORDER BY depth DESC;
             """
         )
-        result = await self.db.execute(cte_query, {"folder_id": folder_id})
+        result = await self.db.execute(
+            cte_query,
+            {
+                "folder_id": folder_id,
+                "depth_ceiling": FOLDER_WALK_DEPTH_CEILING,
+            },
+        )
         rows = result.fetchall()
+        if rows:
+            _raise_if_walk_truncated(rows[0].depth, folder_id)
         return [
             FolderBreadcrumbDto(
                 id=row.id,
@@ -442,17 +547,27 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
         cte_query = text(
             """
             WITH RECURSIVE descendants AS (
-                SELECT id FROM folders WHERE id = :folder_id AND deleted_at IS NULL
+                SELECT id, 1 AS depth FROM folders WHERE id = :folder_id AND deleted_at IS NULL
                 UNION ALL
-                SELECT f.id FROM folders f
+                SELECT f.id, d.depth + 1 FROM folders f
                 JOIN descendants d ON f.parent_id = d.id
-                WHERE f.deleted_at IS NULL
+                WHERE f.deleted_at IS NULL AND d.depth <= :depth_ceiling
             )
-            SELECT id FROM descendants;
+            SELECT id, depth FROM descendants;
             """
         )
-        result = await self.db.execute(cte_query, {"folder_id": folder_id})
-        return [row.id for row in result.fetchall()]
+        result = await self.db.execute(
+            cte_query,
+            {
+                "folder_id": folder_id,
+                "depth_ceiling": FOLDER_WALK_DEPTH_CEILING,
+            },
+        )
+        rows = result.fetchall()
+        _raise_if_walk_truncated(
+            max((row.depth for row in rows), default=0), folder_id
+        )
+        return [row.id for row in rows]
 
     async def get_descendant_ids_batch(
         self, folder_ids: list[int]
@@ -463,17 +578,27 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
         cte_query = text(
             """
             WITH RECURSIVE descendants AS (
-                SELECT id FROM folders WHERE id = ANY(:folder_ids) AND deleted_at IS NULL
+                SELECT id, 1 AS depth FROM folders WHERE id = ANY(:folder_ids) AND deleted_at IS NULL
                 UNION ALL
-                SELECT f.id FROM folders f
+                SELECT f.id, d.depth + 1 FROM folders f
                 JOIN descendants d ON f.parent_id = d.id
-                WHERE f.deleted_at IS NULL
+                WHERE f.deleted_at IS NULL AND d.depth <= :depth_ceiling
             )
-            SELECT id FROM descendants;
+            SELECT id, depth FROM descendants;
             """
         )
-        result = await self.db.execute(cte_query, {"folder_ids": folder_ids})
-        return [row.id for row in result.fetchall()]
+        result = await self.db.execute(
+            cte_query,
+            {
+                "folder_ids": folder_ids,
+                "depth_ceiling": FOLDER_WALK_DEPTH_CEILING,
+            },
+        )
+        rows = result.fetchall()
+        _raise_if_walk_truncated(
+            max((row.depth for row in rows), default=0), folder_ids
+        )
+        return [row.id for row in rows]
 
     async def subtree_has_foreign_content(
         self, folder_id: int, user_id: int
@@ -584,14 +709,22 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
                 SELECT f.id, s.depth + 1
                 FROM folders f
                 JOIN subtree s ON f.parent_id = s.id
-                WHERE f.deleted_at IS NULL
+                WHERE f.deleted_at IS NULL AND s.depth <= :depth_ceiling
             )
             SELECT COALESCE(MAX(depth), 0) FROM subtree;
             """
         )
-        result = await self.db.execute(cte_query, {"folder_id": folder_id})
+        result = await self.db.execute(
+            cte_query,
+            {
+                "folder_id": folder_id,
+                "depth_ceiling": FOLDER_WALK_DEPTH_CEILING,
+            },
+        )
         val = result.scalar()
-        return int(val) if val is not None else 0
+        depth = int(val) if val is not None else 0
+        _raise_if_walk_truncated(depth, folder_id)
+        return depth
 
     async def get_tree(self, workspace_id: int) -> list[FolderTreeNodeDto]:
         """Fetch full folder hierarchy tree for a workspace."""
@@ -1141,6 +1274,8 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
         )
 
         if root_folder.workspace_id != target_workspace_id:
+            await self._detach_trashed_rows(descendant_ids)
+
             # Remove tag associations from media items and source assets being moved across workspaces
             media_tags_delete = delete(media_item_tags).where(
                 media_item_tags.c.media_item_id.in_(
@@ -1206,6 +1341,26 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
             "assets_moved": asset_res.rowcount,
         }
 
+    async def _detach_trashed_rows(self, folder_ids: list[int]) -> None:
+        """Clears folder_id on trashed media items and assets in folder_ids.
+
+        Call this before those folders leave their workspace, so the updates
+        that re-home the subtree no longer match the trashed rows. Restore only
+        clears deleted_at, so a trashed row carried along would reappear in a
+        workspace it was never in. Left in place with its folder_id, it would
+        point at a folder in another workspace. Detached, it stays in the
+        source workspace and a restore lands it at that workspace's root.
+        """
+        for model in (MediaItem, SourceAsset):
+            await self.db.execute(
+                update(model)
+                .where(
+                    model.folder_id.in_(folder_ids),
+                    model.deleted_at.is_not(None),
+                )
+                .values(folder_id=None)
+            )
+
     async def merge_folders(
         self,
         source_folder_id: int,
@@ -1225,6 +1380,9 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
             key_m = "media_copied" if is_copy else "media_moved"
             key_a = "assets_copied" if is_copy else "assets_moved"
             return {key_f: 0, key_m: 0, key_a: 0}
+
+        if not is_copy and source_folder.workspace_id != target_workspace_id:
+            await self._detach_trashed_rows([source_folder_id])
 
         # 1. Media items directly in source_folder
         cross_workspace_copy = (
@@ -1470,6 +1628,7 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
                     child_descendants = await self.get_descendant_ids(child.id)
                     folders_count += len(child_descendants)
                     if child.workspace_id != target_workspace_id:
+                        await self._detach_trashed_rows(child_descendants)
                         if clear_tags:
                             await self.db.execute(
                                 delete(media_item_tags).where(
@@ -1750,15 +1909,23 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
                 SELECT f.id, f.name, f.color, f.parent_id, d.depth + 1 AS depth
                 FROM folders f
                 JOIN descendants d ON f.parent_id = d.id
-                WHERE f.deleted_at IS NULL
+                WHERE f.deleted_at IS NULL AND d.depth < :depth_ceiling
             )
             SELECT id, name, color, parent_id, depth FROM descendants ORDER BY depth ASC, id ASC;
             """
         )
-        res = await self.db.execute(cte_query, {"folder_id": subtree_root_id})
+        res = await self.db.execute(
+            cte_query,
+            {
+                "folder_id": subtree_root_id,
+                "depth_ceiling": FOLDER_WALK_DEPTH_CEILING,
+            },
+        )
         folder_rows = res.fetchall()
         if not folder_rows:
             return {"folders_copied": 0, "media_copied": 0, "assets_copied": 0}
+        # depth is 0-based in this walk, so the level count is depth + 1.
+        _raise_if_walk_truncated(folder_rows[-1].depth + 1, subtree_root_id)
 
         return await self._insert_copied_hierarchy(
             folder_rows=folder_rows,
@@ -1823,15 +1990,23 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
                 SELECT f.id, f.name, f.color, f.parent_id, d.depth + 1 AS depth
                 FROM folders f
                 JOIN descendants d ON f.parent_id = d.id
-                WHERE f.deleted_at IS NULL
+                WHERE f.deleted_at IS NULL AND d.depth < :depth_ceiling
             )
             SELECT id, name, color, parent_id, depth FROM descendants ORDER BY depth ASC, id ASC;
             """
         )
-        res = await self.db.execute(cte_query, {"folder_id": folder_id})
+        res = await self.db.execute(
+            cte_query,
+            {
+                "folder_id": folder_id,
+                "depth_ceiling": FOLDER_WALK_DEPTH_CEILING,
+            },
+        )
         folder_rows = res.fetchall()
         if not folder_rows:
             return {"folders_copied": 0, "media_copied": 0, "assets_copied": 0}
+        # depth is 0-based in this walk, so the level count is depth + 1.
+        _raise_if_walk_truncated(folder_rows[-1].depth + 1, folder_id)
 
         # Check for name collision at root level of target workspace
         existing_root_names = await self.get_existing_folder_names(
@@ -1855,3 +2030,23 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
         if commit:
             await self.db.commit()
         return res
+
+    async def get_folder_for_update(self, folder_id: int) -> Folder | None:
+        """Fetch a single active folder, holding a row lock until commit.
+
+        Callers validate the locked row, so a concurrent move or delete of it
+        queues behind their write instead of landing between check and write.
+        """
+        # populate_existing so the locked read reflects the committed row, not
+        # a stale copy the identity map is already holding.
+        query = (
+            select(self.model)
+            .where(
+                self.model.id == folder_id,
+                self.model.deleted_at.is_(None),
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        result = await self.db.execute(query)
+        return result.scalars().first()

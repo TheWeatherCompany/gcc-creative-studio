@@ -16,6 +16,7 @@
 
 from contextlib import asynccontextmanager
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -34,6 +35,9 @@ from src.common.schema.media_item_model import (
     SourceAssetLink,
 )
 from src.folders.dto.folder_dto import ConflictStrategyEnum
+from src.folders.schema.folder_model import Folder
+from src.galleries.dto import bulk_copy_dto as copy_dto
+from src.galleries.dto import bulk_move_dto as move_dto
 from src.galleries.dto.gallery_search_dto import GallerySearchDto
 from src.galleries.dto.unified_gallery_response import (
     UnifiedGalleryItemResponse,
@@ -70,6 +74,9 @@ def fixture_service():
     mock_gcs_service = MagicMock()
     mock_tags_repo = AsyncMock()
     mock_folder_repo = AsyncMock()
+    mock_favorites_repo = AsyncMock()
+    mock_favorites_repo.is_favorite.return_value = False
+    mock_favorites_repo.favorite_media_item_ids.return_value = set()
     mock_db = AsyncMock()
 
     @asynccontextmanager
@@ -90,6 +97,7 @@ def fixture_service():
         gcs_service=mock_gcs_service,
         tags_repo=mock_tags_repo,
         folder_repo=mock_folder_repo,
+        favorites_repo=mock_favorites_repo,
         db=mock_db,
     )
 
@@ -104,6 +112,7 @@ def fixture_service():
     service.mock_gcs_service = mock_gcs_service
     service.mock_tags_repo = mock_tags_repo
     service.mock_folder_repo = mock_folder_repo
+    service.mock_favorites_repo = mock_favorites_repo
     service.mock_db = mock_db
 
     return service
@@ -878,7 +887,9 @@ async def test_bulk_move_media_item_success(service):
     result = await service.bulk_move(bulk_dto, current_user)
 
     assert result["moved_count"] == 1
-    service.mock_tags_repo.clear_tags_for_media_item.assert_called_once_with(1)
+    service.mock_tags_repo.clear_tags_for_media_item.assert_called_once_with(
+        1, commit=False
+    )
     service.mock_media_repo.update.assert_not_called()
     assert service.mock_db.execute.call_count == 1
     update_sql = str(
@@ -979,7 +990,7 @@ async def test_bulk_move_source_asset_success(service):
     result = await service.bulk_move(bulk_dto, current_user)
     assert result["moved_count"] == 1
     service.mock_tags_repo.clear_tags_for_source_asset.assert_called_once_with(
-        5
+        5, commit=False
     )
     service.mock_source_asset_repo.update.assert_not_called()
     assert service.mock_db.execute.call_count == 1
@@ -2038,3 +2049,416 @@ async def test_get_media_audio_analysis_success_and_not_found(service):
     assert result == {"tracks": [{"waveform": [0.2, 0.6, 0.9]}]}
     service.mock_iam_signer.generate_presigned_url_async.assert_not_awaited()
     service.mock_iam_signer.generate_presigned_url.assert_not_called()
+
+
+def _move_user():
+    return UserModel(
+        id=1,
+        email="user@test.com",
+        name="User",
+        roles=[UserRoleEnum.USER],
+    )
+
+
+@pytest.mark.anyio
+async def test_bulk_move_reports_failed_item_with_reason_code(service, caplog):
+    bulk_dto = move_dto.BulkMoveDto(
+        target_workspace_id=88,
+        items=[
+            move_dto.BulkMoveItemDto(id=1, type="media_item"),
+            move_dto.BulkMoveItemDto(id=2, type="media_item"),
+        ],
+    )
+    service.mock_media_repo.get_by_id.side_effect = [
+        SimpleNamespace(
+            id=1, workspace_id=99, user_id=1, revision_root_id=None
+        ),
+        SimpleNamespace(
+            id=2, workspace_id=99, user_id=1, revision_root_id=None
+        ),
+    ]
+    raw = 'duplicate key violates "media_items_pkey" (id)=(1)'
+    service.mock_db.execute.side_effect = [Exception(raw), MagicMock()]
+
+    with caplog.at_level("ERROR"):
+        result = await service.bulk_move(bulk_dto, _move_user())
+
+    assert result["moved_count"] == 1
+    assert result["moved"] == [
+        move_dto.BulkMoveResultDto(id=2, type="media_item")
+    ]
+    assert result["failed"] == [
+        move_dto.BulkMoveFailureDto(
+            id=1,
+            type="media_item",
+            reason=move_dto.BulkMoveFailureReason.MOVE_FAILED,
+        )
+    ]
+    # The detail stays in the server log and never reaches the client.
+    assert raw in caplog.text
+    wire = move_dto.BulkMoveResponseDto.model_validate(result).model_dump_json()
+    assert "media_items_pkey" not in wire
+    assert "duplicate key" not in wire
+
+
+@pytest.mark.anyio
+async def test_bulk_move_folder_counts_rows_but_lists_folder_once(service):
+    bulk_dto = move_dto.BulkMoveDto(
+        target_workspace_id=88,
+        items=[
+            move_dto.BulkMoveItemDto(id=10, type="folder"),
+            move_dto.BulkMoveItemDto(id=1, type="media_item"),
+        ],
+    )
+    service.mock_folder_repo.get_folders_by_ids.return_value = [
+        Folder(id=10, workspace_id=99, user_id=1, name="Campaigns")
+    ]
+    service.mock_folder_repo.subtree_has_foreign_content.return_value = False
+    service.mock_folder_repo.get_existing_folders_map.return_value = {}
+    service.mock_folder_repo.move_folder_to_workspace.return_value = {
+        "folders_moved": 2,
+        "media_moved": 3,
+        "assets_moved": 1,
+    }
+    service.mock_media_repo.get_by_id.return_value = SimpleNamespace(
+        id=1, workspace_id=99, user_id=1, revision_root_id=None
+    )
+
+    result = await service.bulk_move(bulk_dto, _move_user())
+
+    # Upstream's row count: 2 + 3 + 1 for the folder, 1 for the media item.
+    assert result["moved_count"] == 7
+    assert result["moved"] == [
+        move_dto.BulkMoveResultDto(id=10, type="folder"),
+        move_dto.BulkMoveResultDto(id=1, type="media_item"),
+    ]
+    assert result["failed"] == []
+
+
+@pytest.mark.anyio
+async def test_bulk_move_reports_items_upstream_skipped(service):
+    bulk_dto = move_dto.BulkMoveDto(
+        target_workspace_id=88,
+        items=[
+            move_dto.BulkMoveItemDto(id=1, type="media_item"),
+            move_dto.BulkMoveItemDto(id=5, type="source_asset"),
+            move_dto.BulkMoveItemDto(id=10, type="folder"),
+            move_dto.BulkMoveItemDto(id=11, type="folder"),
+            move_dto.BulkMoveItemDto(id=7, type="workflow"),
+        ],
+        conflict_strategy=ConflictStrategyEnum.KEEP_BOTH,
+    )
+    service.mock_media_repo.get_by_id.return_value = None
+    service.mock_source_asset_repo.get_by_id.return_value = None
+    service.mock_folder_repo.get_folders_by_ids.return_value = [
+        Folder(id=10, workspace_id=88, user_id=1, name="Already here")
+    ]
+    service.mock_folder_repo.subtree_has_foreign_content.return_value = False
+
+    result = await service.bulk_move(bulk_dto, _move_user())
+
+    assert result["moved_count"] == 0
+    assert result["moved"] == []
+    assert result["failed"] == [
+        move_dto.BulkMoveFailureDto(
+            id=1,
+            type="media_item",
+            reason=move_dto.BulkMoveFailureReason.NOT_FOUND,
+        ),
+        move_dto.BulkMoveFailureDto(
+            id=5,
+            type="source_asset",
+            reason=move_dto.BulkMoveFailureReason.NOT_FOUND,
+        ),
+        move_dto.BulkMoveFailureDto(
+            id=10,
+            type="folder",
+            reason=move_dto.BulkMoveFailureReason.ALREADY_IN_TARGET,
+        ),
+        move_dto.BulkMoveFailureDto(
+            id=11,
+            type="folder",
+            reason=move_dto.BulkMoveFailureReason.NOT_FOUND,
+        ),
+        move_dto.BulkMoveFailureDto(
+            id=7,
+            type="workflow",
+            reason=move_dto.BulkMoveFailureReason.UNSUPPORTED_TYPE,
+        ),
+    ]
+    service.mock_folder_repo.move_folder_to_workspace.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_bulk_move_savepoint_release_failure_is_not_reported_moved(
+    service,
+):
+    @asynccontextmanager
+    async def failing_release():
+        yield
+        raise RuntimeError("flush failed on savepoint release")
+
+    service.mock_db.begin_nested = MagicMock(side_effect=failing_release)
+    bulk_dto = move_dto.BulkMoveDto(
+        target_workspace_id=88,
+        items=[move_dto.BulkMoveItemDto(id=1, type="media_item")],
+    )
+    service.mock_media_repo.get_by_id.return_value = SimpleNamespace(
+        id=1, workspace_id=99, user_id=1, revision_root_id=None
+    )
+
+    result = await service.bulk_move(bulk_dto, _move_user())
+
+    assert result["moved"] == []
+    assert result["failed"] == [
+        move_dto.BulkMoveFailureDto(
+            id=1,
+            type="media_item",
+            reason=move_dto.BulkMoveFailureReason.MOVE_FAILED,
+        )
+    ]
+
+
+@pytest.mark.anyio
+async def test_bulk_move_authorization_error_is_not_a_per_item_failure(
+    service,
+):
+    bulk_dto = move_dto.BulkMoveDto(
+        target_workspace_id=88,
+        items=[
+            move_dto.BulkMoveItemDto(id=1, type="media_item"),
+            move_dto.BulkMoveItemDto(id=2, type="media_item"),
+        ],
+    )
+    service.mock_media_repo.get_by_id.side_effect = [
+        SimpleNamespace(
+            id=1, workspace_id=99, user_id=1, revision_root_id=None
+        ),
+        SimpleNamespace(
+            id=2, workspace_id=77, user_id=1, revision_root_id=None
+        ),
+    ]
+
+    async def fake_authorize(workspace_id, user):
+        _ = user
+        if workspace_id == 77:
+            raise HTTPException(status_code=403, detail="Forbidden")
+
+    service.mock_workspace_auth.authorize_write.side_effect = fake_authorize
+
+    with pytest.raises(HTTPException) as exc_info:
+        await service.bulk_move(bulk_dto, _move_user())
+
+    assert exc_info.value.status_code == 403
+    service.mock_db.commit.assert_not_called()
+
+
+def _record_structure_lock(service, operation):
+    """Records, in order, the lock, each item savepoint and the folder write.
+
+    operation is "move" or "copy", naming the folder write to record.
+
+    The folder read before the lock says workspace 3; the re-read after it
+    returns whatever `reread` holds, so a test can move a folder while the
+    request waited.
+    """
+    order = []
+    repo = service.mock_folder_repo
+    before = [Folder(id=1, workspace_id=3, user_id=1, name="F")]
+    reread = {"folders": before}
+
+    async def get_folders_by_ids(folder_ids, **kwargs):
+        del folder_ids
+        if kwargs.get("populate_existing"):
+            order.append("reread")
+            return reread["folders"]
+        order.append("read")
+        return before
+
+    async def lock(*workspace_ids):
+        order.append(("lock", sorted(workspace_ids)))
+
+    async def write(**_):
+        order.append("write")
+        return {}
+
+    real_nested = service.mock_db.begin_nested.side_effect
+
+    def nested():
+        order.append("savepoint")
+        return real_nested()
+
+    repo.subtree_has_foreign_content.return_value = False
+    repo.get_folders_by_ids.side_effect = get_folders_by_ids
+    repo.lock_workspace_structure.side_effect = lock
+    getattr(repo, f"{operation}_folder_to_workspace").side_effect = write
+    service.mock_db.begin_nested.side_effect = nested
+    return order, reread
+
+
+async def _bulk_folders(service, operation, folder_ids, target=1):
+    """Runs bulk_move or bulk_copy over the given folders."""
+    if operation == "move":
+        return await service.bulk_move(
+            move_dto.BulkMoveDto(
+                target_workspace_id=target,
+                items=[
+                    move_dto.BulkMoveItemDto(id=i, type="folder")
+                    for i in folder_ids
+                ],
+            ),
+            _move_user(),
+        )
+    return await service.bulk_copy(
+        copy_dto.BulkCopyDto(
+            target_workspace_id=target,
+            items=[
+                copy_dto.BulkCopyItemDto(id=i, type="folder")
+                for i in folder_ids
+            ],
+        ),
+        _move_user(),
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["move", "copy"])
+async def test_bulk_folder_request_locks_both_workspaces_first(
+    service, operation
+):
+    """Source (3) and target (1) are locked together, after the unlocked
+    read that finds the source and before the re-read and any savepoint."""
+    order, _ = _record_structure_lock(service, operation)
+    if operation == "move":
+        await service.bulk_move(
+            move_dto.BulkMoveDto(
+                target_workspace_id=1,
+                items=[move_dto.BulkMoveItemDto(id=1, type="folder")],
+            ),
+            _move_user(),
+        )
+    else:
+        await service.bulk_copy(
+            copy_dto.BulkCopyDto(
+                target_workspace_id=1,
+                items=[copy_dto.BulkCopyItemDto(id=1, type="folder")],
+            ),
+            _move_user(),
+        )
+
+    # The unlocked read (a move reads twice: authorizing, then locking)
+    # comes first; nothing after the lock may precede the re-read.
+    lock_at = order.index(("lock", [1, 3]))
+    assert "read" in order[:lock_at]
+    assert order[lock_at:] == [
+        ("lock", [1, 3]),
+        "reread",
+        "savepoint",
+        "write",
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["move", "copy"])
+async def test_bulk_folder_request_authorizes_sources_before_the_lock(
+    service, operation
+):
+    """The structure lock blocks every folder change in a workspace, so the
+    caller is authorized for the source the unlocked read found before it
+    is taken, not when the loop reaches the folder."""
+    order, _ = _record_structure_lock(service, operation)
+    default_workspace = service.mock_workspace_auth.authorize.return_value
+
+    async def authorize(workspace_id, user):
+        del user
+        order.append(("authorize", workspace_id))
+        return default_workspace
+
+    # A move checks write access; a copy checks read access to its sources.
+    service.mock_workspace_auth.authorize.side_effect = authorize
+    service.mock_workspace_auth.authorize_write.side_effect = authorize
+    await _bulk_folders(service, operation, [1])
+
+    lock_at = order.index(("lock", [1, 3]))
+    assert ("authorize", 1) in order[:lock_at]
+    assert ("authorize", 3) in order[:lock_at]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["move", "copy"])
+async def test_bulk_folder_request_refused_source_takes_no_lock(
+    service, operation
+):
+    """A folder in a workspace the caller cannot access refuses the request
+    before any workspace, its own or the foreign one, is locked."""
+    repo = service.mock_folder_repo
+    repo.get_folders_by_ids.return_value = [
+        Folder(id=1, workspace_id=3, user_id=1, name="A", parent_id=None),
+        Folder(id=2, workspace_id=5, user_id=1, name="B", parent_id=None),
+    ]
+
+    default_workspace = service.mock_workspace_auth.authorize.return_value
+
+    async def authorize(workspace_id, user):
+        del user
+        if workspace_id == 5:
+            raise HTTPException(status_code=403, detail="Forbidden")
+        return default_workspace
+
+    service.mock_workspace_auth.authorize.side_effect = authorize
+    service.mock_workspace_auth.authorize_write.side_effect = authorize
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _bulk_folders(service, operation, [1, 2])
+
+    assert exc_info.value.status_code == 403
+    repo.lock_workspace_structure.assert_not_called()
+    service.mock_db.begin_nested.assert_not_called()
+    service.mock_db.commit.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_bulk_move_skips_a_folder_that_left_the_locked_workspaces(
+    service,
+):
+    order, reread = _record_structure_lock(service, "move")
+    reread["folders"] = [Folder(id=1, workspace_id=9, user_id=1, name="F")]
+
+    result = await service.bulk_move(
+        move_dto.BulkMoveDto(
+            target_workspace_id=1,
+            items=[move_dto.BulkMoveItemDto(id=1, type="folder")],
+        ),
+        _move_user(),
+    )
+
+    assert "write" not in order
+    assert [(f.id, f.reason) for f in result["failed"]] == [
+        (1, move_dto.BulkMoveFailureReason.NOT_FOUND)
+    ]
+    # The target and the source the unlocked read found were authorized;
+    # the workspace the folder moved to never was, and it was not touched.
+    auth = service.mock_workspace_auth
+    authorized = {
+        c.kwargs["workspace_id"]
+        for c in auth.authorize.await_args_list
+        + auth.authorize_write.await_args_list
+    }
+    assert authorized == {1, 3}
+
+
+@pytest.mark.anyio
+async def test_bulk_move_without_folders_takes_no_structure_lock(service):
+    service.mock_media_repo.get_by_id.return_value = SimpleNamespace(
+        id=1, workspace_id=2
+    )
+
+    await service.bulk_move(
+        move_dto.BulkMoveDto(
+            target_workspace_id=1,
+            items=[move_dto.BulkMoveItemDto(id=1, type="media_item")],
+        ),
+        _move_user(),
+    )
+
+    service.mock_folder_repo.lock_workspace_structure.assert_not_called()

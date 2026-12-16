@@ -35,6 +35,7 @@ from google.genai.interactions import Interaction, TextContent, VideoContent
 from pydantic_core import PydanticSerializationError
 
 from src.common.base_dto import GenerationModelEnum
+from src.common.media_utils import VIDEO_THUMBNAIL_EXT
 from src.config.config_service import config_service
 from src.common.schema.media_item_model import (
     JobStatusEnum,
@@ -50,6 +51,7 @@ from src.videos.veo_service import (
 )
 
 MEDIA_ITEM_ID = 1234
+NO_ASSET = object()
 UPLOAD_URI = "gs://bucket/uploads/99.mp4"
 VIDEO = VideoContent(
     data=base64.b64encode(b"fake-omni-video-bytes").decode(),
@@ -67,14 +69,14 @@ def _video_uri(take):
 
 
 def _thumbnail_uri(take):
-    return f"gs://bucket/thumbnails/{MEDIA_ITEM_ID}_{take}.png"
+    return f"gs://bucket/thumbnails/{MEDIA_ITEM_ID}_{take}{VIDEO_THUMBNAIL_EXT}"
 
 
 def _thumbnail(video_path):
     # Take 0 finishes last, so storing takes in completion order would show.
     if video_path.endswith("_0.mp4"):
         time.sleep(0.2)
-    return video_path.replace(".mp4", ".png")
+    return video_path.replace(".mp4", VIDEO_THUMBNAIL_EXT)
 
 
 def _run(
@@ -88,6 +90,7 @@ def _run(
     continuation_error=None,
     ordinary_error=None,
     answer=None,
+    asset=None,
 ):
     """Runs the worker and returns (the row update, the create mock).
 
@@ -97,6 +100,7 @@ def _run(
     uploaded, if given, collects the local path of every upload.
     continuation_error and ordinary_error make the calls with and without
     previous_interaction_id raise it. answer, if given, answers every call.
+    asset, if given, is what the source asset repository returns.
     """
 
     def upload(local_path, destination_blob_name, mime_type):
@@ -153,7 +157,14 @@ def _run(
         if answer is not None:
             create.side_effect = answer
         mock_asset_repo = AsyncMock()
-        mock_asset_repo.get_by_id.return_value = MagicMock(gcs_uri=UPLOAD_URI)
+        mock_asset_repo.get_by_id.return_value = (
+            None
+            if asset is NO_ASSET
+            else asset
+            or MagicMock(
+                gcs_uri=UPLOAD_URI, workspace_id=1, mime_type="video/mp4"
+            )
+        )
         mock_asset_repo_class.return_value = mock_asset_repo
         mock_repo = AsyncMock()
         mock_repo.get_by_id.return_value = parent
@@ -511,19 +522,6 @@ def test_follow_up_turn_continues_the_take_that_was_picked():
             {},
             None,
         ),
-        # Take 2 of a two-take item: the user's pick, not take 0.
-        ({}, {"parent_media_index": 2}, None),
-        # Context for one take, but only one video to continue from.
-        (
-            {
-                "raw_data": {
-                    "interaction_id": "interaction-flat",
-                    "signature": "sig-flat",
-                }
-            },
-            {"parent_media_index": 2},
-            None,
-        ),
         (
             {"model": GenerationModelEnum.GEMINI_OMNI_FLASH_PREVIEW},
             {},
@@ -578,8 +576,6 @@ def test_follow_up_turn_continues_the_take_that_was_picked():
     ids=[
         "no_context",
         "context_without_signature",
-        "take_past_the_end",
-        "take_past_the_only_video",
         "parent_made_by_another_model",
         "other_item_as_reference_video",
         "upload_as_reference_video",
@@ -872,10 +868,13 @@ def _sdk_request_body(create_call):
     request types and serialization, which the real client does before any
     HTTP call.
     """
+    kwargs = dict(create_call.kwargs)
+    # The SDK merges extra_body into the request body after normalizing it.
+    extra_body = kwargs.pop("extra_body", {})
     request = sdk_utils.unmarshal(
         {
             "api_version": "v1beta",
-            "body": _normalize_create_body(dict(create_call.kwargs)),
+            "body": _normalize_create_body(kwargs),
         },
         sdk_models.CreateInteractionRequest,
     )
@@ -886,7 +885,7 @@ def _sdk_request_body(create_call):
         "json",
         sdk_models.CreateInteractionRequestBody,
     )
-    return json.loads(serialized.content)
+    return {**json.loads(serialized.content), **extra_body}
 
 
 def test_the_continuation_input_survives_the_sdks_request_types():
@@ -1068,3 +1067,61 @@ def test_a_continuation_whose_video_cannot_be_read_is_not_generated_again():
     assert "previous_interaction_id" in create.call_args.kwargs
     assert update["status"] == JobStatusEnum.FAILED
     assert answer_uri in update["error_message"]
+
+
+def _audio_dto(**kwargs):
+    return _dto(
+        1,
+        reference_audio={"id": 9, "type": "source_asset"},
+        **kwargs,
+    )
+
+
+def test_reference_audio_reaches_omni_as_an_audio_input_task_reference_to_video():
+    """Omni before 1.2 reads the audio asset, and the task says so."""
+    audio = MagicMock(
+        gcs_uri="gs://bucket/voice.wav",
+        workspace_id=1,
+        mime_type="audio/wav",
+        deleted_at=None,
+    )
+
+    update, create = _run(_audio_dto(), [VIDEO], asset=audio)
+
+    assert update["status"] == JobStatusEnum.COMPLETED
+    body = create.call_args.kwargs
+    inputs = body["input"]
+    audio_inputs = [i for i in inputs if i.get("type") == "audio"]
+    assert audio_inputs == [
+        {
+            "type": "audio",
+            "mime_type": "audio/wav",
+            "uri": "gs://bucket/voice.wav",
+        }
+    ]
+    assert body["extra_body"]["generation_config"]["video_config"] == {
+        "task": "reference_to_video"
+    }
+
+
+def test_reference_audio_outside_the_workspace_fails_the_job():
+    """An audio asset from another workspace is never handed to the model."""
+    foreign = MagicMock(
+        gcs_uri="gs://bucket/voice.wav",
+        workspace_id=2,
+        mime_type="audio/wav",
+        deleted_at=None,
+    )
+
+    update, create = _run(_audio_dto(), [VIDEO], asset=foreign)
+
+    assert update["status"] == JobStatusEnum.FAILED
+    create.assert_not_called()
+
+
+def test_missing_reference_audio_fails_the_job():
+    """A deleted or unknown audio asset fails the job instead of dropping it."""
+    update, create = _run(_audio_dto(), [VIDEO], asset=NO_ASSET)
+
+    assert update["status"] == JobStatusEnum.FAILED
+    create.assert_not_called()

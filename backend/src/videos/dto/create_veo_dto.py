@@ -193,7 +193,7 @@ class CreateVeoDto(BaseDto):
     )
     reference_audio: AssetReferenceDto | None = Field(
         default=None,
-        description="Deprecated reference audio field; audio references are rejected for video generation.",
+        description="Reference audio for Gemini Omni models before 1.2.",
     )
     parent_media_item_id: PositiveInt | None = Field(
         default=None,
@@ -220,7 +220,7 @@ class CreateVeoDto(BaseDto):
     @model_validator(mode="after")
     def validate_cross_fields(self) -> "CreateVeoDto":
         """Performs several validations:
-        1. Rejects unsupported audio references across all models.
+        1. Rejects audio references except on Omni models before 1.2.
         2. Ensures that source_media_items have a valid role.
         3. Ensures references are not used with start/end frames or source videos.
         4. Enforces per-model reference image, reference video, and extension support.
@@ -234,9 +234,17 @@ class CreateVeoDto(BaseDto):
             item.role == AssetRoleEnum.AUDIO_REFERENCE
             for item in (self.source_media_items or [])
         )
-        if self.reference_audio is not None or has_audio_role:
+        if has_audio_role:
             raise ValueError(
                 "Audio reference is not supported for video generation."
+            )
+
+        if self.reference_audio is not None and (
+            not model.supports_reference_audio
+        ):
+            raise ValueError(
+                "Reference audio needs a Gemini Omni model before 1.2; "
+                f"'{model.value}' cannot use it.",
             )
 
         if self.source_media_items:
@@ -416,8 +424,30 @@ class CreateVeoDto(BaseDto):
                 f"(got '{self.duration_seconds}s')."
             )
 
+        # Edit with Omni sends the parent's picked take as the reference video.
+        # That is the edit, not an extra reference, so it keeps the longest
+        # duration; the service gives it the parent's. The service applies the
+        # same test (item and take index) before it treats a request as an
+        # edit, so keep the two in step.
+        parent_is_only_reference_video = bool(
+            self.parent_media_item_id is not None
+            and seen_video_keys
+            == {
+                (
+                    "media_item",
+                    self.parent_media_item_id,
+                    self.parent_media_index,
+                )
+            }
+        )
+        has_duration_references = (
+            total_reference_images > 0
+            or total_reference_videos - int(parent_is_only_reference_video) > 0
+            or bool(self.reference_audio)
+            or reference_roles_present
+        )
         max_duration = model.max_video_duration(
-            has_any_references=has_any_references,
+            has_any_references=has_duration_references,
             has_source_video=has_source_video,
             has_end_frame=has_end_frame,
         )

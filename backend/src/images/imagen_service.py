@@ -47,6 +47,7 @@ from src.common.media_utils import (
     extract_youtube_video_id,
     generate_image_thumbnail_from_gcs,
 )
+from src.common.prompt_options import apply_prompt_options, recorded_prompts
 from src.common.schema.genai_model_setup import GenAIModelSetup
 from src.common.schema.media_item_model import (
     AssetRoleEnum,
@@ -335,6 +336,10 @@ def _process_vto_in_background(
 
                             gcs_uris_with_roles.append((gcs_uri, role))
 
+                        # End the read transaction before the downloads and
+                        # model calls so the connection isn't held meanwhile.
+                        await db.rollback()
+
                         # --- Download & Optimize all inputs in parallel ---
                         async def download_and_optimize_uri(
                             gcs_uri: str, role: AssetRoleEnum
@@ -621,6 +626,7 @@ def gemini_generate_image(
     google_search: bool = False,
     resolution: str | None = None,
     preserve_reference_text: bool = True,
+    temperature: float | None = None,
 ) -> types.GeneratedImage | None:
     """Generates an image using the Gemini API for text-to-image or
     image-to-image.
@@ -690,6 +696,11 @@ def gemini_generate_image(
                 response_modalities=["Text", "Image"],
                 image_config=image_config,
                 tools=tools if tools else None,
+                # Omitted when unset so the model's own default applies rather
+                # than us pinning one, and for models whose API errors on it.
+                temperature=(
+                    temperature if model.supports_sampling_params else None
+                ),
             )
             client_to_use = (
                 vertexai_client
@@ -864,6 +875,9 @@ def _process_image_in_background(
                         )
                     else:
                         rewritten_prompt = request_dto.prompt
+                    request_dto.prompt = apply_prompt_options(
+                        request_dto, rewritten_prompt
+                    )
 
                     source_assets: list[SourceAssetLink] = []
                     source_media_items_list: list[SourceMediaItemLink] = []
@@ -1204,6 +1218,10 @@ def _process_image_in_background(
                     all_generated_images: list[types.GeneratedImage] = []
 
                     try:
+                        # End the read transaction before the model calls so
+                        # the connection isn't held (and dropped) meanwhile.
+                        await db.rollback()
+
                         # --- PATH 1: TEXT-TO-IMAGE GENERATION ---
                         if (
                             not reference_images_for_api
@@ -1224,6 +1242,7 @@ def _process_image_in_background(
                                         aspect_ratio=request_dto.aspect_ratio,
                                         google_search=request_dto.google_search,
                                         resolution=request_dto.resolution,
+                                        temperature=request_dto.temperature,
                                     )
                                     for _ in range(request_dto.number_of_media)
                                 ]
@@ -1303,6 +1322,7 @@ def _process_image_in_background(
                                     aspect_ratio=request_dto.aspect_ratio,
                                     google_search=request_dto.google_search,
                                     resolution=request_dto.resolution,
+                                    temperature=request_dto.temperature,
                                 )
                                 for _ in range(request_dto.number_of_media)
                             ]
@@ -1449,7 +1469,7 @@ def _process_image_in_background(
                         # Update the MediaItem in Firestore
                         update_data = {
                             "status": JobStatusEnum.COMPLETED,
-                            "prompt": rewritten_prompt,
+                            **recorded_prompts(request_dto, rewritten_prompt),
                             "gcs_uris": permanent_gcs_uris,
                             "thumbnail_uris": thumbnail_uris,
                             "generation_time": generation_time,
@@ -1704,6 +1724,9 @@ def _process_upload_upscale_in_background(
                                 active_upscale_model = (
                                     GenerationModelEnum.GEMINI_NANO_BANANA_3.value
                                 )
+                                # End the read transaction before the upscale
+                                # call so the connection isn't held meanwhile.
+                                await db.rollback()
                                 _, _, final_upscaled_uri = (
                                     await upscale_bytes_via_nb3(
                                         gcs_service,
@@ -1826,6 +1849,10 @@ def _process_upload_upscale_in_background(
                                 "Either file_bytes, source_asset_id, or "
                                 "media_item_id_existing is required."
                             )
+
+                        # End the read transaction before the upscale call so
+                        # the connection isn't held meanwhile.
+                        await db.rollback()
 
                         # --- Perform Upscaling ---
                         if not final_original_uri and not final_upscaled_uri:
@@ -2074,6 +2101,78 @@ class ImagenService:
         self.source_asset_repo = source_asset_repo
         self.cfg = config_service
 
+    async def _enforce_per_user_cap(self, user: UserModel) -> None:
+        """Rejects the request if the user already has the maximum number of
+        in-flight image generations. This is a fairness guard so one user cannot
+        occupy every slot of the shared generation pool.
+
+        Counted per media type, so a user's images and videos get separate
+        allowances rather than competing for one.
+
+        Note: the count-then-submit is not atomic, so bursts of simultaneous
+        requests can briefly exceed the cap by a small margin. That is
+        acceptable for a fairness limit; it is not a hard quota boundary.
+        """
+        active = await self.media_repo.count_active_generations(
+            user_id=user.id,
+            mime_type_prefix="image/",
+        )
+        limit = config_service.GENERATION_EFFECTIVE_MAX_PER_USER
+        if active >= limit:
+            logger.info(
+                "Rejected image generation: per-user in-flight cap reached.",
+                extra={
+                    "json_fields": {
+                        "user_id": user.id,
+                        "active_generations": active,
+                        "limit": limit,
+                    },
+                },
+            )
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=(
+                    f"You already have {active} image generations in progress. "
+                    f"Please wait for one to finish before starting another "
+                    f"(limit {limit})."
+                ),
+            )
+
+    async def list_active_image_generations(
+        self,
+        user: UserModel,
+    ) -> list[MediaItemResponse]:
+        """Returns the caller's in-flight image generations.
+
+        The frontend tracks generation jobs in memory, so a reload (or a second
+        tab) loses the cards while the rows still count against the per-user
+        cap. This rebuilds them from exactly the rows the cap counts.
+
+        Deliberately not workspace-scoped, because the cap is not either: a job
+        started in another workspace still occupies one of the user's slots and
+        so still needs a card. The user is taken from the token rather than the
+        request, so there is nothing here that can be pointed at someone else.
+        """
+        # Derived from the cap rather than hardcoded, so raising the cap cannot
+        # leave a user with in-flight jobs that have no card. The headroom
+        # covers the cap's non-atomic count-then-submit overshoot.
+        limit = config_service.GENERATION_EFFECTIVE_MAX_PER_USER * 2 + 10
+        items = await self.media_repo.list_active_generations(
+            user_id=user.id,
+            mime_type_prefix="image/",
+            limit=limit,
+        )
+        # In-flight jobs have no output yet, so the presigned lists are empty:
+        # the same shape the submit endpoints return for a fresh placeholder.
+        return [
+            MediaItemResponse(
+                **item.model_dump(),
+                presigned_urls=[],
+                presigned_thumbnail_urls=[],
+            )
+            for item in items
+        ]
+
     @staticmethod
     def _collect_imagen_input_ids(
         request_dto: CreateImagenDto,
@@ -2220,6 +2319,10 @@ class ImagenService:
         Returns:
             A MediaItemResponse representing the placeholder item.
         """
+        # Enforce the per-user in-flight cap before doing any work. An upscale
+        # produces an image/* PROCESSING row like any other generation, so it
+        # has to respect the same cap that counts those rows.
+        await self._enforce_per_user_cap(user)
 
         if source_asset_id is not None and source_asset_id <= 0:
             raise HTTPException(
@@ -2454,6 +2557,10 @@ class ImagenService:
         """Immediately creates a placeholder MediaItem and starts the image
         generation in the background.
         """
+        # Enforce the per-user in-flight cap before doing any work, for
+        # Nano Banana 3 batches as well as the generic path below.
+        await self._enforce_per_user_cap(user)
+
         media_ids, asset_ids = self._collect_imagen_input_ids(request_dto)
         if is_nano_banana_3_model(request_dto.generation_model):
             await ensure_can_reference_inputs(
@@ -2586,6 +2693,9 @@ class ImagenService:
             pre-generated ID.
 
         """
+        # Enforce the per-user in-flight cap before doing any work.
+        await self._enforce_per_user_cap(user)
+
         media_ids, asset_ids = self._collect_vto_input_ids(request_dto)
         person_source_media = (
             [
@@ -2878,6 +2988,10 @@ class ImagenService:
                     mime_type=mime_type_str,
                 )
 
+            # End the read transaction before the Vertex calls below so the
+            # connection isn't held (and dropped) meanwhile.
+            await maybe_rollback(self.media_repo.db)
+
             if is_nano_banana_3_model(request_dto.generation_model):
                 if not orig_bytes:
                     raise ValueError(
@@ -3060,6 +3174,9 @@ class ImagenService:
         user: UserModel,
         executor: ThreadPoolExecutor,
     ) -> CleanUpscaleResponseDto:
+        # A clean upscale writes image/* PROCESSING rows like any generation,
+        # so it respects the same cap.
+        await self._enforce_per_user_cap(user)
         return await nb3_start_clean_upscale_job(
             self, request_dto, user, executor
         )

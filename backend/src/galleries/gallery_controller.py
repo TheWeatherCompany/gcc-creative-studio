@@ -16,10 +16,14 @@ from fastapi import APIRouter, Depends, HTTPException, status
 
 from src.auth.auth_guard import RoleChecker, get_current_user
 from src.common.dto.pagination_response_dto import PaginationResponseDto
+from src.favorites.dto.favorite_response_dto import FavoriteResponseDto
 from src.galleries.dto.bulk_copy_dto import BulkCopyDto
 from src.galleries.dto.bulk_delete_dto import BulkDeleteDto
 from src.galleries.dto.bulk_download_dto import BulkDownloadDto
-from src.galleries.dto.bulk_move_dto import BulkMoveDto
+from src.galleries.dto.bulk_move_dto import (
+    BulkMoveDto,
+    BulkMoveResponseDto,
+)
 from src.galleries.dto.gallery_response_dto import MediaItemResponse
 from src.galleries.dto.gallery_search_dto import GallerySearchDto
 from src.galleries.dto.promote_dto import (
@@ -163,6 +167,38 @@ async def get_gallery_item_audio_analysis(
     return {"audioAnalysis": audio_analysis}
 
 
+@router.post("/item/{item_id}/favorite", response_model=FavoriteResponseDto)
+async def favorite_gallery_item(
+    item_id: int,
+    current_user: UserModel = Depends(get_current_user),
+    service: GalleryService = Depends(),
+):
+    """Favorite a media item for the current user (idempotent).
+
+    Returns the resulting favorite state for this user.
+    """
+    return await service.favorite_item(
+        item_id=item_id,
+        current_user=current_user,
+    )
+
+
+@router.delete("/item/{item_id}/favorite", response_model=FavoriteResponseDto)
+async def unfavorite_gallery_item(
+    item_id: int,
+    current_user: UserModel = Depends(get_current_user),
+    service: GalleryService = Depends(),
+):
+    """Remove the current user's favorite on a media item (idempotent).
+
+    Returns the resulting favorite state for this user.
+    """
+    return await service.unfavorite_item(
+        item_id=item_id,
+        current_user=current_user,
+    )
+
+
 @router.post("/bulk-delete")
 async def bulk_delete_items(
     bulk_delete_dto: BulkDeleteDto,
@@ -217,7 +253,7 @@ async def bulk_copy_items(
     )
 
 
-@router.post("/bulk-move")
+@router.post("/bulk-move", response_model=BulkMoveResponseDto)
 async def bulk_move_items(
     bulk_move_dto: BulkMoveDto,
     current_user: UserModel = Depends(get_current_user),

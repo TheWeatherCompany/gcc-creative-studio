@@ -67,7 +67,7 @@ async def test_is_favorite_populated_for_current_user():
     repo = UnifiedGalleryRepository(db=mock_db)
     res = await repo.query(
         GallerySearchDto(workspace_id=10, limit=10, offset=0),
-        current_user_id=1,
+        requesting_user_id=1,
     )
 
     by_id = {item.id: item for item in res.data}
@@ -95,7 +95,7 @@ async def test_source_assets_never_favorited():
     repo = UnifiedGalleryRepository(db=mock_db)
     res = await repo.query(
         GallerySearchDto(workspace_id=10, limit=10, offset=0),
-        current_user_id=1,
+        requesting_user_id=1,
     )
 
     assert res.data[0].is_favorite is False
@@ -109,7 +109,7 @@ async def test_favorites_only_filter_no_extra_query_when_no_user():
     mock_db = AsyncMock()
 
     count_result = MagicMock()
-    count_result.scalar_one.return_value = 0
+    count_result.scalar_one.return_value = 1
     data_result = MagicMock()
     data_result.scalars.return_value.all.return_value = []
     mock_db.execute.side_effect = [count_result, data_result]

@@ -238,6 +238,9 @@ class PromotionService:
                 status.HTTP_400_BAD_REQUEST,
                 "Cannot promote into a personal workspace.",
             )
+        # Serialize with every other folder structure change in the target
+        # workspace, so the destination read below holds until commit.
+        await self.folder_repo.lock_workspace_structure(dto.target_workspace_id)
         if dto.target_folder_id is not None:
             dest = await self.folder_repo.get_folder_by_id(dto.target_folder_id)
             if dest is None or dest.workspace_id != dto.target_workspace_id:

@@ -15,6 +15,8 @@
 
 
 import io
+import os
+import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -243,6 +245,7 @@ async def test_delete_asset_not_found(service, mock_dependencies, sample_user):
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("readonly_cwd")
 @patch("src.source_assets.source_asset_service.get_video_dimensions")
 @patch("src.source_assets.source_asset_service.generate_thumbnail")
 async def test_upload_asset_video(
@@ -285,6 +288,9 @@ async def test_upload_asset_video(
     assert response.id == 20
     mock_dependencies["gcs_service"].upload_file_to_gcs.assert_called()
     mock_generate_thumbnail.assert_called_once()
+    # The scratch dir is gone once the upload is done.
+    scratch_dir = os.path.dirname(mock_generate_thumbnail.call_args[0][0])
+    assert not os.path.exists(scratch_dir)
 
 
 @pytest.mark.anyio
@@ -506,6 +512,7 @@ async def test_create_from_gcs_uri_success(
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("readonly_cwd")
 @patch("src.source_assets.source_asset_service.generate_thumbnail")
 async def test_create_from_gcs_uri_video(
     mock_thumb,
@@ -556,6 +563,9 @@ async def test_create_from_gcs_uri_video(
     )
     assert mock_dependencies["gcs_service"].upload_file_to_gcs.call_count >= 1
     mock_dependencies["repo"].create.assert_called_once()
+    # The scratch dir is gone once the upload is done.
+    scratch_dir = os.path.dirname(mock_thumb.call_args[0][0])
+    assert not os.path.exists(scratch_dir)
 
 
 @pytest.mark.anyio
@@ -1298,7 +1308,7 @@ async def test_upload_asset_video_sanitizes_traversal_filename(
 
     upload_call = mock_dependencies["gcs_service"].upload_file_to_gcs.call_args
     local_path = Path(upload_call.kwargs["local_path"])
-    temp_root = (escape_dir / "temp" / "source_assets").resolve()
+    temp_root = Path(tempfile.gettempdir()).resolve()
     assert local_path.name == expected_basename
     assert temp_root in local_path.resolve().parents
 
@@ -1354,7 +1364,7 @@ async def test_create_from_gcs_uri_video_sanitizes_filename(
     upload_call = mock_dependencies["gcs_service"].upload_file_to_gcs.call_args
     local_path = Path(upload_call.kwargs["local_path"])
     assert local_path.name == "evil.mp4"
-    assert (tmp_path / "temp" / "source_assets").resolve() in (
+    assert Path(tempfile.gettempdir()).resolve() in (
         local_path.resolve().parents
     )
     assert upload_call.kwargs["destination_blob_name"].endswith("/evil.mp4")

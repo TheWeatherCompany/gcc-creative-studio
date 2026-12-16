@@ -32,6 +32,70 @@ from src.videos.dto.create_veo_dto import (
 )
 
 
+OMNI_1_2 = GenerationModelEnum.GEMINI_OMNI_1_2_FLASH
+
+ASSET = {"id": 1, "type": "source_asset"}
+
+PARENT_VIDEO = {"id": 1, "type": "media_item"}
+
+CAPPING_INPUTS = {
+    "reference image": {"reference_images": [ReferenceImageDto(asset_id=1)]},
+    "reference video": {"reference_video": ASSET},
+    "source video": {"source_video_asset_id": ASSET},
+    # A parent item adds no cap of its own, and it does not lift one set by
+    # other inputs: only the parent's picked take as the reference video is
+    # the edit (see below).
+    "parent item with a reference image": {
+        "parent_media_item_id": 1,
+        "reference_video": PARENT_VIDEO,
+        "reference_images": [ReferenceImageDto(asset_id=1)],
+    },
+    "parent item with an end frame": {
+        "parent_media_item_id": 1,
+        "end_image_asset_id": ASSET,
+    },
+    "parent item with a source video": {
+        "parent_media_item_id": 1,
+        "source_video_asset_id": ASSET,
+    },
+    "reference video that is another take of the parent": {
+        "parent_media_item_id": 1,
+        "parent_media_index": 1,
+        "reference_video": {"id": 1, "type": "media_item", "index": 0},
+    },
+    "reference video that is another media item": {
+        "parent_media_item_id": 1,
+        "reference_video": {"id": 2, "type": "media_item"},
+    },
+    "upload sharing the parent's id": {
+        "parent_media_item_id": 1,
+        "reference_video": {"id": 1, "type": "source_asset"},
+    },
+    "end frame": {"end_image_asset_id": ASSET},
+    "end frame role": {
+        "source_media_items": [
+            SourceMediaItemLink(
+                media_item_id=1, media_index=0, role="end_frame"
+            )
+        ]
+    },
+    "source video role": {
+        "source_media_items": [
+            SourceMediaItemLink(
+                media_item_id=1, media_index=0, role="video_extension_source"
+            )
+        ]
+    },
+    "reference image role": {
+        "source_media_items": [
+            SourceMediaItemLink(
+                media_item_id=1, media_index=0, role="image_reference_asset"
+            )
+        ]
+    },
+}
+
+
 def test_reference_image_key_includes_role():
     asset_ref = ReferenceImageDto(
         asset_id=42, reference_type=ReferenceImageTypeEnum.ASSET
@@ -390,11 +454,12 @@ OMNI_MODELS = [
 @pytest.mark.parametrize(
     "model",
     [
-        *OMNI_MODELS,
+        GenerationModelEnum.GEMINI_OMNI_1_2_FLASH,
         GenerationModelEnum.VEO_3_1_GENERATE_001,
     ],
 )
-def test_audio_reference_rejected_across_all_models(model):
+def test_audio_reference_rejected_on_omni_1_2_and_veo(model):
+    """Only the Omni models before 1.2 take a reference audio."""
     with pytest.raises(ValidationError) as exc_info:
         CreateVeoDto(
             prompt="Test with audio",
@@ -402,10 +467,39 @@ def test_audio_reference_rejected_across_all_models(model):
             generation_model=model,
             reference_audio={"id": 101, "type": "media_item"},
         )
-    assert "Audio reference is not supported for video generation" in str(
+    assert "Reference audio needs a Gemini Omni model before 1.2" in str(
         exc_info.value
     )
 
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        GenerationModelEnum.GEMINI_OMNI,
+        GenerationModelEnum.GEMINI_OMNI_FLASH_PREVIEW,
+        GenerationModelEnum.GEMINI_OMNI_1_1_FLASH_PREVIEW,
+    ],
+)
+def test_audio_reference_accepted_before_omni_1_2(model):
+    """Our audio-reference support stays on the models that took it, pending
+    the owner's check of whether Omni 1.2 accepts one."""
+    dto = CreateVeoDto(
+        prompt="Test with audio",
+        workspace_id=1,
+        generation_model=model,
+        reference_audio={"id": 101, "type": "media_item"},
+    )
+    assert dto.reference_audio.id == 101
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        *OMNI_MODELS,
+        GenerationModelEnum.VEO_3_1_GENERATE_001,
+    ],
+)
+def test_audio_reference_role_rejected_across_all_models(model):
     with pytest.raises(ValidationError) as exc_info_role:
         CreateVeoDto(
             prompt="Test with audio role",
@@ -965,3 +1059,172 @@ def test_asset_and_style_pairs_count_toward_reference_image_cap():
             ],
         )
     assert "supports up to 5 reference images" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("duration", [3, 10, 15])
+def test_omni_1_2_allows_up_to_15s_without_capping_inputs(duration):
+    dto = CreateVeoDto(
+        prompt="Test",
+        workspace_id=1,
+        generation_model=OMNI_1_2,
+        duration_seconds=duration,
+    )
+    assert dto.duration_seconds == duration
+
+
+def test_omni_1_2_start_frame_alone_does_not_cap_duration():
+    dto = CreateVeoDto(
+        prompt="Test",
+        workspace_id=1,
+        generation_model=OMNI_1_2,
+        start_image_asset_id=ASSET,
+        duration_seconds=15,
+    )
+    assert dto.duration_seconds == 15
+
+
+@pytest.mark.parametrize("inputs", CAPPING_INPUTS.values(), ids=CAPPING_INPUTS)
+def test_omni_1_2_caps_duration_at_10s_for_capping_inputs(inputs):
+    dto = CreateVeoDto(
+        prompt="Test",
+        workspace_id=1,
+        generation_model=OMNI_1_2,
+        duration_seconds=10,
+        **inputs,
+    )
+    assert dto.duration_seconds == 10
+
+    for duration in (11, 15):
+        with pytest.raises(ValidationError) as exc_info:
+            CreateVeoDto(
+                prompt="Test",
+                workspace_id=1,
+                generation_model=OMNI_1_2,
+                duration_seconds=duration,
+                **inputs,
+            )
+        assert "Maximum supported duration: 10s" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "inputs",
+    [
+        {"parent_media_item_id": 1, "reference_video": PARENT_VIDEO},
+        {
+            "parent_media_item_id": 1,
+            "parent_media_index": 2,
+            "reference_video": {"id": 1, "type": "media_item", "index": 2},
+        },
+        # A stale parent (its video no longer attached) is no capping input.
+        {"parent_media_item_id": 1},
+    ],
+    ids=["edit of the parent", "edit of a later take", "parent item alone"],
+)
+def test_omni_1_2_parent_item_keeps_the_longest_duration(inputs):
+    dto = CreateVeoDto(
+        prompt="Test",
+        workspace_id=1,
+        generation_model=OMNI_1_2,
+        duration_seconds=15,
+        **inputs,
+    )
+    assert dto.duration_seconds == 15
+
+    with pytest.raises(ValidationError):
+        CreateVeoDto(
+            prompt="Test",
+            workspace_id=1,
+            generation_model=OMNI_1_2,
+            duration_seconds=16,
+            **inputs,
+        )
+
+
+def test_older_omni_edit_of_the_parent_stays_capped_at_10s():
+    kwargs = {
+        "prompt": "Test",
+        "workspace_id": 1,
+        "generation_model": GenerationModelEnum.GEMINI_OMNI_1_1_FLASH_PREVIEW,
+        "parent_media_item_id": 1,
+        "reference_video": PARENT_VIDEO,
+    }
+    assert CreateVeoDto(**kwargs, duration_seconds=10).duration_seconds == 10
+    with pytest.raises(ValidationError) as exc_info:
+        CreateVeoDto(**kwargs, duration_seconds=11)
+    assert "Maximum supported duration: 10s" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        GenerationModelEnum.GEMINI_OMNI,
+        GenerationModelEnum.GEMINI_OMNI_FLASH_PREVIEW,
+        GenerationModelEnum.GEMINI_OMNI_1_1_FLASH_PREVIEW,
+    ],
+)
+def test_older_omni_models_stay_capped_at_10s(model):
+    with pytest.raises(ValidationError) as exc_info:
+        CreateVeoDto(
+            prompt="Test",
+            workspace_id=1,
+            generation_model=model,
+            duration_seconds=12,
+        )
+    assert "Maximum supported duration: 10s" in str(exc_info.value)
+
+
+def test_veo_stays_capped_at_8s_above_the_field_bound():
+    with pytest.raises(ValidationError) as exc_info:
+        CreateVeoDto(
+            prompt="Test",
+            workspace_id=1,
+            generation_model=GenerationModelEnum.VEO_3_1_GENERATE_001,
+            duration_seconds=15,
+        )
+    assert "Maximum supported duration: 8s" in str(exc_info.value)
+
+
+def test_omni_1_2_rejects_reference_audio_naming_the_model():
+    with pytest.raises(ValidationError) as exc_info:
+        CreateVeoDto(
+            prompt="Test",
+            workspace_id=1,
+            generation_model=OMNI_1_2,
+            reference_audio=ASSET,
+            duration_seconds=5,
+        )
+    assert "'gemini-omni-1.2-flash' cannot use it" in str(exc_info.value)
+
+
+def test_omni_1_1_still_accepts_reference_audio():
+    dto = CreateVeoDto(
+        prompt="Test",
+        workspace_id=1,
+        generation_model=GenerationModelEnum.GEMINI_OMNI_1_1_FLASH_PREVIEW,
+        reference_audio=ASSET,
+        duration_seconds=5,
+    )
+    assert dto.reference_audio.id == 1
+
+
+def test_parent_media_index_is_sent_as_parentMediaIndex_and_defaults_to_0():
+    payload = {"prompt": "Test", "workspaceId": 1, "parentMediaItemId": 9}
+
+    assert CreateVeoDto.model_validate(payload).parent_media_index == 0
+    assert (
+        CreateVeoDto.model_validate(
+            {**payload, "parentMediaIndex": 2}
+        ).parent_media_index
+        == 2
+    )
+
+
+def test_parent_media_index_cannot_be_negative():
+    with pytest.raises(ValidationError) as exc_info:
+        CreateVeoDto(
+            prompt="Test",
+            workspace_id=1,
+            parent_media_item_id=9,
+            parent_media_index=-1,
+        )
+    assert "parent_media_index" in str(exc_info.value)
