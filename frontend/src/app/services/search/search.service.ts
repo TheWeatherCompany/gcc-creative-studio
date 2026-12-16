@@ -48,7 +48,12 @@ import {
   handleErrorSnackbar,
   handleSuccessSnackbar,
 } from '../../utils/handleMessageSnackbar';
+import {GenerationJobTracker} from './generation-job-tracker';
 
+export interface RewritePromptRequest {
+  targetType: 'image' | 'video';
+  userPrompt: string;
+}
 export interface ConcatenationInput {
   id: number;
   type: 'media_item' | 'source_asset';
@@ -73,14 +78,23 @@ const NB3_ONLY_IMAGEN_FIELDS: ReadonlyArray<keyof ImagenRequest> = [
 @Injectable({
   providedIn: 'root',
 })
-export class SearchService implements OnDestroy {
-  private activeVideoJob = new BehaviorSubject<MediaItem | null>(null);
-  public activeVideoJob$ = this.activeVideoJob.asObservable();
-  private videoPollingSubscription: Subscription | null = null;
+export class SearchService {
+  // Video and image generation both support multiple concurrent jobs per user:
+  // each tracker holds the list of in-flight/finished jobs for its media type
+  // and polls each one independently, keyed by media item id.
+  private readonly videoJobs: GenerationJobTracker;
+  public readonly activeVideoJobs$: Observable<MediaItem[]>;
 
-  private activeImageJob = new BehaviorSubject<MediaItem | null>(null);
-  public activeImageJob$ = this.activeImageJob.asObservable();
-  private imagePollingSubscription: Subscription | null = null;
+  private readonly imageJobs: GenerationJobTracker;
+  private readonly batches = new Map<
+    number,
+    {
+      initialItem: MediaItem;
+      latestById: Map<number, MediaItem>;
+      errorsById: Map<number, number>;
+    }
+  >();
+  public readonly activeImageJobs$: Observable<MediaItem[]>;
 
   private activeAudioJob = new BehaviorSubject<MediaItem | null>(null);
   public activeAudioJob$ = this.activeAudioJob.asObservable();
@@ -97,11 +111,37 @@ export class SearchService implements OnDestroy {
   constructor(
     private http: HttpClient,
     private _snackBar: MatSnackBar,
-  ) {}
+  ) {
+    // Built here rather than in a field initializer: with ES2022 class fields
+    // those run before the constructor assigns the injected parameters.
+    this.videoJobs = new GenerationJobTracker(
+      {
+        mediaLabel: 'Video',
+        successMessage: 'Your video is ready!',
+        initialPollDelayMs: 5000,
+        pollIntervalMs: 15000,
+      },
+      mediaId => this.getVeoMediaItem(mediaId),
+      this._snackBar,
+    );
+    this.activeVideoJobs$ = this.videoJobs.jobs$;
+
+    this.imageJobs = new GenerationJobTracker(
+      {
+        mediaLabel: 'Image',
+        successMessage: 'Your images are ready!',
+        initialPollDelayMs: 2000,
+        pollIntervalMs: 5000,
+      },
+      mediaId => this.fetchImageJob(mediaId),
+      this._snackBar,
+    );
+    this.activeImageJobs$ = this.imageJobs.jobs$;
+  }
 
   ngOnDestroy(): void {
-    this.stopImagenPolling();
-    this.stopVeoPolling();
+    this.imageJobs.clear();
+    this.videoJobs.clear();
     this.stopVtoPolling();
     this.stopAudioPolling();
   }
@@ -249,15 +289,53 @@ export class SearchService implements OnDestroy {
       .post<MediaItem>(searchURL, this.sanitizeImagenRequest(searchRequest))
       .pipe(
         tap(initialItem => {
-          this.activeImageJob.next(initialItem);
-          this.startImagenPolling(initialItem);
+          this.registerBatch(initialItem);
+          this.imageJobs.start(initialItem);
         }),
       );
   }
 
-  clearActiveImageJob() {
-    this.stopImagenPolling();
-    this.activeImageJob.next(null);
+  /**
+   * Re-attaches tracking to the image generations that are still running
+   * server-side. See restoreActiveVideoJobs for why this needs a dedicated
+   * endpoint rather than a gallery search.
+   */
+  restoreActiveImageJobs(): void {
+    const url = `${environment.backendURL}/images/active`;
+    this.http.get<MediaItem[]>(url).subscribe({
+      next: items => {
+        for (const item of items ?? []) {
+          this.imageJobs.track(item);
+        }
+      },
+      error: err => {
+        // Non-fatal: the user just does not get their in-flight cards back.
+        console.error('Could not restore in-flight image generations', err);
+      },
+    });
+  }
+
+  /**
+   * The caller's in-flight image generations (VTO and upscale included),
+   * fetched without tracking them: nothing starts polling, and nothing
+   * announces them when they finish.
+   */
+  listActiveImageJobs(): Observable<MediaItem[]> {
+    return this.http.get<MediaItem[]>(
+      `${environment.backendURL}/images/active`,
+    );
+  }
+
+  /** Removes a single image job from the active list and stops its polling. */
+  removeImageJob(mediaId: number): void {
+    this.batches.delete(mediaId);
+    this.imageJobs.remove(mediaId);
+  }
+
+  /** Clears all active image jobs and stops every poll. */
+  clearActiveImageJobs(): void {
+    this.batches.clear();
+    this.imageJobs.clear();
   }
 
   private isTerminalJobStatus(status?: JobStatus | string | null): boolean {
@@ -288,52 +366,6 @@ export class SearchService implements OnDestroy {
       return e.statusText.trim();
     }
     return 'Polling failed';
-  }
-
-  private notifySingleImagenCompletion(item: MediaItem): void {
-    if (item.status === JobStatus.COMPLETED) {
-      handleSuccessSnackbar(this._snackBar, 'Your images are ready!');
-    } else if (item.status === JobStatus.FAILED) {
-      const errorMsg = item.errorMessage || item.error_message;
-      handleErrorSnackbar(
-        this._snackBar,
-        {message: errorMsg},
-        `Image generation failed: ${errorMsg}`,
-      );
-    }
-  }
-
-  private notifyBatchImagenCompletion(
-    mergedItem: MediaItem,
-    latestItems: MediaItem[],
-  ): void {
-    const completedCount = latestItems.filter(
-      item => item.status === JobStatus.COMPLETED,
-    ).length;
-    const failedCount = latestItems.filter(
-      item => item.status === JobStatus.FAILED,
-    ).length;
-
-    if (completedCount > 0 && failedCount === 0) {
-      handleSuccessSnackbar(this._snackBar, 'Your images are ready!');
-      return;
-    }
-    if (completedCount > 0 && failedCount > 0) {
-      const partialMessage = `${completedCount} of ${latestItems.length} images ready (${failedCount} failed): ${mergedItem.errorMessage}`;
-      handleErrorSnackbar(
-        this._snackBar,
-        {message: partialMessage},
-        partialMessage,
-      );
-      return;
-    }
-    if (failedCount > 0) {
-      handleErrorSnackbar(
-        this._snackBar,
-        {message: mergedItem.errorMessage},
-        `Image generation failed: ${mergedItem.errorMessage}`,
-      );
-    }
   }
 
   private mergeBatchMediaItems(
@@ -418,7 +450,9 @@ export class SearchService implements OnDestroy {
     return {
       ...initialItem,
       ...primary,
-      id: primary.id,
+      // The tracker keys a job by this id, so it must not follow the first
+      // finished output.
+      id: initialItem.id,
       status: aggregateStatus,
       gcsUris,
       presignedUrls,
@@ -440,81 +474,6 @@ export class SearchService implements OnDestroy {
     };
   }
 
-  private startImagenPolling(initialItem: MediaItem): void {
-    this.stopImagenPolling();
-
-    const batchItems = initialItem.batchItems ?? [];
-    const seenIds = new Set<number>();
-    const initialById = new Map<number, MediaItem>();
-    const childIds: number[] = [];
-    for (const child of batchItems) {
-      if (
-        typeof child.id === 'number' &&
-        Number.isFinite(child.id) &&
-        !seenIds.has(child.id)
-      ) {
-        seenIds.add(child.id);
-        childIds.push(child.id);
-        initialById.set(child.id, child);
-      }
-    }
-
-    if (childIds.length > 1) {
-      this.startBatchImagenPolling(initialItem, childIds, initialById);
-      return;
-    }
-
-    if (this.isTerminalJobStatus(initialItem.status)) {
-      this.notifySingleImagenCompletion(initialItem);
-      return;
-    }
-
-    let consecutiveErrors = 0;
-    this.imagePollingSubscription = timer(2000, 5000) // Start after 2s, then every 5s
-      .pipe(
-        switchMap(() =>
-          this.getImagenMediaItem(initialItem.id).pipe(
-            tap(() => {
-              consecutiveErrors = 0;
-            }),
-            catchError(err => {
-              console.error('Polling failed', err);
-              consecutiveErrors += 1;
-              if (
-                this.isRetryablePollError(err) &&
-                consecutiveErrors < SearchService.MAX_TRANSIENT_POLL_ERRORS
-              ) {
-                return EMPTY;
-              }
-              const fallbackMsg = this.extractPollingErrorMessage(err);
-              const latest = this.activeImageJob.value ?? initialItem;
-              const failedSnapshot: MediaItem = {
-                ...latest,
-                id: initialItem.id,
-                status: JobStatus.FAILED,
-                errorMessage: fallbackMsg,
-                error_message: fallbackMsg,
-              };
-              return of(failedSnapshot);
-            }),
-          ),
-        ),
-        tap(latestItem => {
-          this.activeImageJob.next(latestItem);
-          if (this.isTerminalJobStatus(latestItem.status)) {
-            this.stopImagenPolling();
-            this.notifySingleImagenCompletion(latestItem);
-          }
-        }),
-        catchError(err => {
-          console.error('Polling failed', err);
-          this.stopImagenPolling();
-          return EMPTY;
-        }),
-      )
-      .subscribe();
-  }
-
   private static readonly MAX_TRANSIENT_POLL_ERRORS = 3;
 
   private isRetryablePollError(err: unknown): boolean {
@@ -527,96 +486,74 @@ export class SearchService implements OnDestroy {
     return true;
   }
 
-  private startBatchImagenPolling(
-    initialItem: MediaItem,
-    childIds: number[],
-    initialById: Map<number, MediaItem>,
-  ): void {
-    const latestById = new Map<number, MediaItem>(initialById);
-    const consecutiveErrorsById = new Map<number, number>();
-    const initialSnapshot = childIds.map(id => latestById.get(id)!);
-    if (initialSnapshot.every(item => this.isTerminalJobStatus(item.status))) {
-      const merged = this.mergeBatchMediaItems(initialItem, initialSnapshot);
-      this.activeImageJob.next(merged);
-      this.notifyBatchImagenCompletion(merged, initialSnapshot);
-      return;
+  /**
+   * A request for several outputs comes back as one item whose `batchItems`
+   * are the per-output rows. The tracker polls a single id, so the batch is
+   * registered under that id and `fetchImageJob` polls and merges its rows.
+   */
+  private registerBatch(initialItem: MediaItem): void {
+    const seen = new Set<number>();
+    const latestById = new Map<number, MediaItem>();
+    for (const child of initialItem.batchItems ?? []) {
+      if (typeof child.id === 'number' && !seen.has(child.id)) {
+        seen.add(child.id);
+        latestById.set(child.id, child);
+      }
     }
-
-    this.imagePollingSubscription = timer(2000, 5000) // Start after 2s, then every 5s
-      .pipe(
-        switchMap(() =>
-          forkJoin(
-            childIds.map(id => {
-              const cached = latestById.get(id);
-              if (cached && this.isTerminalJobStatus(cached.status)) {
-                return of(cached);
-              }
-              return this.getImagenMediaItem(id).pipe(
-                tap(() => {
-                  consecutiveErrorsById.set(id, 0);
-                }),
-                catchError(err => {
-                  console.error(
-                    `Polling failed for batch media item ${id}`,
-                    err,
-                  );
-                  const errCount = (consecutiveErrorsById.get(id) ?? 0) + 1;
-                  consecutiveErrorsById.set(id, errCount);
-                  if (
-                    this.isRetryablePollError(err) &&
-                    errCount < SearchService.MAX_TRANSIENT_POLL_ERRORS
-                  ) {
-                    return of(
-                      cached ?? {
-                        id,
-                        gcsUris: [],
-                        status: JobStatus.PROCESSING,
-                      },
-                    );
-                  }
-                  const fallbackMsg = this.extractPollingErrorMessage(err);
-                  const failedSnapshot: MediaItem = {
-                    ...(cached ?? {id, gcsUris: []}),
-                    id,
-                    status: JobStatus.FAILED,
-                    errorMessage: fallbackMsg,
-                    error_message: fallbackMsg,
-                  };
-                  return of(failedSnapshot);
-                }),
-              );
-            }),
-          ),
-        ),
-        tap(latestItems => {
-          for (const item of latestItems) {
-            latestById.set(item.id, item);
-          }
-          const mergedItem = this.mergeBatchMediaItems(
-            initialItem,
-            latestItems,
-          );
-          this.activeImageJob.next(mergedItem);
-
-          if (
-            latestItems.every(item => this.isTerminalJobStatus(item.status))
-          ) {
-            this.stopImagenPolling();
-            this.notifyBatchImagenCompletion(mergedItem, latestItems);
-          }
-        }),
-        catchError(err => {
-          console.error('Batch polling failed', err);
-          this.stopImagenPolling();
-          return EMPTY;
-        }),
-      )
-      .subscribe();
+    if (latestById.size > 1) {
+      this.batches.set(initialItem.id, {
+        initialItem,
+        latestById,
+        errorsById: new Map(),
+      });
+    }
   }
 
-  private stopImagenPolling(): void {
-    this.imagePollingSubscription?.unsubscribe();
-    this.imagePollingSubscription = null;
+  private fetchImageJob(mediaId: number): Observable<MediaItem> {
+    const batch = this.batches.get(mediaId);
+    if (!batch) {
+      return this.getImagenMediaItem(mediaId);
+    }
+    const childIds = [...batch.latestById.keys()];
+    return forkJoin(
+      childIds.map(id => {
+        const cached = batch.latestById.get(id)!;
+        if (this.isTerminalJobStatus(cached.status)) {
+          return of(cached);
+        }
+        return this.getImagenMediaItem(id).pipe(
+          tap(() => batch.errorsById.set(id, 0)),
+          catchError(err => {
+            console.error(`Polling failed for batch media item ${id}`, err);
+            const errCount = (batch.errorsById.get(id) ?? 0) + 1;
+            batch.errorsById.set(id, errCount);
+            if (
+              this.isRetryablePollError(err) &&
+              errCount < SearchService.MAX_TRANSIENT_POLL_ERRORS
+            ) {
+              return of(cached);
+            }
+            const fallbackMsg = this.extractPollingErrorMessage(err);
+            return of({
+              ...cached,
+              status: JobStatus.FAILED,
+              errorMessage: fallbackMsg,
+              error_message: fallbackMsg,
+            } as MediaItem);
+          }),
+        );
+      }),
+    ).pipe(
+      map(latestItems => {
+        for (const item of latestItems) {
+          batch.latestById.set(item.id, item);
+        }
+        if (latestItems.every(item => this.isTerminalJobStatus(item.status))) {
+          this.batches.delete(mediaId);
+        }
+        return this.mergeBatchMediaItems(batch.initialItem, latestItems);
+      }),
+    );
   }
 
   getImagenMediaItem(mediaId: number): Observable<MediaItem> {
@@ -638,70 +575,73 @@ export class SearchService implements OnDestroy {
     return this.http.post<MediaItem>(searchURL, searchRequest).pipe(
       // The 'tap' operator lets us perform a side-effect (like starting polling)
       // without affecting the value passed to the component's subscription.
-      tap(initialItem => {
-        // 1. Push the initial "processing" item into the BehaviorSubject
-        this.activeVideoJob.next(initialItem);
-        // 2. Start polling in the background
-        this.startVeoPolling(initialItem.id);
-      }),
+      tap(initialItem => this.videoJobs.start(initialItem)),
     );
   }
 
   concatenateVideos(payload: ConcatenateVideosDto): Observable<MediaItem> {
     const url = `${environment.backendURL}/videos/concatenate`;
-    return this.http.post<MediaItem>(url, payload).pipe(
-      tap(initialResponse => {
-        this.activeVideoJob.next(initialResponse);
-        this.startVeoPolling(initialResponse.id);
-      }),
-    );
-  }
-
-  clearActiveVideoJob() {
-    this.activeVideoJob.next(null);
+    return this.http
+      .post<MediaItem>(url, payload)
+      .pipe(tap(initialResponse => this.videoJobs.start(initialResponse)));
   }
 
   /**
-   * Private method to poll the status of a media item.
-   * @param mediaId The ID of the job to poll.
+   * Re-attaches tracking to the user's generations that are still running
+   * server-side. Job state lives in memory here, so without this a reload (or a
+   * second tab) shows an empty grid while the backend still counts those jobs
+   * against the per-user cap: the next submit would 429 with nothing on screen
+   * to wait for.
+   *
+   * Uses the dedicated /videos/active endpoint rather than a gallery search:
+   * the gallery forces status=COMPLETED for non-admins, so a search for
+   * PROCESSING rows comes back empty for ordinary users. /videos/active also
+   * derives the user from the token and returns exactly the rows the per-user
+   * cap counts, so the restored cards and the cap cannot disagree.
    */
-  private startVeoPolling(mediaId: number): void {
-    this.stopVeoPolling(); // Ensure no other polls are running
-
-    this.videoPollingSubscription = timer(5000, 15000) // Start after 5s, then every 15s
-      .pipe(
-        switchMap(() => this.getVeoMediaItem(mediaId)),
-        tap(latestItem => {
-          // Push the latest status to all subscribers
-          this.activeVideoJob.next(latestItem);
-
-          // If the job is finished, stop polling
-          if (this.isTerminalJobStatus(latestItem.status)) {
-            this.stopVeoPolling();
-            if (latestItem.status === JobStatus.COMPLETED) {
-              handleSuccessSnackbar(this._snackBar, 'Your video is ready!');
-            } else if (latestItem.status === JobStatus.FAILED) {
-              handleErrorSnackbar(
-                this._snackBar,
-                {message: latestItem.errorMessage || latestItem.error_message},
-                `Video generation failed: ${latestItem.errorMessage || latestItem.error_message}`,
-              );
-            }
-          }
-        }),
-        catchError(err => {
-          console.error('Polling failed', err);
-          this.stopVeoPolling();
-          // You could update the item with an error status here
-          return EMPTY;
-        }),
-      )
-      .subscribe();
+  restoreActiveVideoJobs(): void {
+    const url = `${environment.backendURL}/videos/active`;
+    this.http.get<MediaItem[]>(url).subscribe({
+      next: items => {
+        for (const item of items ?? []) {
+          this.trackVideoJob(item);
+        }
+      },
+      error: err => {
+        // Non-fatal: the user just does not get their in-flight cards back.
+        console.error('Could not restore in-flight video generations', err);
+      },
+    });
   }
 
-  private stopVeoPolling(): void {
-    this.videoPollingSubscription?.unsubscribe();
-    this.videoPollingSubscription = null;
+  /**
+   * The caller's in-flight video generations, fetched without tracking them.
+   * See listActiveImageJobs.
+   */
+  listActiveVideoJobs(): Observable<MediaItem[]> {
+    return this.http.get<MediaItem[]>(
+      `${environment.backendURL}/videos/active`,
+    );
+  }
+
+  /**
+   * Starts tracking a generation that this browser session did not submit:
+   * after a page reload, or in a second tab, the in-flight jobs still exist
+   * server-side and still count against the per-user cap, so they need cards
+   * and polling here too. A job already being tracked is left alone.
+   */
+  trackVideoJob(item: MediaItem): void {
+    this.videoJobs.track(item);
+  }
+
+  /** Removes a single job from the active list and stops its polling. */
+  removeVideoJob(mediaId: number): void {
+    this.videoJobs.remove(mediaId);
+  }
+
+  /** Clears all active video jobs and stops every poll. */
+  clearActiveVideoJobs() {
+    this.videoJobs.clear();
   }
 
   /**
@@ -712,6 +652,13 @@ export class SearchService implements OnDestroy {
   getVeoMediaItem(mediaId: number): Observable<MediaItem> {
     const getURL = `${environment.backendURL}/gallery/item/${mediaId}`;
     return this.http.get<MediaItem>(getURL);
+  }
+
+  rewritePrompt(payload: RewritePromptRequest): Observable<{prompt: string}> {
+    return this.http.post<{prompt: string}>(
+      `${environment.backendURL}/gemini/rewrite-prompt`,
+      payload,
+    );
   }
 
   getRandomPrompt(payload: {

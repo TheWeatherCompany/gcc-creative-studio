@@ -72,6 +72,7 @@ export interface BaseGalleryItem {
   createdAt: string;
   status?: string;
   deletedAt?: string;
+  isFavorite?: boolean;
   tags?: TagModel[];
 
   revisionRootId?: number | null;
@@ -126,6 +127,8 @@ export interface BaseGalleryItem {
   seed?: number;
   numMedia?: number;
   duration?: number;
+  /** The duration that was requested when the video was made. */
+  durationSeconds?: number;
   resolution?: string;
   googleSearch?: boolean;
   groundingMetadata?: any;

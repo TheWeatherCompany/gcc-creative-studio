@@ -110,3 +110,29 @@ export interface CopyItemsResponse {
   folders_copied: number;
   total_copied: number;
 }
+
+export type BulkMoveFailureReason =
+  | 'NOT_FOUND'
+  | 'ALREADY_IN_TARGET'
+  | 'UNSUPPORTED_TYPE'
+  | 'MOVE_FAILED';
+
+export interface BulkMoveResultItem {
+  id: number;
+  type: string;
+}
+
+export interface BulkMoveFailure extends BulkMoveResultItem {
+  reason: BulkMoveFailureReason;
+}
+
+/**
+ * POST /gallery/bulk-move. Upstream returns moved_count alone; our backend
+ * also lists every requested item as either moved or failed, so a partial
+ * move can be reported instead of read as a full success.
+ */
+export interface BulkMoveResponse {
+  moved_count: number;
+  moved: BulkMoveResultItem[];
+  failed: BulkMoveFailure[];
+}
