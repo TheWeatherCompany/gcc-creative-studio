@@ -49,6 +49,10 @@ def fixture_mock_media_repo():
     repo.create = AsyncMock()
     repo.get_by_id = AsyncMock()
     repo.update = AsyncMock()
+    # Default: user has no in-flight generations, so the per-user cap allows the
+    # request. Individual tests override the return value to exercise the cap.
+    repo.count_active_generations = AsyncMock(return_value=0)
+    repo.list_active_generations = AsyncMock(return_value=[])
     return repo
 
 
@@ -1579,6 +1583,7 @@ class TestBackgroundWorkers:
                 "type": "video",
                 "duration": "5s",
                 "aspect_ratio": "16:9",
+                "resolution": "720p",
             }
             assert call_kwargs["extra_body"] == {
                 "generation_config": {
@@ -1691,6 +1696,7 @@ class TestBackgroundWorkers:
                 "type": "video",
                 "duration": "8s",
                 "aspect_ratio": "16:9",
+                "resolution": "720p",
             }
 
     @patch("src.database.WorkerDatabase")
@@ -1941,6 +1947,7 @@ class TestBackgroundWorkers:
                 "type": "video",
                 "duration": "4s",
                 "aspect_ratio": "9:16",
+                "resolution": "720p",
             }
             assert call_kwargs["extra_body"] == {
                 "generation_config": {"video_config": {"task": "text_to_video"}}
@@ -2512,6 +2519,8 @@ class TestBackgroundWorkers:
                 aspect_ratio="16:9",
                 duration_seconds=8,
                 parent_media_item_id=33,
+                # Edit with Omni sends the picked take as the reference video.
+                reference_video={"id": 33, "type": "media_item", "index": 0},
                 reference_images=[{"asset_id": 91, "reference_type": "ASSET"}],
             )
             _process_video_in_background(

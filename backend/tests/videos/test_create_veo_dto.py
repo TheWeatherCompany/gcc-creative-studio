@@ -390,11 +390,12 @@ OMNI_MODELS = [
 @pytest.mark.parametrize(
     "model",
     [
-        *OMNI_MODELS,
+        GenerationModelEnum.GEMINI_OMNI_1_2_FLASH,
         GenerationModelEnum.VEO_3_1_GENERATE_001,
     ],
 )
-def test_audio_reference_rejected_across_all_models(model):
+def test_audio_reference_rejected_on_omni_1_2_and_veo(model):
+    """Only the Omni models before 1.2 take a reference audio."""
     with pytest.raises(ValidationError) as exc_info:
         CreateVeoDto(
             prompt="Test with audio",
@@ -402,10 +403,39 @@ def test_audio_reference_rejected_across_all_models(model):
             generation_model=model,
             reference_audio={"id": 101, "type": "media_item"},
         )
-    assert "Audio reference is not supported for video generation" in str(
+    assert "Reference audio needs a Gemini Omni model before 1.2" in str(
         exc_info.value
     )
 
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        GenerationModelEnum.GEMINI_OMNI,
+        GenerationModelEnum.GEMINI_OMNI_FLASH_PREVIEW,
+        GenerationModelEnum.GEMINI_OMNI_1_1_FLASH_PREVIEW,
+    ],
+)
+def test_audio_reference_accepted_before_omni_1_2(model):
+    """Our audio-reference support stays on the models that took it, pending
+    the owner's check of whether Omni 1.2 accepts one."""
+    dto = CreateVeoDto(
+        prompt="Test with audio",
+        workspace_id=1,
+        generation_model=model,
+        reference_audio={"id": 101, "type": "media_item"},
+    )
+    assert dto.reference_audio.id == 101
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        *OMNI_MODELS,
+        GenerationModelEnum.VEO_3_1_GENERATE_001,
+    ],
+)
+def test_audio_reference_role_rejected_across_all_models(model):
     with pytest.raises(ValidationError) as exc_info_role:
         CreateVeoDto(
             prompt="Test with audio role",

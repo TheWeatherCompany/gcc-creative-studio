@@ -407,34 +407,45 @@ VEO_MODELS = [
     GenerationModelEnum.VEO_3_FAST_PREVIEW,
     GenerationModelEnum.VEO_3_QUALITY_PREVIEW,
 ]
-OMNI_MODELS = [
-    GenerationModelEnum.GEMINI_OMNI,
-    GenerationModelEnum.GEMINI_OMNI_FLASH_PREVIEW,
-    GenerationModelEnum.GEMINI_OMNI_1_1_FLASH_PREVIEW,
-]
+OMNI_REFERENCE_MODELS = [GenerationModelEnum.GEMINI_OMNI_1_1_FLASH_PREVIEW]
 REFERENCE = {"id": 10, "type": "media_item"}
 
 
 @pytest.mark.parametrize(
-    "model, references, accepted",
+    "model, references, detail",
     [
-        (model, {field: REFERENCE}, False)
+        (
+            model,
+            {"referenceVideo": REFERENCE},
+            "does not support",
+        )
         for model in VEO_MODELS
-        for field in ("referenceVideo", "referenceAudio")
+    ]
+    + [
+        (
+            model,
+            {"referenceAudio": REFERENCE},
+            "Reference audio needs a Gemini Omni model before 1.2",
+        )
+        for model in [
+            *VEO_MODELS,
+            GenerationModelEnum.GEMINI_OMNI_1_2_FLASH,
+        ]
     ]
     + [
         (
             model,
             {"referenceVideo": REFERENCE, "referenceAudio": REFERENCE},
-            True,
+            None,
         )
-        for model in OMNI_MODELS
+        for model in OMNI_REFERENCE_MODELS
     ],
 )
-def test_reference_video_and_audio_need_gemini_omni(
-    client, mock_veo_service, model, references, accepted
+def test_reference_video_and_audio_need_a_model_that_reads_them(
+    client, mock_veo_service, model, references, detail
 ):
     # Only the Omni path reads these; Veo used to accept and silently drop them.
+    # Audio is read by the Omni models before 1.2 only.
     mock_veo_service.start_video_generation_job.return_value = (
         MediaItemResponse(
             id=1,
@@ -457,13 +468,10 @@ def test_reference_video_and_audio_need_gemini_omni(
 
     response = client.post("/api/videos/generate-videos", json=payload)
 
-    if accepted:
+    if detail is None:
         assert response.status_code == 200, response.json()
         mock_veo_service.start_video_generation_job.assert_called_once()
     else:
         assert response.status_code == 422
-        assert (
-            "Reference video and audio need a Gemini Omni model"
-            in response.json()["detail"][0]["msg"]
-        )
+        assert detail in response.json()["detail"][0]["msg"]
         mock_veo_service.start_video_generation_job.assert_not_called()
