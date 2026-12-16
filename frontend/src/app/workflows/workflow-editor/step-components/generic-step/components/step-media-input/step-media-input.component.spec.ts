@@ -13,190 +13,678 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import {CommonModule} from '@angular/common';
-import {Injector, NO_ERRORS_SCHEMA} from '@angular/core';
+
+import {NO_ERRORS_SCHEMA} from '@angular/core';
 import {ComponentFixture, TestBed} from '@angular/core/testing';
-import {FormControl} from '@angular/forms';
+import {FormControl, ReactiveFormsModule} from '@angular/forms';
 import {MatDialog} from '@angular/material/dialog';
 import {MatMenuModule} from '@angular/material/menu';
-import {MatSnackBarModule} from '@angular/material/snack-bar';
-import {of, Subject, throwError} from 'rxjs';
-
-import {setAppInjector} from '../../../../../../app-injector';
-import {NotificationService} from '../../../../../../common/services/notification.service';
-import {ReferenceImage} from '../../../../../../common/models/search.model';
-import {
-  SourceAssetResponseDto,
-  SourceAssetService,
-} from '../../../../../../common/services/source-asset.service';
-import {FileDropDirective} from '../../../../../../common/upload/file-drop.directive';
+import {MatSnackBar} from '@angular/material/snack-bar';
+import {of, throwError} from 'rxjs';
+import {AssetTypeEnum} from '../../../../../../admin/source-assets-management/source-asset.model';
+import {SourceAssetService} from '../../../../../../common/services/source-asset.service';
+import {WorkspaceStateService} from '../../../../../../services/workspace/workspace-state.service';
 import {StepMediaInputComponent} from './step-media-input.component';
 
 describe('StepMediaInputComponent', () => {
-  let fixture: ComponentFixture<StepMediaInputComponent>;
   let component: StepMediaInputComponent;
-  let uploadAsset: jasmine.Spy;
-  let notifications: jasmine.SpyObj<NotificationService>;
+  let fixture: ComponentFixture<StepMediaInputComponent>;
+  let mockSourceAssetService: jasmine.SpyObj<SourceAssetService>;
+  let mockDialog: jasmine.SpyObj<MatDialog>;
+  let mockWorkspaceStateService: jasmine.SpyObj<WorkspaceStateService>;
 
-  const png = (name = 'in.png') => new File(['x'], name, {type: 'image/png'});
-  const assetFor = (id: number) =>
-    ({
-      id,
-      presignedUrl: `https://example.test/${id}.png`,
-    }) as SourceAssetResponseDto;
-  const ids = () =>
-    (component.control.value ?? []).map((i: ReferenceImage) => i.sourceAssetId);
+  const mockCompatibleOutputs = [
+    {
+      label: 'Step 1: Generated Image',
+      value: {step: 'step_1', output: 'generated_image'},
+      type: 'image',
+    },
+    {
+      label: 'Step 2: Upscaled Image',
+      value: {step: 'step_2', output: 'upscaled_image'},
+      type: 'image',
+    },
+    {
+      label: 'User Input: Initial Image',
+      value: {step: 'user_input', output: 'initial_img'},
+      type: 'image',
+    },
+  ];
 
-  function dropFiles(files: File[]): void {
-    const dt = new DataTransfer();
-    files.forEach(f => dt.items.add(f));
-    fixture.nativeElement.querySelector('.input-container-mixed').dispatchEvent(
-      new DragEvent('drop', {
-        dataTransfer: dt,
-        bubbles: true,
-        cancelable: true,
-      }),
-    );
-  }
+  beforeEach(async () => {
+    mockSourceAssetService = jasmine.createSpyObj('SourceAssetService', [
+      'uploadAsset',
+    ]);
+    mockWorkspaceStateService = jasmine.createSpyObj('WorkspaceStateService', [
+      'personalWorkspaceId',
+      'getActiveWorkspaceId',
+    ]);
+    mockWorkspaceStateService.personalWorkspaceId.and.returnValue(null);
+    mockWorkspaceStateService.getActiveWorkspaceId.and.returnValue(null);
+    mockDialog = jasmine.createSpyObj('MatDialog', ['open']);
+    mockDialog.open.and.returnValue({
+      afterClosed: () => of(null),
+    } as any);
 
-  function setup(
-    inputs: {
-      maxItems?: number;
-      type?: 'image' | 'video';
-      value?: ReferenceImage[];
-    } = {},
-  ): void {
-    component.control = new FormControl(inputs.value ?? null);
-    component.maxItems = inputs.maxItems ?? 1;
-    component.type = inputs.type ?? 'image';
-    fixture.detectChanges();
-  }
-
-  beforeEach(() => {
-    uploadAsset = jasmine.createSpy('uploadAsset');
-    notifications = jasmine.createSpyObj('NotificationService', ['show']);
-
-    TestBed.configureTestingModule({
+    await TestBed.configureTestingModule({
       declarations: [StepMediaInputComponent],
-      imports: [
-        CommonModule,
-        MatMenuModule,
-        MatSnackBarModule,
-        FileDropDirective,
-      ],
+      imports: [ReactiveFormsModule, MatMenuModule],
       providers: [
-        {provide: NotificationService, useValue: notifications},
-        {provide: SourceAssetService, useValue: {uploadAsset}},
-        {provide: MatDialog, useValue: {open: () => {}}},
+        {provide: SourceAssetService, useValue: mockSourceAssetService},
+        {
+          provide: WorkspaceStateService,
+          useValue: mockWorkspaceStateService,
+        },
+        {provide: MatDialog, useValue: mockDialog},
+        {
+          provide: MatSnackBar,
+          useValue: jasmine.createSpyObj('MatSnackBar', ['open']),
+        },
       ],
       schemas: [NO_ERRORS_SCHEMA],
-    });
-    setAppInjector(TestBed.inject(Injector));
+    }).compileComponents();
 
     fixture = TestBed.createComponent(StepMediaInputComponent);
     component = fixture.componentInstance;
-  });
-
-  it('uploads only as many dropped files as there are free slots', () => {
-    uploadAsset.and.callFake(() => of(assetFor(uploadAsset.calls.count())));
-    setup({maxItems: 3, value: [{sourceAssetId: 100, previewUrl: 'u'}]});
-
-    dropFiles([png('a.png'), png('b.png'), png('c.png')]);
-
-    expect(uploadAsset).toHaveBeenCalledTimes(2);
-    expect(ids()).toEqual([100, 1, 2]);
-    expect(notifications.show.calls.mostRecent().args.slice(0, 2)).toEqual([
-      'Only the first 2 of 3 images were added.',
-      'info',
-    ]);
-  });
-
-  it('drops an upload that lands after the slots filled up', () => {
-    const first = new Subject<SourceAssetResponseDto>();
-    const second = new Subject<SourceAssetResponseDto>();
-    uploadAsset.and.returnValues(first, second);
-    setup({maxItems: 2});
-
-    component.onFilesAdded([png('a.png'), png('b.png')]);
-    component.addLinkedOutput({value: {step: 's', output: 'o'}});
-    first.next(assetFor(1));
-    second.next(assetFor(2));
-
-    expect(notifications.show.calls.mostRecent().args.slice(0, 2)).toEqual([
-      jasmine.stringContaining('b.png was not added'),
-      'info',
-    ]);
-
-    expect(component.items.length).toBe(2);
-    expect(ids()).toEqual([undefined, 1]);
-  });
-
-  it('toasts a failed upload and adds nothing', () => {
-    uploadAsset.and.returnValue(
-      throwError(() => ({message: 'File too large'})),
-    );
-    setup({maxItems: 2});
-
-    component.onFilesAdded([png()]);
-
-    expect(notifications.show).toHaveBeenCalledWith(
-      'File too large',
-      'error',
-      jasmine.anything(),
-      undefined,
-      jasmine.anything(),
-    );
-    expect(component.items).toEqual([]);
-  });
-
-  it('takes dropped images, without a warning when they all fit', () => {
-    uploadAsset.and.returnValue(of(assetFor(1)));
-    setup({maxItems: 1});
-
-    dropFiles([png()]);
-
-    expect(ids()).toEqual([1]);
-    expect(notifications.show).not.toHaveBeenCalled();
-  });
-
-  it('says so when the dropped file is not an image', () => {
-    setup({maxItems: 2});
-
-    dropFiles([new File(['x'], 'notes.pdf', {type: 'application/pdf'})]);
-
-    expect(uploadAsset).not.toHaveBeenCalled();
-    expect(notifications.show.calls.mostRecent().args.slice(0, 2)).toEqual([
-      "Can't use notes.pdf here.",
-      'info',
-    ]);
-  });
-
-  it('ignores a drop onto a video input', () => {
-    setup({maxItems: 2, type: 'video'});
-
-    dropFiles([png()]);
-
-    expect(uploadAsset).not.toHaveBeenCalled();
-  });
-
-  it('only offers the drop highlight while there is a free slot', () => {
-    setup({maxItems: 1, value: [{sourceAssetId: 100, previewUrl: 'u'}]});
-    const zone = fixture.nativeElement.querySelector('.input-container-mixed');
-    const dt = new DataTransfer();
-    dt.items.add(png());
-    const enter = () => {
-      zone.dispatchEvent(
-        new DragEvent('dragenter', {dataTransfer: dt, cancelable: true}),
-      );
-      fixture.detectChanges();
-    };
-
-    enter();
-    expect(zone.classList).not.toContain('file-drop-active');
-
-    component.clearReferenceImage(0);
+    component.control = new FormControl(null);
+    component.inputName = 'input_images';
+    component.type = 'image';
+    component.maxItems = 3;
+    component.compatibleOutputs = [...mockCompatibleOutputs];
     fixture.detectChanges();
-    enter();
-    expect(zone.classList).toContain('file-drop-active');
+  });
+
+  it('should create', () => {
+    expect(component).toBeTruthy();
+  });
+
+  describe('unlinkedCompatibleOutputs', () => {
+    it('should return all compatible outputs when control value is empty', () => {
+      component.control.setValue(null);
+      expect(component.unlinkedCompatibleOutputs.length).toBe(3);
+    });
+
+    it('should filter out output reference when linked as single object', () => {
+      component.control.setValue({
+        step: 'step_1',
+        output: 'generated_image',
+      });
+
+      const unlinked = component.unlinkedCompatibleOutputs;
+      expect(unlinked.length).toBe(2);
+      expect(
+        unlinked.some(
+          o =>
+            o.value.step === 'step_1' && o.value.output === 'generated_image',
+        ),
+      ).toBeFalse();
+      expect(
+        unlinked.some(
+          o => o.value.step === 'step_2' && o.value.output === 'upscaled_image',
+        ),
+      ).toBeTrue();
+    });
+
+    it('should filter out already linked outputs when control value is an array', () => {
+      component.control.setValue([
+        {step: 'step_1', output: 'generated_image'},
+        {step: 'user_input', output: 'initial_img'},
+      ]);
+
+      const unlinked = component.unlinkedCompatibleOutputs;
+      expect(unlinked.length).toBe(1);
+      expect(unlinked[0].value).toEqual({
+        step: 'step_2',
+        output: 'upscaled_image',
+      });
+    });
+
+    it('should not filter out outputs when array contains only fixed images', () => {
+      component.control.setValue([
+        {previewUrl: 'https://example.com/1.png', sourceAssetId: 'asset-1'},
+      ]);
+
+      const unlinked = component.unlinkedCompatibleOutputs;
+      expect(unlinked.length).toBe(3);
+    });
+
+    it('should return empty array if all compatible outputs are already linked', () => {
+      component.control.setValue([
+        {step: 'step_1', output: 'generated_image'},
+        {step: 'step_2', output: 'upscaled_image'},
+        {step: 'user_input', output: 'initial_img'},
+      ]);
+
+      expect(component.unlinkedCompatibleOutputs).toEqual([]);
+    });
+
+    it('should return empty array if compatibleOutputs is empty or undefined', () => {
+      component.compatibleOutputs = [];
+      expect(component.unlinkedCompatibleOutputs).toEqual([]);
+    });
+  });
+
+  describe('addLinkedOutput', () => {
+    it('should add output reference to control when not yet linked', () => {
+      component.control.setValue(null);
+      component.addLinkedOutput(mockCompatibleOutputs[0]);
+
+      expect(component.control.value).toEqual([
+        {step: 'step_1', output: 'generated_image'},
+      ]);
+    });
+
+    it('should not add output reference if already linked in array', () => {
+      component.control.setValue([{step: 'step_1', output: 'generated_image'}]);
+
+      component.addLinkedOutput(mockCompatibleOutputs[0]);
+
+      expect(component.control.value.length).toBe(1);
+      expect(component.control.value).toEqual([
+        {step: 'step_1', output: 'generated_image'},
+      ]);
+    });
+
+    it('should not add output reference if items length reaches maxItems', () => {
+      component.maxItems = 2;
+      component.control.setValue([
+        {step: 'step_1', output: 'generated_image'},
+        {step: 'step_2', output: 'upscaled_image'},
+      ]);
+
+      component.addLinkedOutput(mockCompatibleOutputs[2]);
+
+      expect(component.control.value.length).toBe(2);
+    });
+
+    it('should accept direct StepOutputReference object without wrapper', () => {
+      component.control.setValue(null);
+      component.addLinkedOutput({
+        step: 'step_1',
+        output: 'generated_image',
+      });
+
+      expect(component.control.value).toEqual([
+        {step: 'step_1', output: 'generated_image'},
+      ]);
+    });
+  });
+
+  describe('clearReferenceImage', () => {
+    it('should remove item by index and restore output in unlinkedCompatibleOutputs', () => {
+      component.control.setValue([
+        {step: 'step_1', output: 'generated_image'},
+        {step: 'step_2', output: 'upscaled_image'},
+      ]);
+
+      expect(component.unlinkedCompatibleOutputs.length).toBe(1);
+
+      component.clearReferenceImage(0);
+
+      expect(component.control.value).toEqual([
+        {step: 'step_2', output: 'upscaled_image'},
+      ]);
+      expect(component.unlinkedCompatibleOutputs.length).toBe(2);
+      expect(
+        component.unlinkedCompatibleOutputs.some(
+          o =>
+            o.value.step === 'step_1' && o.value.output === 'generated_image',
+        ),
+      ).toBeTrue();
+    });
+
+    it('should set control to null when last item is removed', () => {
+      component.control.setValue([{step: 'step_1', output: 'generated_image'}]);
+
+      component.clearReferenceImage(0);
+
+      expect(component.control.value).toBeNull();
+    });
+  });
+
+  describe('getLinkedOutputLabel', () => {
+    it('should return the friendly label from compatibleOutputs', () => {
+      const label = component.getLinkedOutputLabel({
+        step: 'step_1',
+        output: 'generated_image',
+      });
+      expect(label).toBe('Step 1: Generated Image');
+    });
+
+    it('should return fallback string if output not in compatibleOutputs', () => {
+      const label = component.getLinkedOutputLabel({
+        step: 'unknown_step',
+        output: 'unknown_out',
+      });
+      expect(label).toBe('unknown_step.unknown_out');
+    });
+  });
+
+  describe('isStepOutputReference', () => {
+    it('should return true for StepOutputReference objects', () => {
+      expect(
+        component.isStepOutputReference({
+          step: 'step_1',
+          output: 'generated_image',
+        }),
+      ).toBeTrue();
+    });
+
+    it('should return false for null, undefined, primitives, or ReferenceImage', () => {
+      expect(component.isStepOutputReference(null)).toBeFalse();
+      expect(component.isStepOutputReference(undefined)).toBeFalse();
+      expect(component.isStepOutputReference('string_val')).toBeFalse();
+      expect(
+        component.isStepOutputReference({
+          previewUrl: 'https://example.com/1.png',
+        }),
+      ).toBeFalse();
+    });
+  });
+
+  describe('openImageSelectorForReference with video and audio types', () => {
+    it('should configure dialog for video type', () => {
+      component.type = 'video';
+      component.control.setValue(null);
+      component.openImageSelectorForReference();
+
+      expect(mockDialog.open).toHaveBeenCalledWith(
+        jasmine.any(Function),
+        jasmine.objectContaining({
+          data: jasmine.objectContaining({
+            mimeType: 'video/*',
+            assetType: 'generic_video',
+          }),
+        }),
+      );
+    });
+
+    it('should configure dialog for audio type', () => {
+      component.type = 'audio';
+      component.control.setValue(null);
+      component.openImageSelectorForReference();
+
+      expect(mockDialog.open).toHaveBeenCalledWith(
+        jasmine.any(Function),
+        jasmine.objectContaining({
+          data: jasmine.objectContaining({
+            mimeType: 'audio/*',
+          }),
+        }),
+      );
+    });
+
+    it('should properly set previewUrl from presignedThumbnailUrl for SourceAsset video', () => {
+      component.type = 'video';
+      component.control.setValue(null);
+      const mockAsset = {
+        id: 123,
+        gcsUri: 'gs://bucket/video.mp4',
+        presignedUrl: 'https://example.com/video.mp4',
+        presignedThumbnailUrl: 'https://example.com/thumbnail.png',
+      };
+      mockDialog.open.and.returnValue({
+        afterClosed: () => of(mockAsset),
+      } as any);
+
+      component.openImageSelectorForReference();
+
+      expect(component.control.value).toEqual([
+        {
+          sourceAssetId: 123,
+          previewUrl: 'https://example.com/thumbnail.png',
+        },
+      ]);
+    });
+
+    it('should fallback to presignedUrl if presignedThumbnailUrl is missing for SourceAsset', () => {
+      component.type = 'video';
+      component.control.setValue(null);
+      const mockAsset = {
+        id: 123,
+        gcsUri: 'gs://bucket/video.mp4',
+        presignedUrl: 'https://example.com/video.mp4',
+      };
+      mockDialog.open.and.returnValue({
+        afterClosed: () => of(mockAsset),
+      } as any);
+
+      component.openImageSelectorForReference();
+
+      expect(component.control.value).toEqual([
+        {
+          sourceAssetId: 123,
+          previewUrl: 'https://example.com/video.mp4',
+        },
+      ]);
+    });
+
+    it('should properly set previewUrl from presignedThumbnailUrls and role reference_video for MediaItem', () => {
+      component.type = 'video';
+      component.control.setValue(null);
+      const mockMediaSelection = {
+        mediaItem: {
+          id: 456,
+          presignedUrls: ['https://example.com/generated_video.mp4'],
+          presignedThumbnailUrls: ['https://example.com/generated_thumb.png'],
+        },
+        selectedIndex: 0,
+      };
+      mockDialog.open.and.returnValue({
+        afterClosed: () => of(mockMediaSelection),
+      } as any);
+
+      component.openImageSelectorForReference();
+
+      expect(component.control.value).toEqual([
+        {
+          previewUrl: 'https://example.com/generated_thumb.png',
+          sourceMediaItem: {
+            mediaItemId: 456,
+            mediaIndex: 0,
+            role: 'reference_video',
+          },
+        },
+      ]);
+    });
+  });
+
+  describe('onReferenceImageDrop', () => {
+    it('should upload image asset and set previewUrl when image is dropped', () => {
+      component.type = 'image';
+      component.control.setValue(null);
+      const mockFile = new File(['image content'], 'test.png', {
+        type: 'image/png',
+      });
+      const mockDropEvent = {
+        preventDefault: jasmine.createSpy('preventDefault'),
+        dataTransfer: {files: [mockFile]},
+      } as unknown as DragEvent;
+
+      mockSourceAssetService.uploadAsset.and.returnValue(
+        of({
+          id: 789,
+          presignedUrl: 'https://example.com/img.png',
+          presignedThumbnailUrl: 'https://example.com/img_thumb.png',
+        } as any),
+      );
+
+      component.onReferenceImageDrop(mockDropEvent);
+
+      expect(mockSourceAssetService.uploadAsset).toHaveBeenCalledOnceWith(
+        mockFile,
+        {aspectRatio: 'other', assetType: AssetTypeEnum.GENERIC_IMAGE},
+        null,
+        null,
+      );
+      expect(component.control.value).toEqual([
+        {
+          sourceAssetId: 789,
+          previewUrl: 'https://example.com/img_thumb.png',
+        },
+      ]);
+    });
+
+    it('should upload video asset and set previewUrl when video is dropped', () => {
+      component.type = 'video';
+      component.control.setValue(null);
+      const mockFile = new File(['video content'], 'test.mp4', {
+        type: 'video/mp4',
+      });
+      const mockDropEvent = {
+        preventDefault: jasmine.createSpy('preventDefault'),
+        dataTransfer: {files: [mockFile]},
+      } as unknown as DragEvent;
+
+      mockSourceAssetService.uploadAsset.and.returnValue(
+        of({
+          id: 999,
+          presignedUrl: 'https://example.com/video.mp4',
+          presignedThumbnailUrl: 'https://example.com/video_thumb.png',
+        } as any),
+      );
+
+      component.onReferenceImageDrop(mockDropEvent);
+
+      expect(mockSourceAssetService.uploadAsset).toHaveBeenCalledOnceWith(
+        mockFile,
+        {assetType: AssetTypeEnum.GENERIC_VIDEO},
+        null,
+        null,
+      );
+      expect(component.control.value).toEqual([
+        {
+          sourceAssetId: 999,
+          previewUrl: 'https://example.com/video_thumb.png',
+        },
+      ]);
+    });
+
+    it('should route dropped uploads to personal workspace while viewing shared workspace', () => {
+      component.type = 'image';
+      component.control.setValue(null);
+      mockWorkspaceStateService.personalWorkspaceId.and.returnValue(11);
+      mockWorkspaceStateService.getActiveWorkspaceId.and.returnValue(22);
+      const mockFile = new File(['image content'], 'shared-drop.png', {
+        type: 'image/png',
+      });
+      const mockDropEvent = {
+        preventDefault: jasmine.createSpy('preventDefault'),
+        dataTransfer: {files: [mockFile]},
+      } as unknown as DragEvent;
+      mockSourceAssetService.uploadAsset.and.returnValue(
+        of({
+          id: 555,
+          presignedUrl: 'https://example.com/shared.png',
+          presignedThumbnailUrl: 'https://example.com/shared_thumb.png',
+        } as any),
+      );
+
+      component.onReferenceImageDrop(mockDropEvent);
+
+      expect(mockSourceAssetService.uploadAsset).toHaveBeenCalledOnceWith(
+        mockFile,
+        {aspectRatio: 'other', assetType: AssetTypeEnum.GENERIC_IMAGE},
+        11,
+        null,
+      );
+    });
+
+    it('should log the error and not add an item when the upload fails', () => {
+      component.type = 'image';
+      component.control.setValue(null);
+      const mockFile = new File(['image content'], 'test.png', {
+        type: 'image/png',
+      });
+      const mockDropEvent = {
+        preventDefault: jasmine.createSpy('preventDefault'),
+        dataTransfer: {files: [mockFile]},
+      } as unknown as DragEvent;
+      const uploadError = new Error('Upload failed');
+      const consoleErrorSpy = spyOn(console, 'error');
+      mockSourceAssetService.uploadAsset.and.returnValue(
+        throwError(() => uploadError),
+      );
+
+      component.onReferenceImageDrop(mockDropEvent);
+
+      expect(mockSourceAssetService.uploadAsset).toHaveBeenCalledTimes(1);
+      expect(consoleErrorSpy).toHaveBeenCalledWith(
+        'Upload dropped media error:',
+        uploadError,
+      );
+      expect(component.control.value).toBeNull();
+    });
+  });
+
+  describe('Loop linked_items configuration', () => {
+    const galleryTile = (): HTMLElement | null =>
+      fixture.nativeElement.querySelector(
+        '[data-testid="step-media-add-gallery"]',
+      );
+    const videoPick = {
+      previewUrl: 'https://example.com/clip_thumb.png',
+      sourceMediaItem: {
+        mediaItemId: 456,
+        mediaIndex: 0,
+        role: 'reference_video',
+      },
+    };
+    const buildRefs = (count: number) =>
+      Array.from({length: count}, (_, index) => ({
+        step: `vid_${index}`,
+        output: 'generated_video',
+      }));
+
+    beforeEach(() => {
+      component.inputName = 'linked_items';
+      component.type = 'video';
+      component.maxItems = 100;
+      component.linkedOnly = false;
+    });
+
+    it('shows the add-from-gallery tile next to the link tile', () => {
+      fixture.detectChanges();
+      expect(galleryTile()).not.toBeNull();
+    });
+
+    it('opens the gallery filtered to the current item type', () => {
+      component.openImageSelectorForReference();
+
+      expect(mockDialog.open).toHaveBeenCalledWith(
+        jasmine.any(Function),
+        jasmine.objectContaining({
+          data: jasmine.objectContaining({
+            mimeType: 'video/*',
+            multiSelect: true,
+            maxSelection: 100,
+          }),
+        }),
+      );
+    });
+
+    it('keeps wires and gallery picks in one array, in insertion order', () => {
+      const firstRef = {step: 'vid_a', output: 'generated_video'};
+      const secondRef = {step: 'vid_b', output: 'generated_video'};
+      component.control.setValue([firstRef]);
+      mockDialog.open.and.returnValue({
+        afterClosed: () =>
+          of({
+            mediaItem: {
+              id: 456,
+              presignedUrls: ['https://example.com/clip.mp4'],
+              presignedThumbnailUrls: ['https://example.com/clip_thumb.png'],
+            },
+            selectedIndex: 0,
+          }),
+      } as unknown as ReturnType<MatDialog['open']>);
+
+      component.openImageSelectorForReference();
+      component.addLinkedOutput(secondRef);
+
+      expect(component.control.value).toEqual([firstRef, videoPick, secondRef]);
+    });
+
+    it('hides the add tiles and blocks picks once 100 items are set', () => {
+      component.control.setValue([...buildRefs(99), videoPick]);
+      fixture.detectChanges();
+
+      expect(galleryTile()).toBeNull();
+      component.openImageSelectorForReference();
+      expect(mockDialog.open).not.toHaveBeenCalled();
+    });
+
+    it('limits a multi-pick to the remaining slots', () => {
+      component.control.setValue(buildRefs(98));
+
+      component.openImageSelectorForReference();
+
+      expect(mockDialog.open).toHaveBeenCalledWith(
+        jasmine.any(Function),
+        jasmine.objectContaining({
+          data: jasmine.objectContaining({maxSelection: 2}),
+        }),
+      );
+    });
+
+    it('shows the Loop empty-state message', () => {
+      component.control.setErrors({linkedItemsRequired: true});
+      expect(component.emptyErrorMessage).toBe(
+        'Add at least one item to the Loop.',
+      );
+    });
+  });
+
+  describe('linkedOnly inputs', () => {
+    beforeEach(() => {
+      component.linkedOnly = true;
+      fixture.detectChanges();
+    });
+
+    it('hides the gallery tile and ignores picks and drops', () => {
+      expect(
+        fixture.nativeElement.querySelector(
+          '[data-testid="step-media-add-gallery"]',
+        ),
+      ).toBeNull();
+
+      component.openImageSelectorForReference();
+      component.onReferenceImageDrop({
+        preventDefault: jasmine.createSpy('preventDefault'),
+        dataTransfer: {files: [new File(['x'], 'a.png', {type: 'image/png'})]},
+      } as unknown as DragEvent);
+
+      expect(mockDialog.open).not.toHaveBeenCalled();
+      expect(mockSourceAssetService.uploadAsset).not.toHaveBeenCalled();
+    });
+
+    it('keeps the default empty-state message for other errors', () => {
+      expect(component.emptyErrorMessage).toBe(
+        'At least one input is required',
+      );
+    });
+  });
+
+  describe('readonly mode', () => {
+    beforeEach(() => {
+      component.readonly = true;
+      component.control.setValue([
+        {previewUrl: 'https://example.com/1.png', sourceAssetId: 10},
+      ]);
+      fixture.detectChanges();
+    });
+
+    it('hides clear, gallery, and linked-output controls', () => {
+      const hostEl = fixture.nativeElement as HTMLElement;
+      const closeIcons = Array.from(hostEl.querySelectorAll('mat-icon')).filter(
+        el => el.textContent?.trim() === 'close',
+      );
+      const galleryBtn = hostEl.querySelector(
+        '[data-testid="step-media-add-gallery"]',
+      );
+      const linkButtons = Array.from(
+        hostEl.querySelectorAll('button, div[mat-menu-trigger-for]'),
+      ).filter(el => el.textContent?.includes('Link'));
+
+      expect(closeIcons.length).toBe(0);
+      expect(galleryBtn).toBeNull();
+      expect(linkButtons.length).toBe(0);
+    });
+
+    it('does not open MatDialog when openImageSelectorForReference is called', () => {
+      component.openImageSelectorForReference();
+      expect(mockDialog.open).not.toHaveBeenCalled();
+    });
+
+    it('treats clearReferenceImage and addLinkedOutput as no-ops', () => {
+      const initialValue = [
+        {previewUrl: 'https://example.com/1.png', sourceAssetId: 10},
+      ];
+      component.clearReferenceImage(0);
+      expect(component.control.value).toEqual(initialValue);
+
+      component.addLinkedOutput(mockCompatibleOutputs[0]);
+      expect(component.control.value).toEqual(initialValue);
+    });
   });
 });

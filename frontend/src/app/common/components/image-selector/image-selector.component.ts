@@ -14,15 +14,20 @@
  * limitations under the License.
  */
 
-import {Component, Inject, OnInit, ViewChild} from '@angular/core';
+import {
+  Component,
+  Inject,
+  OnInit,
+  ViewChild,
+  computed,
+  signal,
+} from '@angular/core';
 import {
   MAT_DIALOG_DATA,
   MatDialog,
   MatDialogRef,
 } from '@angular/material/dialog';
-import {catchError, finalize, forkJoin, map, Observable, of} from 'rxjs';
-import {partitionByAccept, withInferredType} from '../../upload/upload-files';
-import {MatSnackBar} from '@angular/material/snack-bar';
+import {finalize, Observable} from 'rxjs';
 import {UserService} from '../../services/user.service';
 import {
   SourceAssetResponseDto,
@@ -30,41 +35,145 @@ import {
 } from '../../services/source-asset.service';
 import {AssetTypeEnum} from '../../../admin/source-assets-management/source-asset.model';
 import {MediaItem} from '../../models/media-item.model';
+import {
+  FolderSelectionResult,
+  GalleryFolderLocation,
+} from '../../models/folder.model';
 import {MediaGalleryComponent} from '../../../gallery/media-gallery/media-gallery.component';
 import {ImageCropperDialogComponent} from '../image-cropper-dialog/image-cropper-dialog.component';
-import {
-  handleErrorSnackbar,
-  handleInfoSnackbar,
-  handleRejectedFilesSnackbar,
-} from '../../../utils/handleMessageSnackbar';
+import {WorkspaceStateService} from '../../../services/workspace/workspace-state.service';
 
-// Mirrors how handleErrorSnackbar picks the message for a failed request.
-function errorReason(error: unknown): string {
-  const e = error as {
-    error?: {detail?: string | {msg?: string}[]};
-    message?: string;
-  };
-  const detail = e?.error?.detail;
-  const msg = Array.isArray(detail) ? detail[0]?.msg : detail;
-  return msg || e?.message || 'Something went wrong';
-}
+export type SelectorMimeType =
+  | 'image/*'
+  | 'image/png'
+  | 'video/mp4'
+  | 'video/*'
+  | 'audio/*'
+  | 'audio/mpeg'
+  | null;
 
 export interface MediaItemSelection {
   mediaItem: MediaItem;
   selectedIndex: number;
 }
 
+/** What the selector dialog returns: media items (default) or a folder. */
+export type ImageSelectorTarget = 'media' | 'folder';
+
+export interface ImageSelectorDialogData {
+  mimeType: SelectorMimeType;
+  assetType: AssetTypeEnum;
+  enableUpscale?: boolean;
+  multiSelect?: boolean;
+  showFooter?: boolean;
+  maxSelection?: number;
+  includeExternal?: boolean;
+  /** Optional for backward compatibility with existing callers; defaults to 'media'. */
+  selectionTarget?: ImageSelectorTarget;
+  /** Folder mode only; null = root. */
+  initialFolderId?: number | null;
+  /**
+   * Only the first image of each multi-image media item can be picked.
+   * For consumers (e.g. the Izumi agent) that address a media item by id
+   * and always resolve its first index.
+   */
+  firstIndexOnly?: boolean;
+  /** Optional initial browse source override ('personal' vs 'active'). */
+  defaultSourceMode?: 'personal' | 'active';
+  /** Locks both browse and upload destinations to the personal workspace. */
+  lockToPersonalWorkspace?: boolean;
+  /** Optional dialog header override. */
+  titleOverride?: string;
+}
+
+const ROOT_FOLDER_LABEL = 'All Media';
+const FOLDER_PATH_SEPARATOR = ' / ';
+
 @Component({
   selector: 'app-image-selector',
   templateUrl: './image-selector.component.html',
   styleUrls: ['./image-selector.component.scss'],
-  standalone: false,
 })
 export class ImageSelectorComponent implements OnInit {
   isUploading = false;
+  isDragging = false;
   selectedMediaItems = new Map<string, any>();
+  selectedKeysSet = new Set<string>();
   shouldCrop = false;
   currentUserEmail: string | null = null;
+
+  /** True when the dialog is used to pick a folder instead of media. */
+  readonly isFolderMode: boolean;
+  readonly title: string;
+  readonly initialFolderId: number | null;
+  readonly currentLocation = signal<GalleryFolderLocation>({
+    folderId: null,
+    breadcrumbs: [],
+  });
+  readonly currentPath = computed(() => {
+    const names = this.currentLocation().breadcrumbs.map(crumb => crumb.name);
+    return names.length > 0
+      ? names.join(FOLDER_PATH_SEPARATOR)
+      : ROOT_FOLDER_LABEL;
+  });
+  /** The root is never a valid folder selection. */
+  readonly canConfirmFolder = computed(
+    () => this.currentLocation().folderId !== null,
+  );
+  readonly sourceMode = signal<'personal' | 'active'>('active');
+  readonly uploadTargetMode = signal<'personal' | 'active'>('personal');
+  readonly activeWorkspaceName = computed(
+    () =>
+      this.workspaceStateService.activeWorkspace()?.name || 'Active Workspace',
+  );
+  readonly canSwitchSource = computed(() => {
+    const personalId = this.workspaceStateService.personalWorkspaceId();
+    const activeId = this.workspaceStateService.activeWorkspaceId();
+    return (
+      !this.isFolderMode &&
+      !this.data.lockToPersonalWorkspace &&
+      personalId !== null &&
+      activeId !== null &&
+      personalId !== activeId
+    );
+  });
+  readonly selectedSourceWorkspaceId = computed<number | null>(() => {
+    if (this.data.lockToPersonalWorkspace) {
+      return this.workspaceStateService.personalWorkspaceId();
+    }
+    if (!this.canSwitchSource()) {
+      return null;
+    }
+    return this.sourceMode() === 'personal'
+      ? this.workspaceStateService.personalWorkspaceId()
+      : this.workspaceStateService.activeWorkspaceId();
+  });
+  readonly canChooseUploadDestination = computed(() => {
+    const personalId = this.workspaceStateService.personalWorkspaceId();
+    const activeId = this.workspaceStateService.activeWorkspaceId();
+    return (
+      !this.isFolderMode &&
+      !this.data.lockToPersonalWorkspace &&
+      personalId !== null &&
+      activeId !== null &&
+      personalId !== activeId &&
+      this.workspaceStateService.canEditActiveWorkspace()
+    );
+  });
+  readonly uploadTargetWorkspaceId = computed<number | null>(() => {
+    if (
+      !this.data.lockToPersonalWorkspace &&
+      this.uploadTargetMode() === 'active' &&
+      this.workspaceStateService.canEditActiveWorkspace()
+    ) {
+      return this.workspaceStateService.activeWorkspaceId();
+    }
+    return (
+      this.workspaceStateService.personalWorkspaceId() ??
+      this.workspaceStateService.activeWorkspaceId() ??
+      null
+    );
+  });
 
   @ViewChild(MediaGalleryComponent) mediaGallery!: MediaGalleryComponent;
 
@@ -73,25 +182,22 @@ export class ImageSelectorComponent implements OnInit {
     private sourceAssetService: SourceAssetService,
     private dialog: MatDialog,
     private userService: UserService,
-    private snackBar: MatSnackBar,
+    private workspaceStateService: WorkspaceStateService,
     @Inject(MAT_DIALOG_DATA)
-    public data: {
-      mimeType:
-        | 'image/*'
-        | 'image/png'
-        | 'video/mp4'
-        | 'video/*'
-        | 'audio/*'
-        | 'audio/mpeg'
-        | null;
-      assetType: AssetTypeEnum;
-      enableUpscale?: boolean;
-      multiSelect?: boolean;
-      showFooter?: boolean;
-      maxSelection?: number;
-    },
+    public data: ImageSelectorDialogData,
   ) {
     this.dialogRef.addPanelClass('image-selector-dialog');
+    this.isFolderMode = (data.selectionTarget ?? 'media') === 'folder';
+    this.title =
+      data.titleOverride ??
+      (this.isFolderMode ? 'Select a Folder' : 'Select Media');
+    this.initialFolderId = data.initialFolderId ?? null;
+    if (data.lockToPersonalWorkspace) {
+      this.sourceMode.set('personal');
+      this.uploadTargetMode.set('personal');
+    } else if (data.defaultSourceMode) {
+      this.sourceMode.set(data.defaultSourceMode);
+    }
   }
 
   ngOnInit(): void {
@@ -99,8 +205,38 @@ export class ImageSelectorComponent implements OnInit {
     this.currentUserEmail = userDetails?.email || null;
   }
 
+  setSourceMode(mode: 'personal' | 'active'): void {
+    this.sourceMode.set(mode);
+  }
+
+  setUploadTargetMode(mode: 'personal' | 'active'): void {
+    this.uploadTargetMode.set(mode);
+  }
+
+  onCurrentFolderChange(location: GalleryFolderLocation): void {
+    this.currentLocation.set(location);
+  }
+
+  /** Closes the dialog with the currently open folder (no-op at root). */
+  confirmFolderSelection(): void {
+    const {folderId, breadcrumbs} = this.currentLocation();
+    if (folderId === null) {
+      return;
+    }
+    const current = breadcrumbs[breadcrumbs.length - 1];
+    const result: FolderSelectionResult = {
+      folderId,
+      folderName: current?.name ?? '',
+      path: this.currentPath(),
+    };
+    this.dialogRef.close(result);
+  }
+
   // This method is called by the file input or drop event inside this component
   handleFileSelect(file: File): void {
+    if (this.isFolderMode) {
+      return;
+    }
     const isImage =
       file.type.startsWith('image/') ||
       /\.(jpg|jpeg|png|gif|webp|avif)$/i.test(file.name);
@@ -109,6 +245,8 @@ export class ImageSelectorComponent implements OnInit {
       file.type.startsWith('audio/') ||
       /\.(mp4|webm|mov|avi|mkv|mp3|wav|ogg|m4a|aac|flac|wma)$/i.test(file.name);
 
+    const targetWorkspaceId = this.uploadTargetWorkspaceId();
+
     if (isImage) {
       if (this.shouldCrop) {
         // If shouldCrop is true, open the cropper dialog
@@ -116,6 +254,7 @@ export class ImageSelectorComponent implements OnInit {
           imageFile: file,
           assetType: this.data.assetType,
           enableUpscale: this.data.enableUpscale,
+          targetWorkspaceId,
         });
 
         cropperDialogRef.subscribe(
@@ -129,15 +268,17 @@ export class ImageSelectorComponent implements OnInit {
         // If shouldCrop is false, upload directly
         this.isUploading = true;
         this.sourceAssetService
-          .uploadAsset(file, {assetType: this.data.assetType})
+          .uploadAsset(
+            file,
+            {assetType: this.data.assetType},
+            targetWorkspaceId,
+            null,
+          )
           .pipe(finalize(() => (this.isUploading = false)))
-          .subscribe({
-            next: asset => {
-              if (asset) {
-                this.dialogRef.close(asset);
-              }
-            },
-            error: err => handleErrorSnackbar(this.snackBar, err, 'Upload'),
+          .subscribe(asset => {
+            if (asset) {
+              this.dialogRef.close(asset);
+            }
           });
       }
     } else if (isVideoOrAudio) {
@@ -145,135 +286,120 @@ export class ImageSelectorComponent implements OnInit {
       this.isUploading = true;
       this.uploadMediaDirectly(file)
         .pipe(finalize(() => (this.isUploading = false)))
-        .subscribe({
-          next: asset => this.dialogRef.close(asset),
-          error: err => handleErrorSnackbar(this.snackBar, err, 'Upload'),
+        .subscribe(asset => {
+          this.dialogRef.close(asset);
         });
     } else {
-      this.onFilesRejected([file]);
+      console.error('Unsupported file type selected.');
     }
   }
 
   private uploadMediaDirectly(file: File): Observable<SourceAssetResponseDto> {
     // No options needed; backend handles video/audio aspect ratio
-    return this.sourceAssetService.uploadAsset(file);
-  }
-
-  /** Entry point for dropped, pasted and picked files. */
-  onFilesAdded(files: File[]): void {
-    if (this.isUploading || files.length === 0) return;
-
-    const limit = this.data.maxSelection ?? files.length;
-    const batch = files.slice(0, limit);
-    if (files.length > limit) {
-      handleInfoSnackbar(
-        this.snackBar,
-        `Only the first ${limit} of ${files.length} files were added.`,
-      );
-    }
-    // A single file, including one left after the cap, keeps the existing
-    // path so Edit before upload still applies.
-    if (batch.length === 1) {
-      this.handleFileSelect(batch[0]);
-      return;
-    }
-    if (this.shouldCrop) {
-      handleInfoSnackbar(
-        this.snackBar,
-        'Edit before upload works on one file at a time, so these were uploaded as they are.',
-      );
-    }
-
-    this.isUploading = true;
-    // Each upload catches its own error so one failure cannot cancel the
-    // others; the dialog closes with whatever made it.
-    forkJoin(
-      batch.map(file =>
-        this.uploadFile(file).pipe(
-          map(asset => ({file, asset})),
-          catchError(error => of({file, error})),
-        ),
-      ),
-    )
-      .pipe(finalize(() => (this.isUploading = false)))
-      .subscribe(results => {
-        const uploaded: SourceAssetResponseDto[] = [];
-        const failed: {file: File; error: unknown}[] = [];
-        for (const result of results) {
-          if ('asset' in result) {
-            uploaded.push(result.asset);
-          } else {
-            console.error('Upload failed for', result.file.name, result.error);
-            failed.push({file: result.file, error: result.error});
-          }
-        }
-        if (failed.length) {
-          // Same reason the single-file path shows, kept per file.
-          const reasons = failed
-            .map(({file, error}) => `${file.name}: ${errorReason(error)}`)
-            .join('; ');
-          handleErrorSnackbar(
-            this.snackBar,
-            new Error(`Couldn't upload ${reasons}`),
-            'Upload',
-          );
-        }
-        if (uploaded.length) this.dialogRef.close(uploaded);
-      });
-  }
-
-  onFilesRejected(files: File[]): void {
-    handleRejectedFilesSnackbar(this.snackBar, files);
-  }
-
-  /** Images dragged straight from another web page arrive as a URL. */
-  onUriDropped(url: string): void {
-    if (this.isUploading) return;
-    this.isUploading = true;
-    fetch(url)
-      .then(res => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.blob();
-      })
-      .then(blob => {
-        this.isUploading = false;
-        this.onFilesAdded([
-          new File([blob], 'downloaded_image', {type: blob.type}),
-        ]);
-      })
-      .catch(err => {
-        this.isUploading = false;
-        console.error('Failed to fetch dropped URL', url, err);
-        handleInfoSnackbar(
-          this.snackBar,
-          "That site doesn't allow its images to be downloaded directly. Save the image to your computer first, then drag or paste it here.",
-        );
-      });
-  }
-
-  onFileInputChange(event: Event): void {
-    const input = event.currentTarget as HTMLInputElement;
-    // The input's accept attribute is only a hint (some pickers offer "All
-    // files"), so filter the same way drop and paste do.
-    const {accepted, rejected} = partitionByAccept(
-      Array.from(input.files ?? []).map(withInferredType),
-      this.getAcceptTypes(),
-    );
-    if (rejected.length) this.onFilesRejected(rejected);
-    this.onFilesAdded(accepted);
-    // Lets the user pick the same file twice in a row.
-    input.value = '';
-  }
-
-  private uploadFile(file: File): Observable<SourceAssetResponseDto> {
-    const isImage = file.type.startsWith('image/');
     return this.sourceAssetService.uploadAsset(
       file,
-      isImage ? {assetType: this.data.assetType} : {},
+      {},
+      this.uploadTargetWorkspaceId(),
+      null,
     );
+  }
+
+  // Keep for backwards compatibility
+  private uploadVideoDirectly(file: File): Observable<SourceAssetResponseDto> {
+    return this.uploadMediaDirectly(file);
+  }
+
+  // Update onFileSelected and onDrop to use the new handler
+  onFileSelected(event: Event): void {
+    const element = event.currentTarget as HTMLInputElement;
+    const fileList: FileList | null = element.files;
+    if (fileList && fileList[0]) {
+      this.handleFileSelect(fileList[0]);
+    }
+  }
+
+  onDrop(event: DragEvent): void {
+    event.preventDefault();
+    event.stopPropagation();
+    this.isDragging = false;
+    if (this.isUploading || this.isFolderMode) return;
+
+    let file: File | null = null;
+    const dt = event.dataTransfer;
+
+    // Debug logging synchronously before the event context is lost
+    const debugItems = dt?.items
+      ? Array.from(dt.items).map(i => ({kind: i.kind, type: i.type}))
+      : [];
+    const debugFiles = dt?.files ? dt.files.length : 0;
+
+    if (dt?.files && dt.files.length > 0) {
+      file = dt.files[0];
+    } else if (dt?.items) {
+      const items = Array.from(dt.items);
+      const fileItem = items.find(item => item.kind === 'file');
+      if (fileItem) {
+        file = fileItem.getAsFile();
+      } else {
+        // Try to handle dragging an image from another webpage
+        const uriItem = items.find(item => item.type === 'text/uri-list');
+        if (uriItem) {
+          this.isUploading = true;
+          uriItem.getAsString(uriList => {
+            // text/uri-list can have multiple lines, take the first valid URL
+            const url = uriList
+              .split('\n')
+              .find(line => line.trim() && !line.startsWith('#'))
+              ?.trim();
+            if (url) {
+              this.sourceAssetService.downloadExternalAsset(url).subscribe({
+                next: blob => {
+                  const fetchedFile = new File([blob], 'downloaded_image', {
+                    type: blob.type,
+                  });
+                  this.isUploading = false;
+                  this.handleFileSelect(fetchedFile);
+                },
+                error: err => {
+                  console.error(
+                    'Failed to fetch image from dropped URL',
+                    url,
+                    err,
+                  );
+                  this.isUploading = false;
+                  alert(
+                    'Could not download the dropped image directly from the browser due to cross-origin security restrictions (CORS). Please drag the image to your Desktop first, then drag it here.',
+                  );
+                },
+              });
+            } else {
+              this.isUploading = false;
+            }
+          });
+          return; // We are handling the upload asynchronously
+        }
+      }
+    }
+
+    if (file) {
+      this.handleFileSelect(file);
+    } else {
+      console.error(
+        'No valid file found in drop event. items:',
+        debugItems,
+        'files count:',
+        debugFiles,
+      );
+      alert(
+        'Could not read the dropped file. This happens if the file was dragged from an unsupported app. Try selecting it via the upload button instead.',
+      );
+    }
   }
 
   onMediaSelected(selection: MediaItemSelection): void {
+    if (this.isFolderMode) {
+      return;
+    }
     const item = selection.mediaItem as any;
     const id = `${item.itemType || 'media_item'}:${item.id}`;
     if (this.selectedMediaItems.has(id)) {
@@ -289,11 +415,23 @@ export class ImageSelectorComponent implements OnInit {
       }
       this.selectedMediaItems.set(id, selection);
     }
-    // Recreate Map to trigger change detection
+    // Recreate Map and Set to trigger change detection
     this.selectedMediaItems = new Map(this.selectedMediaItems);
+    this.selectedKeysSet = new Set(this.selectedMediaItems.keys());
+  }
+
+  onSelectionCleared(): void {
+    if (this.selectedMediaItems.size === 0) {
+      return;
+    }
+    this.selectedMediaItems = new Map();
+    this.selectedKeysSet = new Set();
   }
 
   onMediaItemSelected(selection: MediaItemSelection): void {
+    if (this.isFolderMode) {
+      return;
+    }
     if (this.data.multiSelect || this.data.showFooter) {
       // In multi-select mode or when footer is shown, we don't close on single item selection
       // Instead, we just let MediaGalleryComponent handle the toggle and wait for Select btn
@@ -359,6 +497,21 @@ export class ImageSelectorComponent implements OnInit {
 
   onAssetSelected(asset: SourceAssetResponseDto): void {
     this.dialogRef.close(asset);
+  }
+
+  onDragOver(event: DragEvent) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = 'copy';
+    }
+    this.isDragging = true;
+  }
+
+  onDragLeave(event: DragEvent) {
+    event.preventDefault();
+    event.stopPropagation();
+    this.isDragging = false;
   }
 
   /**

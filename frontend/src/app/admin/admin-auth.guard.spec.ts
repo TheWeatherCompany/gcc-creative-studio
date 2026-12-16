@@ -14,100 +14,112 @@
  * limitations under the License.
  */
 
-import {HttpClientTestingModule} from '@angular/common/http/testing';
-import {Injector} from '@angular/core';
 import {TestBed} from '@angular/core/testing';
+import {ActivatedRouteSnapshot, RouterStateSnapshot} from '@angular/router';
+import {Observable, Subject, firstValueFrom, of, throwError} from 'rxjs';
 import {MatSnackBar} from '@angular/material/snack-bar';
-import {
-  ActivatedRouteSnapshot,
-  Router,
-  RouterStateSnapshot,
-  UrlTree,
-} from '@angular/router';
-import {RouterTestingModule} from '@angular/router/testing';
-import {setAppInjector} from '../app-injector';
-import {NotificationService} from '../common/services/notification.service';
-import {AuthService} from '../common/services/auth.service';
+import {HttpClientTestingModule} from '@angular/common/http/testing';
 import {AdminAuthGuard} from './admin-auth.guard';
+import {AuthService} from '../common/services/auth.service';
+import {LoadingService} from '../common/services/loading.service';
+import {UserService} from '../common/services/user.service';
 
 describe('AdminAuthGuard', () => {
-  let guard: AdminAuthGuard;
-  let router: Router;
-  let notificationService: jasmine.SpyObj<NotificationService>;
-  let loggedIn: boolean;
-  let isAdmin: boolean;
+  let service: AdminAuthGuard;
+  let loadingService: LoadingService;
+  let authService: jasmine.SpyObj<AuthService>;
 
   const route = {} as ActivatedRouteSnapshot;
-  const state = (url: string) => ({url}) as unknown as RouterStateSnapshot;
+  const state = {url: '/admin'} as RouterStateSnapshot;
 
   beforeEach(() => {
-    loggedIn = true;
-    isAdmin = true;
-    notificationService = jasmine.createSpyObj('NotificationService', ['show']);
-
+    authService = jasmine.createSpyObj<AuthService>('AuthService', [
+      'isLoggedIn',
+      'hasRenewableSession',
+      'getValidIdentityPlatformToken$',
+      'onSessionRenewalFailed',
+      'redirectToLogin',
+      'isUserAdmin',
+      'expireSession',
+      'logout',
+    ]);
     TestBed.configureTestingModule({
-      imports: [HttpClientTestingModule, RouterTestingModule],
+      imports: [HttpClientTestingModule],
       providers: [
         AdminAuthGuard,
+        {provide: AuthService, useValue: authService},
         {
-          provide: AuthService,
-          useValue: {
-            isLoggedIn: () => loggedIn,
-            isUserAdmin: () => isAdmin,
-            logout: jasmine.createSpy('logout'),
-          },
+          provide: UserService,
+          useValue: {getUserDetails: () => ({email: 'admin@example.com'})},
         },
-        {
-          provide: MatSnackBar,
-          useValue: jasmine.createSpyObj('MatSnackBar', ['open']),
-        },
-        {provide: NotificationService, useValue: notificationService},
+        {provide: MatSnackBar, useValue: {}},
       ],
     });
-    setAppInjector(TestBed.inject(Injector));
-    guard = TestBed.inject(AdminAuthGuard);
-    router = TestBed.inject(Router);
+    service = TestBed.inject(AdminAuthGuard);
+    loadingService = TestBed.inject(LoadingService);
   });
 
   it('should be created', () => {
-    expect(guard).toBeTruthy();
+    expect(service).toBeTruthy();
   });
 
-  it('admits an admin', () => {
-    expect(guard.canActivate(route, state('/admin'))).toBeTrue();
+  it('redirects to login with returnUrl when there is no session', () => {
+    authService.isLoggedIn.and.returnValue(false);
+    authService.hasRenewableSession.and.returnValue(false);
+    expect(service.canActivate(route, state)).toBeFalse();
+    expect(authService.redirectToLogin).toHaveBeenCalledOnceWith('/admin');
   });
 
-  it('redirects an anonymous user to login with the attempted URL', () => {
-    loggedIn = false;
-
-    const result = guard.canActivate(route, state('/admin/users'));
-
-    expect(result).toBeInstanceOf(UrlTree);
-    expect(router.serializeUrl(result as UrlTree)).toBe(
-      '/login?returnUrl=%2Fadmin%2Fusers',
+  it('renews an expired admin session silently while showing loading indicator', async () => {
+    const token$ = new Subject<string>();
+    const loadingStates: boolean[] = [];
+    const sub = loadingService.isLoading$.subscribe(v => loadingStates.push(v));
+    authService.isLoggedIn.and.returnValue(false);
+    authService.hasRenewableSession.and.returnValue(true);
+    authService.getValidIdentityPlatformToken$.and.returnValue(
+      token$.asObservable(),
     );
+    authService.isUserAdmin.and.returnValue(true);
+
+    const resultPromise = firstValueFrom(
+      service.canActivate(route, state) as Observable<boolean>,
+    );
+    expect(loadingStates[loadingStates.length - 1]).toBeTrue();
+
+    token$.next('fresh');
+    token$.complete();
+    expect(await resultPromise).toBeTrue();
+    expect(loadingStates[loadingStates.length - 1]).toBeFalse();
+    expect(authService.logout).not.toHaveBeenCalled();
+    sub.unsubscribe();
   });
 
-  it('sends a signed-in non-admin home without signing them out', () => {
-    spyOn(console, 'warn');
-    isAdmin = false;
-    const authService = TestBed.inject(AuthService);
+  it('calls expireSession (never logout) when renewed user is not an admin', async () => {
+    authService.isLoggedIn.and.returnValue(false);
+    authService.hasRenewableSession.and.returnValue(true);
+    authService.getValidIdentityPlatformToken$.and.returnValue(of('fresh'));
+    authService.isUserAdmin.and.returnValue(false);
 
-    const result = guard.canActivate(route, state('/admin'));
+    const result = service.canActivate(route, state) as Observable<boolean>;
 
-    expect(router.serializeUrl(result as UrlTree)).toBe('/');
+    expect(await firstValueFrom(result)).toBeFalse();
+    expect(authService.expireSession).toHaveBeenCalled();
     expect(authService.logout).not.toHaveBeenCalled();
   });
 
-  it('names the Okta group that grants admin access', () => {
-    spyOn(console, 'warn');
-    isAdmin = false;
+  it('passes target state.url to onSessionRenewalFailed when renewal fails', async () => {
+    authService.isLoggedIn.and.returnValue(false);
+    authService.hasRenewableSession.and.returnValue(true);
+    authService.getValidIdentityPlatformToken$.and.returnValue(
+      throwError(() => new Error('silent sign-in failed')),
+    );
 
-    // canActivate's return type includes Promise, hence the void.
-    void guard.canActivate(route, state('/admin'));
+    const result = service.canActivate(route, state) as Observable<boolean>;
 
-    expect(notificationService.show).toHaveBeenCalled();
-    const message = notificationService.show.calls.mostRecent().args[0];
-    expect(message).toContain('Okta group membership');
+    expect(await firstValueFrom(result)).toBeFalse();
+    expect(authService.onSessionRenewalFailed).toHaveBeenCalledOnceWith(
+      '/admin',
+      jasmine.any(Error),
+    );
   });
 });

@@ -30,7 +30,6 @@ export interface FolderConflictDialogData {
   selector: 'app-folder-conflict-dialog',
   templateUrl: './folder-conflict-dialog.component.html',
   styleUrls: ['./folder-conflict-dialog.component.scss'],
-  standalone: false,
 })
 export class FolderConflictDialogComponent {
   constructor(

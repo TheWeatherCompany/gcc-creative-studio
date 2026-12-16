@@ -15,7 +15,10 @@
  */
 
 import {MODEL_CONFIGS} from '../../../../common/config/model-config';
+import {NodeTypes} from '../../../workflow.models';
 import {StepConfig} from '../generic-step/step.model';
+import {LOOP_ENDING_OUTPUT} from './loop-step.config';
+import {OUTPUT_FOLDER_INPUT} from './output-folder-setting';
 
 const model_options = MODEL_CONFIGS.filter(model => model.type === 'AUDIO').map(
   model => ({
@@ -47,8 +50,8 @@ const LANGUAGE_OPTIONS = [
 ];
 
 export const GENERATE_AUDIO_STEP_CONFIG: StepConfig = {
-  type: 'generate_audio',
-  title: 'Generate Audio',
+  type: NodeTypes.GENERATE_AUDIO,
+  title: 'Audio',
   icon: 'music_note',
   inputs: [
     {
@@ -57,6 +60,7 @@ export const GENERATE_AUDIO_STEP_CONFIG: StepConfig = {
       type: 'textarea',
       required: true,
     },
+    OUTPUT_FOLDER_INPUT,
   ],
   settings: [
     {
@@ -99,5 +103,6 @@ export const GENERATE_AUDIO_STEP_CONFIG: StepConfig = {
       label: 'generated_audio',
       type: 'audio',
     },
+    LOOP_ENDING_OUTPUT,
   ],
 };

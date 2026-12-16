@@ -17,7 +17,8 @@
 import {Component, Inject, OnInit} from '@angular/core';
 import {MAT_DIALOG_DATA, MatDialogRef} from '@angular/material/dialog';
 import {FolderTreeNode} from '../../models/folder.model';
-import {FolderService, folderErrorMessage} from '../../services/folder.service';
+import {FolderService} from '../../services/folder.service';
+import {WorkspaceStateService} from '../../../services/workspace/workspace-state.service';
 import {WorkspaceService} from '../../../services/workspace/workspace.service';
 import {forkJoin} from 'rxjs';
 import {WorkspaceScope} from '../../models/workspace.model';
@@ -44,7 +45,7 @@ export interface FlattenedFolderOption {
 export interface FlattenedWorkspaceOption {
   id: number;
   name: string;
-  scope: 'public' | 'private';
+  scope: 'public' | 'private' | 'personal';
   disabled: boolean;
 }
 
@@ -58,14 +59,12 @@ export interface CopyToFolderDialogResult {
   selector: 'app-copy-to-folder-dialog',
   templateUrl: './copy-to-folder-dialog.component.html',
   styleUrl: './copy-to-folder-dialog.component.scss',
-  standalone: false,
 })
 export class CopyToFolderDialogComponent implements OnInit {
   folderOptions: FlattenedFolderOption[] = [];
   workspaceOptions: FlattenedWorkspaceOption[] = [];
   selectedDestinationId?: number | null;
   isLoading = true;
-  loadError: string | null = null;
   searchQuery = '';
   selectedTabIndex = 0;
 
@@ -74,6 +73,7 @@ export class CopyToFolderDialogComponent implements OnInit {
     @Inject(MAT_DIALOG_DATA) public data: CopyToFolderDialogData,
     private folderService: FolderService,
     private workspaceService: WorkspaceService,
+    private workspaceStateService: WorkspaceStateService,
   ) {}
 
   ngOnInit(): void {
@@ -82,19 +82,35 @@ export class CopyToFolderDialogComponent implements OnInit {
 
   loadFolders(): void {
     this.isLoading = true;
-    this.loadError = null;
     forkJoin([
       this.folderService.getFolderTree(this.data.workspaceId),
       this.workspaceService.getWorkspaces(),
     ]).subscribe({
       next: ([tree, workspaceList]) => {
-        this.workspaceOptions = workspaceList.map(workspace => ({
-          id: workspace.id,
-          name: workspace.name,
-          scope:
-            workspace.scope === WorkspaceScope.PUBLIC ? 'public' : 'private',
-          disabled: workspace.id === this.data.workspaceId,
-        }));
+        const sourceWorkspace = workspaceList.find(
+          w => w.id === this.data.workspaceId,
+        );
+        const canEditSourceFolder =
+          !sourceWorkspace ||
+          this.workspaceStateService.canEditWorkspace(sourceWorkspace);
+        if (!canEditSourceFolder) {
+          this.selectedTabIndex = 1;
+        }
+
+        // Exclude PERSONAL and read-only VIEWER target workspaces.
+        this.workspaceOptions = workspaceList
+          .filter(
+            workspace =>
+              workspace.scope !== WorkspaceScope.PERSONAL &&
+              this.workspaceStateService.canEditWorkspace(workspace),
+          )
+          .map(workspace => ({
+            id: workspace.id,
+            name: workspace.name,
+            scope:
+              workspace.scope === WorkspaceScope.PUBLIC ? 'public' : 'private',
+            disabled: workspace.id === this.data.workspaceId,
+          }));
 
         const getSubtreeHeight = (node: FolderTreeNode): number => {
           if (!node.children || node.children.length === 0) {
@@ -141,7 +157,8 @@ export class CopyToFolderDialogComponent implements OnInit {
           name: 'Gallery Root (Top Level)',
           depth: 0,
           color: '#8AB4F8',
-          disabled: false,
+          disabled: !canEditSourceFolder,
+          disabledReason: !canEditSourceFolder ? 'Read-only access' : undefined,
         });
 
         const traverse = (nodes: FolderTreeNode[], depth: number) => {
@@ -151,7 +168,9 @@ export class CopyToFolderDialogComponent implements OnInit {
               depth + maxCopyingSubtreeHeight > this.folderService.maxDepth;
 
             let disabledReason: string | undefined;
-            if (wouldExceedDepth) {
+            if (!canEditSourceFolder) {
+              disabledReason = 'Read-only access';
+            } else if (wouldExceedDepth) {
               disabledReason = `Max depth (${this.folderService.maxDepth}) reached`;
             }
 
@@ -160,7 +179,7 @@ export class CopyToFolderDialogComponent implements OnInit {
               name: node.name,
               depth,
               color: node.color,
-              disabled: wouldExceedDepth,
+              disabled: !canEditSourceFolder || wouldExceedDepth,
               disabledReason,
             });
 
@@ -176,12 +195,6 @@ export class CopyToFolderDialogComponent implements OnInit {
       },
       error: _err => {
         console.error('Failed to load folder tree for copy dialog', _err);
-        // Without this the dialog shows an empty list and reads as "no
-        // folders" rather than as a failed request.
-        this.loadError = folderErrorMessage(
-          _err,
-          'Could not load destinations. Close this dialog and try again.',
-        );
         this.isLoading = false;
       },
     });

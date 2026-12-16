@@ -1,5 +1,5 @@
 /**
- * Copyright 2025 Google LLC
+ * Copyright 2026 Google LLC
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,104 +15,93 @@
  */
 
 import {ComponentFixture, TestBed} from '@angular/core/testing';
-import {provideHttpClient} from '@angular/common/http';
-import {provideHttpClientTesting} from '@angular/common/http/testing';
-import {CUSTOM_ELEMENTS_SCHEMA} from '@angular/core';
-import {DomSanitizer} from '@angular/platform-browser';
-import {MatSnackBar} from '@angular/material/snack-bar';
+import {HttpClientTestingModule} from '@angular/common/http/testing';
+import {ElementRef, NO_ERRORS_SCHEMA} from '@angular/core';
+import {By, DomSanitizer} from '@angular/platform-browser';
+import {MatIconModule} from '@angular/material/icon';
+import {MatMenuModule} from '@angular/material/menu';
 import {NoopAnimationsModule} from '@angular/platform-browser/animations';
 import {
   ActivatedRoute,
   convertToParamMap,
   ParamMap,
-  provideRouter,
   Router,
 } from '@angular/router';
-import {BehaviorSubject, Observable, of, throwError} from 'rxjs';
+import {BehaviorSubject, Subject, of, throwError} from 'rxjs';
 import {MediaGalleryComponent} from './media-gallery.component';
 import {GalleryService} from '../gallery.service';
 import {UserService} from '../../common/services/user.service';
 import {WorkspaceStateService} from '../../services/workspace/workspace-state.service';
 import {TagsService} from '../../common/services/tags.service';
+import {MediaUploadService} from '../../common/services/media-upload/media-upload.service';
+import {GoogleDriveService} from '../../common/services/google-drive/google-drive.service';
 import {FolderService} from '../../common/services/folder.service';
-import {BulkMoveResponse, Folder} from '../../common/models/folder.model';
-import {GallerySearchDto} from '../../common/models/search.model';
-import {GalleryItem} from '../../common/models/gallery-item.model';
+import {
+  Folder,
+  FolderBreadcrumb,
+  GalleryFolderLocation,
+} from '../../common/models/folder.model';
+import {NANO_BANANA_3_MODEL_ID} from '../../common/config/model-config';
+import {WorkspaceService} from '../../services/workspace/workspace.service';
+import {WorkspaceRole} from '../../common/models/workspace-member.model';
+import {Workspace, WorkspaceScope} from '../../common/models/workspace.model';
 import {FolderConflictDialogComponent} from '../../common/components/folder-conflict-dialog/folder-conflict-dialog.component';
-import {ConfirmationDialogComponent} from '../../common/components/confirmation-dialog/confirmation-dialog.component';
+import {MatDialog} from '@angular/material/dialog';
+import {MatSnackBar} from '@angular/material/snack-bar';
 
-/** Reaches the component's private members without `any`. */
-type Internals = {
-  executeMove: (...args: unknown[]) => void;
-  executeMoveToWorkspace: (...args: unknown[]) => void;
-  executeCopy: (...args: unknown[]) => void;
-  performCopy: (...args: unknown[]) => void;
-  executeCopyFolderToWorkspace: (...args: unknown[]) => void;
-};
-
-const item = (id: number, itemType = 'media_item'): GalleryItem =>
-  ({id, itemType, workspaceId: 1, createdAt: '', metadata: {}}) as GalleryItem;
-
-const folder = (id: number, name = `Folder ${id}`): Folder => ({
-  id,
-  workspaceId: 1,
-  userEmail: 'test@google.com',
-  name,
-  parentId: null,
-  itemCount: 0,
-  subfolderCount: 0,
-});
-
-const collision = {
-  status: 409,
-  error: {
-    detail: {
-      code: 'FOLDER_COLLISION',
-      conflicts: [{folder_id: 10, folder_name: 'Campaigns'}],
-    },
-  },
-};
-const tooDeep = {
-  status: 409,
-  error: {detail: 'This folder hierarchy is nested too deeply.'},
-};
-
-const moveResponse = (overrides: Partial<BulkMoveResponse> = {}) => ({
-  moved_count: 1,
-  moved: [],
-  failed: [],
-  ...overrides,
-});
+const mockWorkspaces: Workspace[] = [
+  {
+    id: 1,
+    name: 'Public',
+    ownerId: '1',
+    scope: WorkspaceScope.PUBLIC,
+  } as Workspace,
+  {
+    id: 2,
+    name: 'Private',
+    ownerId: '7',
+    scope: WorkspaceScope.PRIVATE,
+  } as Workspace,
+  {
+    id: 3,
+    name: 'Private Admin Team',
+    ownerId: '99',
+    scope: WorkspaceScope.PRIVATE,
+    currentUserRole: WorkspaceRole.ADMIN,
+  } as Workspace,
+  {
+    id: 4,
+    name: 'Private Viewer Team',
+    ownerId: '99',
+    scope: WorkspaceScope.PRIVATE,
+    currentUserRole: WorkspaceRole.VIEWER,
+  } as Workspace,
+  {
+    id: 5,
+    name: 'Private Editor Team',
+    ownerId: '99',
+    scope: WorkspaceScope.PRIVATE,
+    currentUserRole: WorkspaceRole.EDITOR,
+  } as Workspace,
+];
 
 describe('MediaGalleryComponent', () => {
   let component: MediaGalleryComponent;
   let fixture: ComponentFixture<MediaGalleryComponent>;
+  let uploadService: MediaUploadService;
   let folderService: jasmine.SpyObj<FolderService>;
   let galleryService: GalleryService;
-  let snackBar: {open: jasmine.Spy};
-  let routerNavigate: jasmine.Spy;
+  let routerSpy: jasmine.SpyObj<Router>;
   let paramMapSubject: BehaviorSubject<ParamMap>;
   let activeWorkspaceIdSubject: BehaviorSubject<number | null>;
-
-  function lastFilters(): GallerySearchDto {
-    const spy = galleryService.setFilters as jasmine.Spy;
-    return spy.calls.mostRecent().args[0];
-  }
-
-  function stubDialog(result: unknown): jasmine.Spy {
-    return spyOn(component.dialog, 'open').and.returnValue({
-      afterClosed: () => of(result),
-    } as ReturnType<typeof component.dialog.open>);
-  }
-
-  function internals(): Internals {
-    return component as unknown as Internals;
-  }
 
   beforeEach(async () => {
     paramMapSubject = new BehaviorSubject<ParamMap>(convertToParamMap({}));
     activeWorkspaceIdSubject = new BehaviorSubject<number | null>(1);
-    folderService = jasmine.createSpyObj('FolderService', [
+    routerSpy = jasmine.createSpyObj('Router', ['navigate', 'navigateByUrl'], {
+      events: of(),
+    });
+    const folderServiceSpy = jasmine.createSpyObj('FolderService', [
       'getFolders',
       'getBreadcrumbs',
       'getFolderById',
@@ -122,19 +111,11 @@ describe('MediaGalleryComponent', () => {
       'updateFolder',
       'deleteFolder',
     ]);
-    Object.defineProperty(folderService, 'maxDepth', {value: 20});
-    folderService.getFolders.and.returnValue(of([]));
-    folderService.getBreadcrumbs.and.returnValue(of([]));
-    folderService.getFolderById.and.returnValue(of({} as Folder));
-    folderService.moveItems.and.returnValue(
-      of({
-        total_moved: 1,
-        media_items_moved: 1,
-        source_assets_moved: 0,
-        folders_moved: 0,
-      }),
-    );
-    folderService.copyItems.and.returnValue(
+    folderServiceSpy.getFolders.and.returnValue(of([]));
+    folderServiceSpy.getBreadcrumbs.and.returnValue(of([]));
+    folderServiceSpy.getFolderById.and.returnValue(of({} as Folder));
+    folderServiceSpy.moveItems.and.returnValue(of({total_moved: 1}));
+    folderServiceSpy.copyItems.and.returnValue(
       of({
         total_copied: 1,
         media_items_copied: 1,
@@ -142,32 +123,65 @@ describe('MediaGalleryComponent', () => {
         folders_copied: 0,
       }),
     );
-    snackBar = {open: jasmine.createSpy('open')};
 
     await TestBed.configureTestingModule({
       declarations: [MediaGalleryComponent],
-      imports: [NoopAnimationsModule],
-      schemas: [CUSTOM_ELEMENTS_SCHEMA],
+      imports: [
+        HttpClientTestingModule,
+        MatIconModule,
+        MatMenuModule,
+        NoopAnimationsModule,
+      ],
+      schemas: [NO_ERRORS_SCHEMA],
       providers: [
-        provideHttpClient(),
-        provideHttpClientTesting(),
-        provideRouter([]),
-        {provide: FolderService, useValue: folderService},
-        {provide: MatSnackBar, useValue: snackBar},
+        MediaUploadService,
+        {
+          provide: WorkspaceService,
+          useValue: {
+            getWorkspaces: () => of(mockWorkspaces),
+          },
+        },
+        {
+          provide: FolderService,
+          useValue: folderServiceSpy,
+        },
+        {
+          provide: MatSnackBar,
+          useValue: {
+            open: jasmine.createSpy('open'),
+          },
+        },
+        {
+          provide: GoogleDriveService,
+          useValue: {
+            openPicker: () => of([]),
+          },
+        },
         {
           provide: GalleryService,
           useValue: {
             isLoading$: of(false),
             images$: of([]),
             allImagesLoaded: of(true),
+            searchTerm: () => {},
+            searchGalleryPage: jasmine
+              .createSpy('searchGalleryPage')
+              .and.returnValue(
+                of({
+                  count: 0,
+                  page: 1,
+                  pageSize: 40,
+                  totalPages: 1,
+                  data: [],
+                }),
+              ),
             filtersState: null,
             setFiltersState: () => {},
-            setFilters: jasmine.createSpy('setFilters'),
-            loadGallery: jasmine.createSpy('loadGallery'),
+            setFilters: () => {},
             bulkDelete: () => of({deleted_count: 1}),
             bulkDownload: () => of(new Blob()),
-            bulkCopy: () => of({copied_count: 1}),
-            bulkMove: () => of(moveResponse()),
+            bulkCopy: () => of({}),
+            bulkMove: () => of({moved_count: 1}),
           },
         },
         {
@@ -189,16 +203,47 @@ describe('MediaGalleryComponent', () => {
         },
         {
           provide: WorkspaceStateService,
-          useValue: {
-            activeWorkspaceId$: activeWorkspaceIdSubject.asObservable(),
-            getActiveWorkspaceId: () => activeWorkspaceIdSubject.value,
-            setActiveWorkspaceId: (id: number | null) =>
-              activeWorkspaceIdSubject.next(id),
+          deps: [UserService],
+          useFactory: (userService: UserService) => {
+            const real = new WorkspaceStateService();
+            real.syncUser(userService.getUserDetails());
+            real.setWorkspaces([
+              ...mockWorkspaces,
+              {
+                id: 10,
+                name: 'My Workspace',
+                ownerId: '7',
+                scope: WorkspaceScope.PERSONAL,
+                members: [],
+                memberIds: ['7'],
+              } as Workspace,
+            ]);
+            return {
+              activeWorkspaceId$: activeWorkspaceIdSubject.asObservable(),
+              getActiveWorkspaceId: () => activeWorkspaceIdSubject.value,
+              setActiveWorkspaceId: (id: number | null) =>
+                activeWorkspaceIdSubject.next(id),
+              syncUser: real.syncUser.bind(real),
+              setWorkspaces: real.setWorkspaces.bind(real),
+              workspaces: real.workspaces,
+              personalWorkspaceId: real.personalWorkspaceId,
+              activeWorkspace: real.activeWorkspace,
+              canEditActiveWorkspace: real.canEditActiveWorkspace,
+              canEditWorkspace: real.canEditWorkspace.bind(real),
+              canManageWorkspace: real.canManageWorkspace.bind(real),
+              isPersonalItem: real.isPersonalItem.bind(real),
+            };
           },
         },
         {
           provide: ActivatedRoute,
-          useValue: {paramMap: paramMapSubject.asObservable()},
+          useValue: {
+            paramMap: paramMapSubject.asObservable(),
+          },
+        },
+        {
+          provide: Router,
+          useValue: routerSpy,
         },
         {
           provide: TagsService,
@@ -208,32 +253,95 @@ describe('MediaGalleryComponent', () => {
             bulkAssign: () => of(null),
           },
         },
+        {
+          provide: ElementRef,
+          useValue: {nativeElement: {querySelectorAll: () => []}},
+        },
       ],
     }).compileComponents();
 
-    routerNavigate = spyOn(TestBed.inject(Router), 'navigate').and.resolveTo(
-      true,
-    );
-    galleryService = TestBed.inject(GalleryService);
-    localStorage.setItem('gallery_features_hint_seen', 'true');
     fixture = TestBed.createComponent(MediaGalleryComponent);
     component = fixture.componentInstance;
+    uploadService = TestBed.inject(MediaUploadService);
+    folderService = TestBed.inject(
+      FolderService,
+    ) as jasmine.SpyObj<FolderService>;
+    galleryService = TestBed.inject(GalleryService);
     fixture.detectChanges();
   });
 
+  it('should create', () => {
+    expect(component).toBeTruthy();
+  });
+
+  it('should trigger MediaUploadService.uploadFiles when files are selected', () => {
+    spyOn(uploadService, 'uploadFiles');
+
+    const dummyFile = new File(['test'], 'demo.png', {type: 'image/png'});
+    const mockEvent = {
+      target: {
+        files: [dummyFile],
+        value: 'demo.png',
+      },
+    } as unknown as Event;
+
+    component.onFilesSelected(mockEvent);
+    expect(uploadService.uploadFiles).toHaveBeenCalledWith(
+      1,
+      [dummyFile],
+      null,
+    );
+  });
+
+  it('should pass currentFolderId to MediaUploadService.uploadFiles when inside a subfolder', () => {
+    spyOn(uploadService, 'uploadFiles');
+    component.currentFolderId = 42;
+
+    const dummyFile = new File(['test'], 'subfolder-demo.png', {
+      type: 'image/png',
+    });
+    const mockEvent = {
+      target: {
+        files: [dummyFile],
+        value: 'subfolder-demo.png',
+      },
+    } as unknown as Event;
+
+    component.onFilesSelected(mockEvent);
+    expect(uploadService.uploadFiles).toHaveBeenCalledWith(1, [dummyFile], 42);
+  });
+
+  it('should trigger MediaUploadService.uploadFiles when files are selected from Google Drive', () => {
+    const driveService = TestBed.inject(GoogleDriveService);
+    const dummyFile = new File(['test'], 'drive-demo.png', {type: 'image/png'});
+    spyOn(driveService, 'openPicker').and.returnValue(of([dummyFile]));
+    spyOn(uploadService, 'uploadFiles');
+
+    component.openGoogleDrivePicker();
+    expect(driveService.openPicker).toHaveBeenCalled();
+    expect(uploadService.uploadFiles).toHaveBeenCalledWith(
+      1,
+      [dummyFile],
+      null,
+    );
+  });
+
   describe('ngOnInit filters restoration', () => {
-    it('restores every stored filter, favoritesOnly included', () => {
-      (galleryService as unknown as {filtersState: unknown}).filtersState = {
+    it('should restore filters from GalleryService on init', () => {
+      const mockState = {
         query: 'test query',
         mimeType: 'image/*',
         model: 'test-model',
         itemType: 'media_item',
         tags: ['tag1', 'tag2'],
         onlyMyMedia: true,
-        favoritesOnly: true,
         startDate: new Date('2026-01-01T00:00:00.000Z'),
         endDate: new Date('2026-01-02T00:00:00.000Z'),
       };
+
+      const galleryService = TestBed.inject(GalleryService);
+      (galleryService as unknown as {filtersState: unknown}).filtersState =
+        mockState;
 
       component.ngOnInit();
 
@@ -243,7 +351,6 @@ describe('MediaGalleryComponent', () => {
       expect(component.assetTypeFilter).toBe('media_item');
       expect(component.tagsFilter).toEqual(['tag1', 'tag2']);
       expect(component.onlyMyMedia).toBeTrue();
-      expect(component.favoritesOnly).toBeTrue();
       expect(component.startDateFilter).toEqual(
         new Date('2026-01-01T00:00:00.000Z'),
       );
@@ -252,268 +359,66 @@ describe('MediaGalleryComponent', () => {
       );
     });
 
-    it('defaults favoritesOnly to false for state saved before the flag existed', () => {
-      component.favoritesOnly = true;
-      (galleryService as unknown as {filtersState: unknown}).filtersState = {
-        query: '',
-        mimeType: '',
-        model: '',
-        itemType: '',
-        tags: [],
-        onlyMyMedia: false,
-        startDate: null,
-        endDate: null,
-      };
+    it('should use default values when no filtersState is stored', () => {
+      const galleryService = TestBed.inject(GalleryService);
+      (galleryService as unknown as {filtersState: unknown}).filtersState =
+        null;
 
       component.ngOnInit();
 
-      expect(component.favoritesOnly).toBeFalse();
+      expect(component.queryFilter).toBe('');
+      expect(component.mediaTypeFilter).toBe('');
+      expect(component.generationModelFilter).toBe('');
+      expect(component.assetTypeFilter).toBe('');
+      expect(component.tagsFilter).toEqual([]);
+      expect(component.onlyMyMedia).toBeFalse();
+      expect(component.startDateFilter).toBeNull();
+      expect(component.endDateFilter).toBeNull();
     });
   });
 
-  describe('search filters', () => {
-    it('treats only a bare, whole email address as an email lookup', () => {
-      const cases: Array<[string, Partial<GallerySearchDto>]> = [
-        ['cat @ the beach', {query: 'cat @ the beach'}],
-        ['a@b.co', {userEmail: 'a@b.co'}],
-      ];
-      for (const [term, expected] of cases) {
-        component.queryFilter = term;
-        component.searchTerm();
-        const filters = lastFilters();
-        expect(filters.query).withContext(term).toBe(expected.query);
-        expect(filters.userEmail).withContext(term).toBe(expected.userEmail);
-      }
-    });
+  describe('Drag and Drop moving', () => {
+    it('should move items to a target folder on onItemDroppedOnFolder', () => {
+      const targetFolder = {
+        id: 5,
+        workspaceId: 1,
+        userEmail: 'test@google.com',
+        name: 'Target Folder',
+        itemCount: 0,
+        subfolderCount: 0,
+      };
 
-    it('sends the fork-only "Only my media" and "Favorites only" filters', () => {
-      component.toggleOnlyMyMedia(true);
-      expect(lastFilters().userEmail).toBe('test@google.com');
-
-      component.toggleOnlyMyMedia(false);
-      component.toggleFavoritesOnly(true);
-      expect(lastFilters().favoritesOnly).toBeTrue();
-      expect(lastFilters().userEmail).toBeUndefined();
-    });
-
-    // Owner decisions 1 and 2, and upstream's search rule.
-    it('scopes items to the folder, the root, or every folder', () => {
-      const cases: Array<{
-        name: string;
-        folderId: number | null;
-        query?: string;
-        favoritesOnly?: boolean;
-        onlyMyMedia?: boolean;
-        filterByUserEmail?: string;
-        expected: {folderId?: number; isRoot?: boolean};
-      }> = [
-        {name: 'root', folderId: null, expected: {isRoot: true}},
-        {name: 'folder', folderId: 42, expected: {folderId: 42}},
-        {
-          name: 'root, favorites',
-          folderId: null,
-          favoritesOnly: true,
-          expected: {},
-        },
-        {
-          name: 'root, only my media',
-          folderId: null,
-          onlyMyMedia: true,
-          expected: {},
-        },
-        {
-          name: 'folder, favorites',
-          folderId: 42,
-          favoritesOnly: true,
-          expected: {folderId: 42},
-        },
-        {
-          name: 'root, my uploads',
-          folderId: null,
-          filterByUserEmail: 'test@google.com',
-          expected: {},
-        },
-        {
-          name: 'folder, my uploads',
-          folderId: 42,
-          filterByUserEmail: 'test@google.com',
-          expected: {folderId: 42},
-        },
-        {name: 'root, search', folderId: null, query: 'cat', expected: {}},
-        {name: 'folder, search', folderId: 42, query: 'cat', expected: {}},
-      ];
-      for (const c of cases) {
-        component.currentFolderId = c.folderId;
-        component.queryFilter = c.query ?? '';
-        component.favoritesOnly = c.favoritesOnly ?? false;
-        component.onlyMyMedia = c.onlyMyMedia ?? false;
-        component.filterByUserEmail = c.filterByUserEmail ?? null;
-        component.searchTerm();
-        const filters = lastFilters();
-        expect(filters.folderId).withContext(c.name).toBe(c.expected.folderId);
-        expect(filters.isRoot).withContext(c.name).toBe(c.expected.isRoot);
-      }
-    });
-  });
-
-  describe('folder grid', () => {
-    const folderCards = () =>
-      fixture.nativeElement.querySelectorAll('app-folder-card').length;
-
-    // Owner decision 5: upstream hid the grid on every scroll page load.
-    it('stays rendered while a page of items is loading', () => {
-      component.folders = [folder(1), folder(2)];
-      component.isLoading = true;
-      fixture.detectChanges();
-      expect(folderCards()).toBe(2);
-    });
-
-    // Owner decision 1: folders cannot be favorited or owned.
-    it('is hidden at the root, but not in a folder, while a cross-folder filter is on', () => {
-      component.folders = [folder(1)];
-      const cases: Array<
-        [number | null, 'favoritesOnly' | 'onlyMyMedia', number]
-      > = [
-        [null, 'favoritesOnly', 0],
-        [null, 'onlyMyMedia', 0],
-        [42, 'favoritesOnly', 1],
-      ];
-      for (const [folderId, flag, expected] of cases) {
-        component.currentFolderId = folderId;
-        component.favoritesOnly = flag === 'favoritesOnly';
-        component.onlyMyMedia = flag === 'onlyMyMedia';
-        fixture.detectChanges();
-        expect(folderCards()).withContext(`${folderId} ${flag}`).toBe(expected);
-      }
-    });
-  });
-
-  describe('infinite scroll', () => {
-    let observerCallback: IntersectionObserverCallback;
-    let observed: Element[];
-    let disconnect: jasmine.Spy;
-    let original: typeof IntersectionObserver;
-
-    beforeEach(() => {
-      observed = [];
-      disconnect = jasmine.createSpy('disconnect');
-      original = window.IntersectionObserver;
-      window.IntersectionObserver = class {
-        constructor(cb: IntersectionObserverCallback) {
-          observerCallback = cb;
-        }
-        observe(el: Element) {
-          observed.push(el);
-        }
-        disconnect() {
-          disconnect();
-        }
-      } as unknown as typeof IntersectionObserver;
-    });
-
-    afterEach(() => {
-      window.IntersectionObserver = original;
-    });
-
-    it('loads the next page when the sentinel scrolls into view, and disconnects on destroy', () => {
-      const scrollFixture = TestBed.createComponent(MediaGalleryComponent);
-      scrollFixture.componentInstance.allImagesLoaded = false;
-      scrollFixture.detectChanges();
-      const comp = scrollFixture.componentInstance;
-      comp.allImagesLoaded = false;
-      comp.isLoading = false;
-
-      expect(observed).toEqual([comp.scrollSentinel!.nativeElement]);
-      const loadGallery = galleryService.loadGallery as jasmine.Spy;
-      loadGallery.calls.reset();
-
-      observerCallback(
-        [{isIntersecting: true} as IntersectionObserverEntry],
-        {} as IntersectionObserver,
-      );
-      expect(loadGallery).toHaveBeenCalledTimes(1);
-
-      scrollFixture.destroy();
-      expect(disconnect).toHaveBeenCalled();
-    });
-  });
-
-  // Owner decision 3: folders are browsable in the image selector, but not
-  // managed there.
-  describe('selector mode', () => {
-    let selFixture: ComponentFixture<MediaGalleryComponent>;
-    let sel: MediaGalleryComponent;
-
-    function render(isSelectorMode: boolean) {
-      selFixture = TestBed.createComponent(MediaGalleryComponent);
-      sel = selFixture.componentInstance;
-      sel.isSelectorMode = isSelectorMode;
-      sel.isSelectionMode = isSelectorMode;
-      sel.showFiltersInSelector = true;
-      selFixture.detectChanges();
-      sel.selectedItems.add('media_item:1');
-      selFixture.detectChanges();
-    }
-
-    const buttonTitles = () =>
-      Array.from(
-        selFixture.nativeElement.querySelectorAll('studio-button') as NodeList,
-      ).map(el => (el as HTMLElement).getAttribute('title'));
-
-    it('hides New Folder and Move, which normal mode shows', () => {
-      render(false);
-      expect(buttonTitles()).toContain('Create a new folder');
-      expect(buttonTitles()).toContain('Move selected');
-
-      render(true);
-      expect(buttonTitles()).not.toContain('Create a new folder');
-      expect(buttonTitles()).not.toContain('Move selected');
-    });
-
-    it('loads folders and browses into them in place, without the router', () => {
-      folderService.getFolders.calls.reset();
-      render(true);
-      expect(folderService.getFolders).toHaveBeenCalledWith(1, null);
-
-      routerNavigate.calls.reset();
-      sel.navigateToFolder(folder(15));
-      expect(routerNavigate).not.toHaveBeenCalled();
-      expect(sel.currentFolderId).toBe(15);
-      expect(folderService.getFolders).toHaveBeenCalledWith(1, 15);
-    });
-
-    it('ignores drops on folders and breadcrumbs', () => {
-      render(true);
-      const payload = {mediaItemIds: [1], sourceAssetIds: [], itemCount: 1};
-      sel.onItemDroppedOnFolder(folder(5), payload);
-      sel.currentFolderId = 5;
-      sel.onBreadcrumbDrop(
-        {
-          preventDefault: () => {},
-          dataTransfer: {getData: () => JSON.stringify(payload)},
-        } as unknown as DragEvent,
-        null,
-      );
-      expect(folderService.moveItems).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('drag and drop', () => {
-    it('moves dropped items into a folder card and takes them off the view', () => {
-      folderService.moveItems.and.returnValue(
-        of({
-          total_moved: 3,
-          media_items_moved: 2,
-          source_assets_moved: 1,
-          folders_moved: 0,
-        }),
-      );
-      component.images = [item(101), item(102), item(999)];
-      component.onItemDroppedOnFolder(folder(5, 'Target'), {
+      const payload = {
         mediaItemIds: [101, 102],
         sourceAssetIds: [201],
         itemCount: 3,
-      });
+      };
+
+      component.images = [
+        {
+          id: 101,
+          itemType: 'media_item',
+          workspaceId: 1,
+          createdAt: '',
+          metadata: {},
+        },
+        {
+          id: 102,
+          itemType: 'media_item',
+          workspaceId: 1,
+          createdAt: '',
+          metadata: {},
+        },
+        {
+          id: 999,
+          itemType: 'media_item',
+          workspaceId: 1,
+          createdAt: '',
+          metadata: {},
+        },
+      ];
+
+      component.onItemDroppedOnFolder(targetFolder, payload);
 
       expect(folderService.moveItems).toHaveBeenCalledWith(
         jasmine.objectContaining({
@@ -524,637 +429,1558 @@ describe('MediaGalleryComponent', () => {
           destinationFolderId: 5,
         }),
       );
-      expect(component.images.map(i => i.id)).toEqual([999]);
+      expect(component.images.length).toBe(1);
+      expect(component.images[0].id).toBe(999);
     });
 
-    it('moves items dropped on the root breadcrumb to the root', () => {
+    it('should move items to root on onBreadcrumbDrop with null folderId', () => {
       component.currentFolderId = 5;
-      const payload = {mediaItemIds: [101], sourceAssetIds: [], itemCount: 1};
-      component.onBreadcrumbDrop(
-        {
-          preventDefault: () => {},
-          dataTransfer: {
-            getData: (type: string) =>
-              type === 'application/json' ? JSON.stringify(payload) : '',
-          },
-        } as unknown as DragEvent,
-        null,
-      );
+      const payload = {
+        mediaItemIds: [101],
+        sourceAssetIds: [],
+        itemCount: 1,
+      };
+
+      const mockEvent = {
+        preventDefault: jasmine.createSpy('preventDefault'),
+        dataTransfer: {
+          getData: (type: string) =>
+            type === 'application/json' ? JSON.stringify(payload) : '',
+        },
+      } as unknown as DragEvent;
+
+      component.onBreadcrumbDrop(mockEvent, null);
 
       expect(folderService.moveItems).toHaveBeenCalledWith(
         jasmine.objectContaining({
+          workspaceId: 1,
           mediaItemIds: [101],
+          sourceAssetIds: [],
+          folderIds: [],
           destinationFolderId: null,
         }),
       );
     });
-  });
 
-  describe('dialog results', () => {
-    // Replaces the retired copy-to-workspace dialog: each dialog's folder or
-    // workspace result must reach the matching backend call.
-    it('routes each move and copy dialog result to the right request', () => {
-      const bulkMove = spyOn(galleryService, 'bulkMove').and.returnValue(
-        of(moveResponse({moved: [{id: 10, type: 'folder'}]})),
-      );
-      const bulkCopy = spyOn(galleryService, 'bulkCopy').and.returnValue(
-        of({copied_count: 1}),
-      );
-      const toWorkspace = {destinationWorkspaceId: 88, destinationName: 'WS'};
-      const toFolder = {destinationFolderId: 25, destinationName: 'Sub'};
-      const cases: Array<{
-        name: string;
-        open: () => void;
-        result: object;
-        expect: () => void;
-      }> = [
-        {
-          name: 'move folder to workspace',
-          open: () => component.openMoveFolderDialog(folder(10)),
-          result: toWorkspace,
-          expect: () =>
-            expect(bulkMove).toHaveBeenCalledWith(
-              [{id: 10, type: 'folder'}],
-              88,
-              undefined,
-            ),
+    it('should update dragOverBreadcrumbId on onBreadcrumbDragOver', () => {
+      const mockEvent = {
+        preventDefault: jasmine.createSpy('preventDefault'),
+        dataTransfer: {
+          types: ['application/json'],
+          dropEffect: '',
         },
-        {
-          name: 'move selection to folder',
-          open: () => component.openBatchMoveDialog(),
-          result: toFolder,
-          expect: () =>
-            expect(folderService.moveItems).toHaveBeenCalledWith(
-              jasmine.objectContaining({
-                mediaItemIds: [101],
-                sourceAssetIds: [202],
-                destinationFolderId: 25,
-              }),
-            ),
-        },
-        {
-          name: 'copy folder to workspace',
-          open: () => component.openCopyFolderDialog(folder(10)),
-          result: toWorkspace,
-          expect: () =>
-            expect(bulkCopy).toHaveBeenCalledWith(
-              [{id: 10, type: 'folder'}],
-              88,
-              null,
-            ),
-        },
-        {
-          name: 'copy folder to folder',
-          open: () => component.openCopyFolderDialog(folder(10)),
-          result: toFolder,
-          expect: () =>
-            expect(folderService.copyItems).toHaveBeenCalledWith(
-              jasmine.objectContaining({
-                folderIds: [10],
-                destinationFolderId: 25,
-              }),
-            ),
-        },
-        {
-          name: 'copy selection to folder',
-          open: () => component.copySelected(),
-          result: toFolder,
-          expect: () =>
-            expect(folderService.copyItems).toHaveBeenCalledWith(
-              jasmine.objectContaining({
-                mediaItemIds: [101],
-                sourceAssetIds: [202],
-                folderIds: [],
-                destinationFolderId: 25,
-              }),
-            ),
-        },
-        {
-          name: 'copy selection to workspace',
-          open: () => component.copySelected(),
-          result: toWorkspace,
-          expect: () =>
-            expect(bulkCopy).toHaveBeenCalledWith(
-              [
-                {id: 101, type: 'media_item'},
-                {id: 202, type: 'source_asset'},
-              ],
-              88,
-              null,
-            ),
-        },
+      } as unknown as DragEvent;
+
+      component.currentFolderId = 5;
+      component.onBreadcrumbDragOver(mockEvent, null);
+      expect(component.dragOverBreadcrumbId).toBe('root');
+
+      component.onBreadcrumbDragOver(mockEvent, 2);
+      expect(component.dragOverBreadcrumbId).toBe(2);
+    });
+
+    it('should call galleryService.bulkMove when moving items across workspaces', () => {
+      spyOn(galleryService, 'bulkMove').and.returnValue(of({moved_count: 2}));
+      spyOn(component, 'searchTerm');
+      component.images = [
+        {id: 1, itemType: 'media_item'} as any,
+        {id: 2, itemType: 'source_asset'} as any,
+        {id: 3, itemType: 'media_item'} as any,
       ];
-      const open = stubDialog(null);
-      for (const c of cases) {
-        component.selectedItems = new Set([
-          'media_item:101',
-          'source_asset:202',
-        ]);
-        open.and.returnValue({
-          afterClosed: () => of(c.result),
-        } as ReturnType<typeof component.dialog.open>);
-        c.open();
-        c.expect();
-      }
-    });
+      component.selectedItems.add('media_item:1');
+      component.selectedItems.add('source_asset:2');
 
-    // Owner decision 4.
-    it('warns that deleting a folder trashes its media and only an admin can restore it', () => {
-      const open = stubDialog(false);
-      component.openDeleteFolderDialog(folder(3, 'Campaigns'));
-
-      expect(open).toHaveBeenCalledWith(
-        ConfirmationDialogComponent,
-        jasmine.anything(),
-      );
-      const message: string = open.calls.mostRecent().args[1].data.message;
-      expect(message).toContain('"Campaigns"');
-      expect(message).toContain('all the media in them will be moved to trash');
-      expect(message).toContain('Only an admin can restore');
-      expect(folderService.deleteFolder).not.toHaveBeenCalled();
-    });
-
-    it('says a folder was already deleted when the backend reports no change', () => {
-      stubDialog(true);
-      folderService.deleteFolder.and.returnValue(of({success: false}));
-      component.openDeleteFolderDialog(folder(3, 'Campaigns'));
-
-      expect(snackBar.open).toHaveBeenCalledWith(
-        'Folder "Campaigns" was already deleted',
-        'Close',
-        jasmine.anything(),
-      );
-    });
-  });
-
-  describe('move outcomes', () => {
-    it('reports a partial workspace move from failed[] and keeps the failures on screen', () => {
-      spyOn(component, 'searchTerm');
-      spyOn(galleryService, 'bulkMove').and.returnValue(
-        of(
-          moveResponse({
-            moved_count: 1,
-            moved: [{id: 1, type: 'media_item'}],
-            failed: [
-              {id: 2, type: 'media_item', reason: 'NOT_FOUND'},
-              {id: 3, type: 'source_asset', reason: 'ALREADY_IN_TARGET'},
-            ],
-          }),
-        ),
-      );
-      component.images = [item(1), item(2), item(3, 'source_asset'), item(4)];
-
-      internals().executeMoveToWorkspace([1, 2], [3], [], 88, 'Other');
-
-      expect(component.images.map(i => `${i.itemType}:${i.id}`)).toEqual([
-        'source_asset:3',
-        'media_item:4',
-      ]);
-      expect(Array.from(component.selectedItems)).toEqual(['source_asset:3']);
-      expect(component.searchTerm).not.toHaveBeenCalled();
-      expect(snackBar.open).toHaveBeenCalledWith(
-        '1 of 3 moved to "Other"; 2 not moved (1 no longer exists, 1 already in that workspace)',
-        'Close',
-        jasmine.anything(),
-      );
-    });
-
-    it('counts requested items, not moved rows, after a full workspace move', () => {
-      spyOn(galleryService, 'bulkMove').and.returnValue(
-        of(moveResponse({moved_count: 7, moved: [{id: 10, type: 'folder'}]})),
-      );
-      component.folders = [folder(10), folder(20)];
-
-      internals().executeMoveToWorkspace([], [], [10], 88, 'Other');
-
-      expect(snackBar.open).toHaveBeenCalledWith(
-        '1 item moved to "Other"',
-        'Close',
-        jasmine.anything(),
-      );
-    });
-
-    it('says when the backend skipped some items of a folder move', () => {
-      spyOn(component, 'searchTerm');
-      folderService.moveItems.and.returnValue(
-        of({
-          total_moved: 1,
-          media_items_moved: 1,
-          source_assets_moved: 0,
-          folders_moved: 0,
-        }),
+      (component as any).executeMoveToWorkspace(
+        [1],
+        [2],
+        [],
+        88,
+        'Target Workspace',
       );
 
-      internals().executeMove([1, 2], [], [], 5, 'Dest');
-
-      expect(snackBar.open).toHaveBeenCalledWith(
-        '1 of 2 items moved to "Dest"; the rest were moved or deleted elsewhere',
-        'Close',
-        jasmine.anything(),
-      );
-      expect(component.searchTerm).toHaveBeenCalled();
-    });
-
-    it('does not quote a row count when a copy included folders, and reports a short one otherwise', () => {
-      folderService.copyItems.and.returnValue(
-        of({
-          total_copied: 12,
-          media_items_copied: 11,
-          source_assets_copied: 0,
-          folders_copied: 1,
-        }),
-      );
-      internals().executeCopy([], [], [10], 5, 'Dest');
-      expect(snackBar.open).toHaveBeenCalledWith(
-        'Copied to "Dest"',
-        'Close',
-        jasmine.anything(),
-      );
-
-      spyOn(galleryService, 'bulkCopy').and.returnValue(of({copied_count: 1}));
-      internals().performCopy(
+      expect(galleryService.bulkMove).toHaveBeenCalledWith(
         [
           {id: 1, type: 'media_item'},
-          {id: 2, type: 'media_item'},
+          {id: 2, type: 'source_asset'},
         ],
         88,
+        undefined,
+      );
+      expect(component.images.length).toBe(1);
+      expect(component.images[0].id).toBe(3);
+      expect(component.selectedItems.size).toBe(0);
+    });
+
+    it('should rollback images, folders, and selectedItems if bulkMove across workspaces fails', () => {
+      spyOn(galleryService, 'bulkMove').and.returnValue(
+        throwError(() => new Error('Move failed')),
+      );
+      component.images = [
+        {id: 1, itemType: 'media_item'} as any,
+        {id: 2, itemType: 'source_asset'} as any,
+      ];
+      component.folders = [{id: 10, name: 'Folder 1'} as any];
+      component.selectedItems.add('media_item:1');
+      component.selectedItems.add('source_asset:2');
+
+      (component as any).executeMoveToWorkspace(
+        [1],
+        [2],
+        [10],
+        88,
+        'Target Workspace',
+      );
+
+      expect(component.images.length).toBe(2);
+      expect(component.folders.length).toBe(1);
+      expect(component.selectedItems.size).toBe(2);
+      expect(component.selectedItems.has('media_item:1')).toBeTrue();
+      expect(component.selectedItems.has('source_asset:2')).toBeTrue();
+      expect(component.isMoving).toBeFalse();
+    });
+
+    it('should call galleryService.bulkMove when moving folder across workspaces', () => {
+      spyOn(galleryService, 'bulkMove').and.returnValue(of({moved_count: 1}));
+      spyOn(component, 'loadFolders');
+      component.folders = [
+        {id: 10, name: 'Folder 1', workspace_id: 1, parent_id: null} as any,
+        {id: 20, name: 'Folder 2', workspace_id: 1, parent_id: null} as any,
+      ];
+
+      (component as any).executeMoveToWorkspace(
+        [],
+        [],
+        [10],
+        88,
+        'Target Workspace',
+      );
+
+      expect(galleryService.bulkMove).toHaveBeenCalledWith(
+        [{id: 10, type: 'folder'}],
+        88,
+        undefined,
+      );
+      expect(component.folders.length).toBe(1);
+      expect(component.folders[0].id).toBe(20);
+      expect(component.loadFolders).toHaveBeenCalled();
+    });
+
+    it('should handle openMoveFolderDialog when destination workspace is chosen', () => {
+      const mockDialogRef = {
+        afterClosed: () =>
+          of({destinationWorkspaceId: 88, destinationName: 'Target Workspace'}),
+      };
+      spyOn(component.dialog, 'open').and.returnValue(mockDialogRef as any);
+      const executeSpy = spyOn(
+        component as any,
+        'executeMoveToWorkspace',
+      ).and.callThrough();
+      spyOn(galleryService, 'bulkMove').and.returnValue(of({moved_count: 1}));
+
+      const folder = {
+        id: 10,
+        name: 'Folder 1',
+        workspace_id: 1,
+        parent_id: null,
+      } as any;
+      component.openMoveFolderDialog(folder);
+
+      expect(executeSpy).toHaveBeenCalledWith(
+        [],
+        [],
+        [10],
+        88,
+        'Target Workspace',
+      );
+    });
+
+    it('should handle openCopyFolderDialog when destination workspace is chosen', () => {
+      const mockDialogRef = {
+        afterClosed: () =>
+          of({destinationWorkspaceId: 88, destinationName: 'Target Workspace'}),
+      };
+      spyOn(component.dialog, 'open').and.returnValue(mockDialogRef as any);
+      const executeSpy = spyOn(
+        component as any,
+        'executeCopyFolderToWorkspace',
+      ).and.callThrough();
+      spyOn(galleryService, 'bulkCopy').and.returnValue(of({copied_count: 1}));
+
+      const folder = {
+        id: 10,
+        name: 'Folder 1',
+        workspace_id: 1,
+        parent_id: null,
+      } as any;
+      component.openCopyFolderDialog(folder);
+
+      expect(executeSpy).toHaveBeenCalledWith(
+        folder,
+        88,
         null,
-        'Other',
+        'Target Workspace',
       );
-      expect(snackBar.open).toHaveBeenCalledWith(
-        '1 of 2 items copied to "Other"; some items no longer exist',
-        'Close',
-        jasmine.anything(),
+      expect(galleryService.bulkCopy).toHaveBeenCalledWith(
+        [{id: 10, type: 'folder'}],
+        88,
+        null,
       );
     });
-  });
 
-  describe('conflicts and errors', () => {
-    let bulkMove: jasmine.Spy;
-    let bulkCopy: jasmine.Spy;
+    it('should handle openCopyFolderDialog when destination folder is chosen', () => {
+      const mockDialogRef = {
+        afterClosed: () =>
+          of({destinationFolderId: 25, destinationName: 'Subfolder'}),
+      };
+      spyOn(component.dialog, 'open').and.returnValue(mockDialogRef as any);
+      const executeSpy = spyOn(
+        component as any,
+        'executeCopy',
+      ).and.callThrough();
 
-    beforeEach(() => {
-      bulkMove = spyOn(galleryService, 'bulkMove');
-      bulkCopy = spyOn(galleryService, 'bulkCopy');
+      const folder = {
+        id: 10,
+        name: 'Folder 1',
+        workspace_id: 1,
+        parent_id: null,
+      } as any;
+      component.openCopyFolderDialog(folder);
+
+      expect(executeSpy).toHaveBeenCalledWith([], [], [10], 25, 'Subfolder');
+      expect(folderService.copyItems).toHaveBeenCalledWith({
+        workspaceId: 1,
+        mediaItemIds: [],
+        sourceAssetIds: [],
+        folderIds: [10],
+        destinationFolderId: 25,
+        conflictStrategy: undefined,
+      });
     });
 
-    type Site = {
-      name: string;
-      isMove: boolean;
-      spy: () => jasmine.Spy;
-      ok: unknown;
-      run: () => void;
-      strategyOf: (args: unknown[]) => unknown;
-    };
+    it('should handle copySelected when destination folder is chosen', () => {
+      component.selectedItems.add('media_item:101');
+      component.selectedItems.add('source_asset:202');
+      const mockDialogRef = {
+        afterClosed: () =>
+          of({destinationFolderId: 5, destinationName: 'Destination'}),
+      };
+      spyOn(component.dialog, 'open').and.returnValue(mockDialogRef as any);
+      const executeSpy = spyOn(
+        component as any,
+        'executeCopy',
+      ).and.callThrough();
 
-    const dtoStrategy = (args: unknown[]) =>
-      (args[0] as {conflictStrategy?: unknown}).conflictStrategy;
-    const thirdArg = (args: unknown[]) => args[2];
+      component.copySelected();
 
-    const sites = (): Site[] => [
-      {
-        name: 'executeMove',
-        isMove: true,
-        spy: () => folderService.moveItems,
-        ok: {
-          total_moved: 1,
-          media_items_moved: 0,
-          source_assets_moved: 0,
-          folders_moved: 1,
+      expect(executeSpy).toHaveBeenCalledWith(
+        [101],
+        [202],
+        [],
+        5,
+        'Destination',
+      );
+      expect(folderService.copyItems).toHaveBeenCalledWith({
+        workspaceId: 1,
+        mediaItemIds: [101],
+        sourceAssetIds: [202],
+        folderIds: [],
+        destinationFolderId: 5,
+        conflictStrategy: undefined,
+      });
+    });
+
+    it('should handle copySelected when destination workspace is chosen', () => {
+      component.selectedItems.add('media_item:101');
+      const mockDialogRef = {
+        afterClosed: () =>
+          of({destinationWorkspaceId: 99, destinationName: 'Other Workspace'}),
+      };
+      spyOn(component.dialog, 'open').and.returnValue(mockDialogRef as any);
+      spyOn(galleryService, 'bulkCopy').and.returnValue(of({copied_count: 1}));
+
+      component.copySelected();
+
+      expect(galleryService.bulkCopy).toHaveBeenCalledWith(
+        [{id: 101, type: 'media_item'}],
+        99,
+        null,
+      );
+    });
+
+    it('should open conflict dialog and retry copy with merge when 409 occurs during copyItems', () => {
+      const conflictErr = {
+        status: 409,
+        error: {
+          detail: {
+            code: 'FOLDER_COLLISION',
+            conflicts: [{folder_id: 10, folder_name: 'Folder A'}],
+          },
         },
-        run: () => internals().executeMove([], [], [10], 5, 'Dest'),
-        strategyOf: dtoStrategy,
-      },
-      {
-        name: 'executeCopy',
-        isMove: false,
-        spy: () => folderService.copyItems,
-        ok: {
+      };
+
+      folderService.copyItems.and.returnValues(
+        throwError(() => conflictErr),
+        of({
           total_copied: 1,
           media_items_copied: 0,
           source_assets_copied: 0,
           folders_copied: 1,
-        },
-        run: () => internals().executeCopy([], [], [10], 5, 'Dest'),
-        strategyOf: dtoStrategy,
-      },
-      {
-        name: 'executeMoveToWorkspace',
-        isMove: true,
-        spy: () => bulkMove,
-        ok: moveResponse({moved: [{id: 10, type: 'folder'}]}),
-        run: () => internals().executeMoveToWorkspace([], [], [10], 88, 'Dest'),
-        strategyOf: thirdArg,
-      },
-      {
-        name: 'performCopy',
-        isMove: false,
-        spy: () => bulkCopy,
-        ok: {copied_count: 1},
-        run: () =>
-          internals().performCopy(
-            [{id: 1, type: 'media_item'}],
-            88,
-            null,
-            'Dest',
-          ),
-        strategyOf: thirdArg,
-      },
-      {
-        name: 'executeCopyFolderToWorkspace',
-        isMove: false,
-        spy: () => bulkCopy,
-        ok: {copied_count: 1},
-        run: () =>
-          internals().executeCopyFolderToWorkspace(
-            folder(10),
-            88,
-            null,
-            'Dest',
-          ),
-        strategyOf: thirdArg,
-      },
-    ];
-
-    it('opens the conflict dialog for a FOLDER_COLLISION 409 and retries with the choice', () => {
-      const open = stubDialog('merge');
-      for (const site of sites()) {
-        const spy = site.spy();
-        spy.calls.reset();
-        spy.and.returnValues(
-          throwError(() => collision),
-          of(site.ok),
-        );
-        open.calls.reset();
-
-        site.run();
-
-        expect(open)
-          .withContext(site.name)
-          .toHaveBeenCalledWith(
-            FolderConflictDialogComponent,
-            jasmine.objectContaining({
-              data: {
-                folderNames: ['Campaigns'],
-                destinationName: 'Dest',
-                isMove: site.isMove,
-              },
-            }),
-          );
-        expect(spy).withContext(site.name).toHaveBeenCalledTimes(2);
-        expect(site.strategyOf(spy.calls.argsFor(1)))
-          .withContext(site.name)
-          .toBe('merge');
-      }
-    });
-
-    it('shows a string-detail 409 without the conflict dialog or a retry', () => {
-      const open = stubDialog('merge');
-      for (const site of sites()) {
-        const spy = site.spy();
-        spy.calls.reset();
-        spy.and.returnValue(throwError(() => tooDeep));
-        open.calls.reset();
-        snackBar.open.calls.reset();
-
-        site.run();
-
-        expect(open).withContext(site.name).not.toHaveBeenCalled();
-        expect(spy).withContext(site.name).toHaveBeenCalledTimes(1);
-        expect(snackBar.open)
-          .withContext(site.name)
-          .toHaveBeenCalledWith(
-            'This folder hierarchy is nested too deeply.',
-            'Close',
-            jasmine.anything(),
-          );
-      }
-    });
-
-    it('does not retry when the conflict dialog is stopped, and keeps the rollback', () => {
-      stubDialog('stop');
-      folderService.moveItems.and.returnValue(throwError(() => collision));
-      component.folders = [folder(10)];
-
-      internals().executeMove([], [], [10], 5, 'Dest');
-
-      expect(folderService.moveItems).toHaveBeenCalledTimes(1);
-      expect(component.folders.map(f => f.id)).toEqual([10]);
-    });
-
-    it('rolls back and refreshes the view after a 404 or 400 from a request that waited', () => {
-      const cases: Array<[number, string, string]> = [
-        [
-          404,
-          'Destination folder not found.',
-          'Destination folder not found. It may have been moved or deleted. Refresh and try again.',
-        ],
-        [
-          400,
-          'That move would create a cycle.',
-          'That move would create a cycle.',
-        ],
-      ];
-      for (const [status, detail, shown] of cases) {
-        folderService.moveItems.and.returnValue(
-          throwError(() => ({status, error: {detail}})),
-        );
-        component.currentFolderId = 7;
-        component.images = [item(1), item(2)];
-        component.selectedItems = new Set(['media_item:1']);
-        folderService.getFolders.calls.reset();
-        folderService.getBreadcrumbs.calls.reset();
-        (galleryService.setFilters as jasmine.Spy).calls.reset();
-
-        internals().executeMove([1], [], [], 5, 'Dest');
-
-        expect(snackBar.open)
-          .withContext(`${status}`)
-          .toHaveBeenCalledWith(shown, 'Close', jasmine.anything());
-        expect(folderService.getFolders)
-          .withContext(`${status}`)
-          .toHaveBeenCalled();
-        expect(folderService.getBreadcrumbs)
-          .withContext(`${status}`)
-          .toHaveBeenCalledWith(7, 1);
-        expect(galleryService.setFilters)
-          .withContext(`${status}`)
-          .toHaveBeenCalled();
-      }
-    });
-
-    it('rolls back items, folders and selection when a move fails', () => {
-      folderService.moveItems.and.returnValue(
-        throwError(() => new Error('Move failed')),
+        }),
       );
-      component.images = [item(1), item(2, 'source_asset')];
-      component.folders = [folder(10)];
-      component.selectedItems = new Set(['media_item:1', 'source_asset:2']);
 
-      internals().executeMove([1], [2], [10], 5, 'Dest');
+      const mockDialogRef = {
+        afterClosed: () => of('merge'),
+      };
+      spyOn(component.dialog, 'open').and.returnValue(mockDialogRef as any);
 
-      expect(component.images.length).toBe(2);
-      expect(component.folders.length).toBe(1);
-      expect(Array.from(component.selectedItems)).toEqual([
-        'media_item:1',
-        'source_asset:2',
-      ]);
-      expect(component.isMoving).toBeFalse();
-      expect(snackBar.open).toHaveBeenCalledWith(
-        'Failed to move items',
-        'Close',
-        jasmine.anything(),
+      (component as any).executeCopy([], [], [10], 5, 'Destination');
+
+      expect(component.dialog.open).toHaveBeenCalledWith(
+        FolderConflictDialogComponent,
+        jasmine.objectContaining({
+          data: jasmine.objectContaining({
+            folderNames: ['Folder A'],
+            destinationName: 'Destination',
+            isMove: false,
+          }),
+        }),
       );
+      expect(folderService.copyItems).toHaveBeenCalledTimes(2);
+      expect(folderService.copyItems).toHaveBeenCalledWith({
+        workspaceId: 1,
+        mediaItemIds: [],
+        sourceAssetIds: [],
+        folderIds: [10],
+        destinationFolderId: 5,
+        conflictStrategy: 'merge',
+      });
     });
 
-    it('retries a copy with the selection captured when the user asked', () => {
-      bulkCopy.and.returnValues(
-        throwError(() => collision),
-        of({copied_count: 1}),
-      );
-      component.selectedItems = new Set(['media_item:101']);
-      spyOn(component.dialog, 'open').and.callFake(((dialog: unknown) => {
-        if (dialog === FolderConflictDialogComponent) {
-          component.selectedItems = new Set(['media_item:999']);
-          return {afterClosed: () => of('merge')};
-        }
-        return {
-          afterClosed: () =>
-            of({destinationWorkspaceId: 88, destinationName: 'Other'}),
+    describe('Folder Conflict Handling', () => {
+      it('should open conflict dialog and retry move with keep_both when 409 FOLDER_COLLISION occurs', () => {
+        const conflictErr = {
+          status: 409,
+          error: {
+            detail: {
+              code: 'FOLDER_COLLISION',
+              conflicts: [{folder_id: 10, folder_name: 'Campaigns'}],
+            },
+          },
         };
-      }) as unknown as typeof component.dialog.open);
 
-      component.copySelected();
+        folderService.moveItems.and.returnValues(
+          throwError(() => conflictErr),
+          of({total_moved: 1}),
+        );
 
-      expect(bulkCopy.calls.argsFor(1)).toEqual([
-        [{id: 101, type: 'media_item'}],
-        88,
-        'merge',
-      ]);
+        const mockDialogRef = {
+          afterClosed: () => of('keep_both'),
+        };
+        spyOn(component.dialog, 'open').and.returnValue(mockDialogRef as any);
+
+        component.folders = [{id: 10, name: 'Campaigns'} as any];
+        (component as any).executeMove([], [], [10], 5, 'Destination');
+
+        expect(component.dialog.open).toHaveBeenCalledWith(
+          FolderConflictDialogComponent,
+          jasmine.objectContaining({
+            data: jasmine.objectContaining({
+              folderNames: ['Campaigns'],
+              destinationName: 'Destination',
+              isMove: true,
+            }),
+          }),
+        );
+        expect(folderService.moveItems).toHaveBeenCalledTimes(2);
+        expect(folderService.moveItems).toHaveBeenCalledWith(
+          jasmine.objectContaining({
+            folderIds: [10],
+            destinationFolderId: 5,
+            conflictStrategy: 'keep_both',
+          }),
+        );
+      });
+
+      it('should open conflict dialog and retry move with merge when 409 FOLDER_COLLISION occurs', () => {
+        const conflictErr = {
+          status: 409,
+          error: {
+            detail: {
+              code: 'FOLDER_COLLISION',
+              conflicts: [{folder_id: 10, folder_name: 'Campaigns'}],
+            },
+          },
+        };
+
+        folderService.moveItems.and.returnValues(
+          throwError(() => conflictErr),
+          of({total_moved: 1}),
+        );
+
+        const mockDialogRef = {
+          afterClosed: () => of('merge'),
+        };
+        spyOn(component.dialog, 'open').and.returnValue(mockDialogRef as any);
+
+        (component as any).executeMove([], [], [10], 5, 'Destination');
+
+        expect(folderService.moveItems).toHaveBeenCalledTimes(2);
+        expect(folderService.moveItems).toHaveBeenCalledWith(
+          jasmine.objectContaining({
+            folderIds: [10],
+            destinationFolderId: 5,
+            conflictStrategy: 'merge',
+          }),
+        );
+      });
+
+      it('should restore items and not retry when user cancels conflict dialog with stop', () => {
+        const conflictErr = {
+          status: 409,
+          error: {
+            detail: {
+              code: 'FOLDER_COLLISION',
+              conflicts: [{folder_id: 10, folder_name: 'Campaigns'}],
+            },
+          },
+        };
+
+        folderService.moveItems.and.returnValue(throwError(() => conflictErr));
+
+        const mockDialogRef = {
+          afterClosed: () => of('stop'),
+        };
+        spyOn(component.dialog, 'open').and.returnValue(mockDialogRef as any);
+
+        component.folders = [{id: 10, name: 'Campaigns'} as any];
+        (component as any).executeMove([], [], [10], 5, 'Destination');
+
+        expect(folderService.moveItems).toHaveBeenCalledTimes(1);
+        expect(component.folders.length).toBe(1);
+      });
+
+      it('should rollback images, folders, and selectedItems if moveItems fails', () => {
+        folderService.moveItems.and.returnValue(
+          throwError(() => new Error('Move failed')),
+        );
+        component.images = [
+          {id: 1, itemType: 'media_item'} as any,
+          {id: 2, itemType: 'source_asset'} as any,
+        ];
+        component.folders = [{id: 10, name: 'Folder 1'} as any];
+        component.selectedItems.add('media_item:1');
+        component.selectedItems.add('source_asset:2');
+
+        (component as any).executeMove([1], [2], [10], 5, 'Destination');
+
+        expect(component.images.length).toBe(2);
+        expect(component.folders.length).toBe(1);
+        expect(component.selectedItems.size).toBe(2);
+        expect(component.selectedItems.has('media_item:1')).toBeTrue();
+        expect(component.selectedItems.has('source_asset:2')).toBeTrue();
+        expect(component.isMoving).toBeFalse();
+      });
+
+      it('should open conflict dialog and retry bulkMove with merge on 409 FOLDER_COLLISION', () => {
+        const conflictErr = {
+          status: 409,
+          error: {
+            detail: {
+              code: 'FOLDER_COLLISION',
+              conflicts: [{folder_id: 10, folder_name: 'Campaigns'}],
+            },
+          },
+        };
+
+        spyOn(galleryService, 'bulkMove').and.returnValues(
+          throwError(() => conflictErr),
+          of({moved_count: 1}),
+        );
+
+        const mockDialogRef = {
+          afterClosed: () => of('merge'),
+        };
+        spyOn(component.dialog, 'open').and.returnValue(mockDialogRef as any);
+
+        (component as any).executeMoveToWorkspace(
+          [],
+          [],
+          [10],
+          88,
+          'Workspace',
+        );
+
+        expect(component.dialog.open).toHaveBeenCalledWith(
+          FolderConflictDialogComponent,
+          jasmine.objectContaining({
+            data: jasmine.objectContaining({
+              folderNames: ['Campaigns'],
+              destinationName: 'Workspace',
+              isMove: true,
+            }),
+          }),
+        );
+        expect(galleryService.bulkMove).toHaveBeenCalledTimes(2);
+        expect(galleryService.bulkMove).toHaveBeenCalledWith(
+          [{id: 10, type: 'folder'}],
+          88,
+          'merge',
+        );
+      });
+
+      it('should open conflict dialog and retry bulkCopy with merge on 409 FOLDER_COLLISION', () => {
+        const conflictErr = {
+          status: 409,
+          error: {
+            detail: {
+              code: 'FOLDER_COLLISION',
+              conflicts: [{folder_id: 10, folder_name: 'Campaigns'}],
+            },
+          },
+        };
+
+        spyOn(galleryService, 'bulkCopy').and.returnValues(
+          throwError(() => conflictErr),
+          of({copied_count: 1}),
+        );
+
+        const mockDialogRef = {
+          afterClosed: () => of('merge'),
+        };
+        spyOn(component.dialog, 'open').and.returnValue(mockDialogRef as any);
+
+        const folder = {id: 10, name: 'Campaigns'} as any;
+        (component as any).executeCopyFolderToWorkspace(folder, 88);
+
+        expect(component.dialog.open).toHaveBeenCalledWith(
+          FolderConflictDialogComponent,
+          jasmine.objectContaining({
+            data: jasmine.objectContaining({
+              folderNames: ['Campaigns'],
+              destinationName: 'target workspace',
+              isMove: false,
+            }),
+          }),
+        );
+        expect(galleryService.bulkCopy).toHaveBeenCalledTimes(2);
+        expect(galleryService.bulkCopy).toHaveBeenCalledWith(
+          [{id: 10, type: 'folder'}],
+          88,
+          'merge',
+        );
+      });
     });
   });
 
-  describe('route-driven folder navigation', () => {
-    it('loads the folder named in the route without leaving it', () => {
-      folderService.getFolders.calls.reset();
-      routerNavigate.calls.reset();
+  describe('Route-driven Folder Navigation', () => {
+    it('should initialize at root when no folderId param is present', () => {
+      expect(component.currentFolderId).toBeNull();
+      expect(folderService.getFolders).toHaveBeenCalledWith(1, null);
+    });
+
+    it('should update currentFolderId and load folders/breadcrumbs when folderId route param changes', () => {
+      spyOn(component, 'loadFolders').and.callThrough();
+      spyOn(component, 'loadBreadcrumbs').and.callThrough();
+      spyOn(component, 'searchTerm').and.callThrough();
 
       paramMapSubject.next(convertToParamMap({folderId: '42'}));
 
       expect(component.currentFolderId).toBe(42);
-      expect(folderService.getFolders).toHaveBeenCalledWith(1, 42);
+      expect(component.loadFolders).toHaveBeenCalled();
+      expect(component.loadBreadcrumbs).toHaveBeenCalled();
       expect(folderService.getBreadcrumbs).toHaveBeenCalledWith(42, 1);
-      expect(lastFilters().folderId).toBe(42);
-      expect(routerNavigate).not.toHaveBeenCalled();
+      expect(component.searchTerm).toHaveBeenCalled();
     });
 
-    it('redirects a folder id that is not a positive integer to /gallery', () => {
-      for (const bad of ['abc', '-5', '0', '1.5']) {
-        routerNavigate.calls.reset();
-        folderService.getFolders.calls.reset();
-        paramMapSubject.next(convertToParamMap({folderId: bad}));
-        expect(component.currentFolderId).withContext(bad).toBeNull();
-        expect(routerNavigate)
-          .withContext(bad)
-          .toHaveBeenCalledWith(['/gallery']);
-        expect(folderService.getFolders)
-          .withContext(bad)
-          .not.toHaveBeenCalled();
-      }
+    it('should default currentFolderId to null and redirect to /gallery when folderId is non-numeric', () => {
+      routerSpy.navigate.calls.reset();
+      spyOn(component, 'loadFolders').and.callThrough();
+      spyOn(component, 'loadBreadcrumbs').and.callThrough();
+
+      paramMapSubject.next(convertToParamMap({folderId: 'abc'}));
+
+      expect(component.currentFolderId).toBeNull();
+      expect(routerSpy.navigate).toHaveBeenCalledWith(['/gallery']);
+      expect(component.loadFolders).not.toHaveBeenCalled();
+      expect(component.loadBreadcrumbs).not.toHaveBeenCalled();
     });
 
-    it('navigates folder cards and breadcrumbs through the router', () => {
-      component.navigateToFolder(folder(15));
-      expect(routerNavigate).toHaveBeenCalledWith(['/folders', 15]);
-      component.navigateToBreadcrumb({id: 7, name: 'Crumb'});
-      expect(routerNavigate).toHaveBeenCalledWith(['/folders', 7]);
+    it('should default currentFolderId to null and redirect to /gallery when folderId is not a positive integer', () => {
+      routerSpy.navigate.calls.reset();
+
+      paramMapSubject.next(convertToParamMap({folderId: '-5'}));
+      expect(component.currentFolderId).toBeNull();
+      expect(routerSpy.navigate).toHaveBeenCalledWith(['/gallery']);
+
+      routerSpy.navigate.calls.reset();
+      paramMapSubject.next(convertToParamMap({folderId: '0'}));
+      expect(component.currentFolderId).toBeNull();
+      expect(routerSpy.navigate).toHaveBeenCalledWith(['/gallery']);
+
+      routerSpy.navigate.calls.reset();
+      paramMapSubject.next(convertToParamMap({folderId: '1.5'}));
+      expect(component.currentFolderId).toBeNull();
+      expect(routerSpy.navigate).toHaveBeenCalledWith(['/gallery']);
+    });
+
+    it('should navigate via router when navigateToFolder is called in standalone mode', () => {
+      component.isSelectorMode = false;
+      component.isSelectionMode = false;
+
+      const folder = {id: 15, name: 'Subfolder', workspaceId: 1} as any;
+      component.navigateToFolder(folder);
+
+      expect(routerSpy.navigate).toHaveBeenCalledWith(['/folders', 15]);
+    });
+
+    it('should update in-place without router when navigateToFolder is called in selector mode', () => {
+      component.isSelectorMode = true;
+      spyOn(component, 'loadFolders');
+      spyOn(component, 'loadBreadcrumbs');
+      spyOn(component, 'searchTerm');
+
+      const folder = {id: 15, name: 'Subfolder', workspaceId: 1} as any;
+      component.navigateToFolder(folder);
+
+      expect(routerSpy.navigate).not.toHaveBeenCalled();
+      expect(component.currentFolderId).toBe(15);
+      expect(component.loadFolders).toHaveBeenCalled();
+      expect(component.loadBreadcrumbs).toHaveBeenCalled();
+      expect(component.searchTerm).toHaveBeenCalled();
+    });
+
+    it('should navigate to root /gallery when navigateToBreadcrumb is called with null', () => {
+      component.isSelectorMode = false;
+      component.isSelectionMode = false;
+
       component.navigateToBreadcrumb(null);
-      expect(routerNavigate).toHaveBeenCalledWith(['/gallery']);
+
+      expect(routerSpy.navigate).toHaveBeenCalledWith(['/gallery']);
     });
 
-    it("switches to the folder's workspace when a deep link points at another one", () => {
+    it('should navigate to /folders/:id when navigateToBreadcrumb is called with a breadcrumb', () => {
+      component.isSelectorMode = false;
+      component.isSelectionMode = false;
+
+      const crumb = {id: 7, name: 'Crumb Folder'};
+      component.navigateToBreadcrumb(crumb);
+
+      expect(routerSpy.navigate).toHaveBeenCalledWith(['/folders', 7]);
+    });
+
+    it('should update in-place without router when navigateToBreadcrumb is called in selector mode', () => {
+      component.isSelectorMode = true;
+      spyOn(component, 'loadFolders');
+      spyOn(component, 'loadBreadcrumbs');
+      spyOn(component, 'searchTerm');
+
+      const crumb = {id: 7, name: 'Crumb Folder'};
+      component.navigateToBreadcrumb(crumb);
+
+      expect(routerSpy.navigate).not.toHaveBeenCalled();
+      expect(component.currentFolderId).toBe(7);
+      expect(component.loadFolders).toHaveBeenCalled();
+      expect(component.loadBreadcrumbs).toHaveBeenCalled();
+      expect(component.searchTerm).toHaveBeenCalled();
+    });
+
+    it('should redirect to /gallery and show snackbar when breadcrumbs fail to load in standalone mode', () => {
+      const snackBar = TestBed.inject(MatSnackBar);
+      folderService.getBreadcrumbs.and.returnValue(
+        throwError(() => ({
+          error: {detail: 'Folder with ID 999 not found in this workspace.'},
+        })),
+      );
+
+      component.currentFolderId = 999;
+      component.loadBreadcrumbs();
+
+      expect(folderService.getBreadcrumbs).toHaveBeenCalledWith(999, 1);
+      expect(snackBar.open).toHaveBeenCalledWith(
+        'Folder with ID 999 not found in this workspace.',
+        'Close',
+        {duration: 3000},
+      );
+      expect(routerSpy.navigate).toHaveBeenCalledWith(['/gallery']);
+    });
+
+    it('should show fallback snackbar message when breadcrumb error has no detail', () => {
+      const snackBar = TestBed.inject(MatSnackBar);
+      folderService.getBreadcrumbs.and.returnValue(
+        throwError(() => new Error('Network error')),
+      );
+
+      component.currentFolderId = 999;
+      component.loadBreadcrumbs();
+
+      expect(snackBar.open).toHaveBeenCalledWith(
+        'Folder not found in this workspace.',
+        'Close',
+        {duration: 3000},
+      );
+      expect(routerSpy.navigate).toHaveBeenCalledWith(['/gallery']);
+    });
+
+    it('should navigate to /gallery on workspace change if inside a folder in standalone mode', () => {
+      component.isSelectorMode = false;
+      component.isSelectionMode = false;
       component.currentFolderId = 5;
-      folderService.getBreadcrumbs.and.callFake((id: number, wsId?: number) =>
-        wsId === 2
-          ? of([{id: 5, name: 'Folder 5', parentId: null}])
-          : throwError(() => ({status: 404})),
+
+      activeWorkspaceIdSubject.next(2);
+
+      expect(routerSpy.navigate).toHaveBeenCalledWith(['/gallery']);
+    });
+
+    it('should reset currentFolderId and reload without navigating on workspace change if inside a folder in selector mode', () => {
+      component.isSelectorMode = true;
+      component.isSelectionMode = false;
+      component.currentFolderId = 5;
+      const reloadSpy = spyOn<any>(component, 'reload');
+
+      activeWorkspaceIdSubject.next(2);
+
+      expect(component.currentFolderId).toBeNull();
+      expect(routerSpy.navigate).not.toHaveBeenCalled();
+      expect(reloadSpy).toHaveBeenCalled();
+    });
+
+    it('should reload folders and tags on initialization when in selector mode', () => {
+      const selFixture = TestBed.createComponent(MediaGalleryComponent);
+      const selComp = selFixture.componentInstance;
+      selComp.isSelectorMode = true;
+      selComp.isSelectionMode = true;
+      const reloadSpy = spyOn<any>(selComp, 'reload').and.callThrough();
+
+      selFixture.detectChanges();
+
+      expect(reloadSpy).toHaveBeenCalled();
+    });
+
+    it('should automatically switch workspace and show toast when folder belongs to another accessible workspace', () => {
+      const snackBar = TestBed.inject(MatSnackBar);
+      component.isSelectorMode = false;
+      component.isSelectionMode = false;
+      component.currentFolderId = 5;
+
+      folderService.getBreadcrumbs.and.callFake(
+        (folderId: number, wsId?: number) => {
+          if (wsId === 2) {
+            return of([{id: 5, name: 'Folder 5', parentId: null}]);
+          }
+          return throwError(() => ({
+            status: 404,
+            error: {detail: 'Folder with ID 5 not found in this workspace.'},
+          }));
+        },
       );
       folderService.getFolderById.and.returnValue(
-        of({...folder(5), workspaceId: 2}),
+        of({
+          id: 5,
+          workspaceId: 2,
+          name: 'Folder 5',
+          userEmail: 'user@example.com',
+          itemCount: 0,
+          subfolderCount: 0,
+        }),
       );
-      routerNavigate.calls.reset();
 
       component.loadBreadcrumbs();
 
       expect(folderService.getFolderById).toHaveBeenCalledWith(5);
+      expect(snackBar.open).toHaveBeenCalledWith(
+        "Switched to folder's workspace.",
+        'Close',
+        {duration: 3000},
+      );
       expect(activeWorkspaceIdSubject.value).toBe(2);
-      expect(routerNavigate).not.toHaveBeenCalled();
+      expect(routerSpy.navigate).not.toHaveBeenCalledWith(['/gallery']);
     });
 
-    it('leaves a folder it cannot load, saying why', () => {
-      const cases: Array<{
-        name: string;
-        breadcrumbErr: object;
-        folderById?: Observable<Folder>;
-        message: string;
-      }> = [
-        {
-          name: 'breadcrumb detail',
-          breadcrumbErr: {status: 500, error: {detail: 'Broken.'}},
-          message: 'Broken.',
-        },
-        {
-          name: 'no detail',
-          breadcrumbErr: new Error('Network'),
-          message: 'Folder not found in this workspace.',
-        },
-        {
-          name: 'no access',
-          breadcrumbErr: {status: 404},
-          folderById: throwError(() => ({status: 403})),
-          message: 'You do not have permission to access this folder.',
-        },
-        {
-          name: 'missing',
-          breadcrumbErr: {status: 404},
-          folderById: throwError(() => ({
-            status: 404,
-            error: {detail: 'Folder with ID 5 not found.'},
-          })),
-          message: 'Folder with ID 5 not found.',
-        },
-        {
-          name: 'same workspace',
-          breadcrumbErr: {status: 404},
-          folderById: of(folder(5)),
-          message: 'Folder not found in this workspace.',
-        },
-      ];
-      for (const c of cases) {
-        component.currentFolderId = 5;
-        folderService.getBreadcrumbs.and.returnValue(
-          throwError(() => c.breadcrumbErr),
-        );
-        if (c.folderById) {
-          folderService.getFolderById.and.returnValue(c.folderById);
-        }
-        routerNavigate.calls.reset();
-
-        component.loadBreadcrumbs();
-
-        expect(snackBar.open)
-          .withContext(c.name)
-          .toHaveBeenCalledWith(c.message, 'Close', {duration: 3000});
-        expect(routerNavigate)
-          .withContext(c.name)
-          .toHaveBeenCalledWith(['/gallery']);
-      }
-    });
-
-    it('returns to /gallery when the workspace changes inside a folder', () => {
+    it('should redirect to /gallery and show error snackbar when user lacks permission to access folder workspace (403)', () => {
+      const snackBar = TestBed.inject(MatSnackBar);
+      component.isSelectorMode = false;
+      component.isSelectionMode = false;
       component.currentFolderId = 5;
-      activeWorkspaceIdSubject.next(2);
-      expect(routerNavigate).toHaveBeenCalledWith(['/gallery']);
+
+      folderService.getBreadcrumbs.and.returnValue(
+        throwError(() => ({status: 404})),
+      );
+      folderService.getFolderById.and.returnValue(
+        throwError(() => ({
+          status: 403,
+          error: {
+            detail: 'You do not have permission to access this workspace.',
+          },
+        })),
+      );
+
+      component.loadBreadcrumbs();
+
+      expect(folderService.getFolderById).toHaveBeenCalledWith(5);
+      expect(snackBar.open).toHaveBeenCalledWith(
+        'You do not have permission to access this workspace.',
+        'Close',
+        {duration: 3000},
+      );
+      expect(routerSpy.navigate).toHaveBeenCalledWith(['/gallery']);
+    });
+
+    it('should redirect to /gallery and show error snackbar when folder does not exist at all (404 from getFolderById)', () => {
+      const snackBar = TestBed.inject(MatSnackBar);
+      component.isSelectorMode = false;
+      component.isSelectionMode = false;
+      component.currentFolderId = 999;
+
+      folderService.getBreadcrumbs.and.returnValue(
+        throwError(() => ({status: 404})),
+      );
+      folderService.getFolderById.and.returnValue(
+        throwError(() => ({
+          status: 404,
+          error: {detail: 'Folder with ID 999 not found.'},
+        })),
+      );
+
+      component.loadBreadcrumbs();
+
+      expect(folderService.getFolderById).toHaveBeenCalledWith(999);
+      expect(snackBar.open).toHaveBeenCalledWith(
+        'Folder with ID 999 not found.',
+        'Close',
+        {duration: 3000},
+      );
+      expect(routerSpy.navigate).toHaveBeenCalledWith(['/gallery']);
+    });
+
+    it('should redirect to /gallery when folder workspace matches current workspace but still returned 404', () => {
+      const snackBar = TestBed.inject(MatSnackBar);
+      component.isSelectorMode = false;
+      component.isSelectionMode = false;
+      component.currentFolderId = 5;
+
+      folderService.getBreadcrumbs.and.returnValue(
+        throwError(() => ({status: 404})),
+      );
+      folderService.getFolderById.and.returnValue(
+        of({
+          id: 5,
+          workspaceId: 1,
+          name: 'Folder 5',
+          userEmail: 'user@example.com',
+          itemCount: 0,
+          subfolderCount: 0,
+        }),
+      );
+
+      component.loadBreadcrumbs();
+
+      expect(folderService.getFolderById).toHaveBeenCalledWith(5);
+      expect(snackBar.open).toHaveBeenCalledWith(
+        'Folder not found in this workspace.',
+        'Close',
+        {duration: 3000},
+      );
+      expect(routerSpy.navigate).toHaveBeenCalledWith(['/gallery']);
+    });
+
+    it('should not navigate to /gallery on initial load when currentFolderId is set from route', () => {
+      routerSpy.navigate.calls.reset();
+      paramMapSubject.next(convertToParamMap({folderId: '42'}));
+
+      expect(component.currentFolderId).toBe(42);
+      expect(routerSpy.navigate).not.toHaveBeenCalledWith(['/gallery']);
+    });
+  });
+
+  describe('canManageFolder', () => {
+    const folderOwnedBy = (userId: number, workspaceId = 1): Folder =>
+      ({
+        id: 100,
+        workspaceId,
+        userId,
+        userEmail: 'owner@example.com',
+        name: 'F',
+      }) as Folder;
+
+    beforeEach(() => {
+      // beforeEach above already ran ngOnInit → workspaces loaded from stub.
+      component.isAdmin = false;
+      component.userId = 5;
+    });
+
+    it('allows admins on any folder', () => {
+      component.isAdmin = true;
+      expect(component.canManageFolder(folderOwnedBy(99))).toBeTrue();
+    });
+
+    it('allows the creator of the folder', () => {
+      expect(component.canManageFolder(folderOwnedBy(5))).toBeTrue();
+    });
+
+    it('denies other users on a public workspace', () => {
+      expect(component.canManageFolder(folderOwnedBy(99, 1))).toBeFalse();
+    });
+
+    it('allows the owner of a private workspace on any folder in it', () => {
+      component.userId = 7;
+      expect(component.canManageFolder(folderOwnedBy(99, 2))).toBeTrue();
+    });
+
+    it('denies a non-owner member on a private workspace', () => {
+      expect(component.canManageFolder(folderOwnedBy(99, 2))).toBeFalse();
+    });
+
+    it('denies the public workspace owner on folders they did not create', () => {
+      component.userId = 1; // owner of public workspace 1
+      expect(component.canManageFolder(folderOwnedBy(99, 1))).toBeFalse();
+    });
+
+    it('grants folder management parity to PRIVATE ADMIN members on folders created by others', () => {
+      expect(component.canManageFolder(folderOwnedBy(99, 3))).toBeTrue();
+    });
+
+    it('denies folder management and edit controls for PRIVATE VIEWER members', () => {
+      expect(component.canManageFolder(folderOwnedBy(5, 4))).toBeFalse();
+
+      activeWorkspaceIdSubject.next(4);
+      component.showAdvancedFilters = true;
+      component.selectedItems.add('media_item:1');
+      fixture.detectChanges();
+
+      expect(component.canEditActiveWorkspace).toBeFalse();
+      const host: HTMLElement = fixture.nativeElement;
+      expect(host.querySelector('#gallery-bulk-move-btn')).toBeNull();
+      expect(host.querySelector('#gallery-bulk-tag-btn')).toBeNull();
+      expect(host.querySelector('#gallery-bulk-delete-btn')).toBeNull();
+      expect(host.querySelector('#gallery-manage-tags-btn')).toBeNull();
+    });
+
+    it('denies when the current user id is unknown', () => {
+      component.userId = undefined;
+      expect(component.canManageFolder(folderOwnedBy(5))).toBeFalse();
+    });
+
+    it('surfaces the backend detail when deleting a folder is forbidden', () => {
+      const snackBar = TestBed.inject(MatSnackBar);
+      const dialogRef = {afterClosed: () => of(true)};
+      spyOn(component.dialog, 'open').and.returnValue(dialogRef as any);
+      folderService.deleteFolder.and.returnValue(
+        throwError(() => ({
+          status: 403,
+          error: {detail: 'This folder contains items owned by other users.'},
+        })),
+      );
+
+      component.openDeleteFolderDialog(folderOwnedBy(5));
+
+      expect(snackBar.open).toHaveBeenCalledWith(
+        'This folder contains items owned by other users.',
+        'Close',
+        jasmine.objectContaining({duration: 4000}),
+      );
+    });
+  });
+
+  describe('Selector folder location', () => {
+    const SUMMER_CRUMBS: FolderBreadcrumb[] = [
+      {id: 1, name: 'Marketing', parentId: null},
+      {id: 2, name: 'Summer', parentId: 1},
+    ];
+
+    function createSelectorGallery(
+      initialFolderId: number | null,
+    ): MediaGalleryComponent {
+      const selFixture = TestBed.createComponent(MediaGalleryComponent);
+      const selComp = selFixture.componentInstance;
+      selComp.isSelectorMode = true;
+      selComp.isSelectionMode = true;
+      selComp.initialFolderId = initialFolderId;
+      return selComp;
+    }
+
+    it('opens the initial folder in selector mode', () => {
+      folderService.getBreadcrumbs.and.returnValue(of(SUMMER_CRUMBS));
+      const selComp = createSelectorGallery(2);
+      const emitted: GalleryFolderLocation[] = [];
+      selComp.currentFolderChange.subscribe(location => emitted.push(location));
+
+      selComp.ngOnInit();
+
+      expect(selComp.currentFolderId).toBe(2);
+      expect(folderService.getFolders).toHaveBeenCalledWith(1, 2);
+      expect(emitted[emitted.length - 1]).toEqual({
+        folderId: 2,
+        breadcrumbs: SUMMER_CRUMBS,
+      });
+    });
+
+    it('ignores an invalid initial folder id', () => {
+      const selComp = createSelectorGallery(-4);
+      selComp.ngOnInit();
+      expect(selComp.currentFolderId).toBeNull();
+    });
+
+    it('ignores the initial folder id outside selector mode', () => {
+      const standalone = TestBed.createComponent(MediaGalleryComponent);
+      const standaloneComp = standalone.componentInstance;
+      standaloneComp.initialFolderId = 2;
+      standaloneComp.ngOnInit();
+      expect(standaloneComp.currentFolderId).toBeNull();
+    });
+
+    it('emits the root location when no folder is open', () => {
+      const selComp = createSelectorGallery(null);
+      const emitSpy = spyOn(selComp.currentFolderChange, 'emit');
+      selComp.ngOnInit();
+      expect(emitSpy).toHaveBeenCalledWith({folderId: null, breadcrumbs: []});
+    });
+
+    it('emits the location after navigating to a folder and a breadcrumb', () => {
+      const selComp = createSelectorGallery(null);
+      selComp.ngOnInit();
+      const emitSpy = spyOn(selComp.currentFolderChange, 'emit');
+
+      folderService.getBreadcrumbs.and.returnValue(of(SUMMER_CRUMBS));
+      selComp.navigateToFolder({id: 2, name: 'Summer'} as Folder);
+      expect(emitSpy).toHaveBeenCalledWith({
+        folderId: 2,
+        breadcrumbs: SUMMER_CRUMBS,
+      });
+
+      selComp.navigateToBreadcrumb(null);
+      expect(emitSpy).toHaveBeenCalledWith({folderId: null, breadcrumbs: []});
+    });
+
+    it('ignores breadcrumb responses for a folder that is no longer open', () => {
+      const selComp = createSelectorGallery(null);
+      selComp.ngOnInit();
+      const pending = new Subject<FolderBreadcrumb[]>();
+      folderService.getBreadcrumbs.and.returnValue(pending.asObservable());
+      const emitSpy = spyOn(selComp.currentFolderChange, 'emit');
+
+      selComp.navigateToFolder({id: 2, name: 'Summer'} as Folder);
+      folderService.getBreadcrumbs.and.returnValue(
+        of([{id: 4, name: 'Archive', parentId: null}]),
+      );
+      selComp.navigateToFolder({id: 4, name: 'Archive'} as Folder);
+      pending.next(SUMMER_CRUMBS);
+
+      expect(selComp.currentFolderId).toBe(4);
+      expect(selComp.breadcrumbs).toEqual([
+        {id: 4, name: 'Archive', parentId: null},
+      ]);
+      expect(emitSpy).not.toHaveBeenCalledWith({
+        folderId: 2,
+        breadcrumbs: SUMMER_CRUMBS,
+      });
+    });
+
+    it('ignores breadcrumb errors for a folder that is no longer open', () => {
+      spyOn(console, 'error');
+      const selComp = createSelectorGallery(null);
+      selComp.ngOnInit();
+      const pending = new Subject<FolderBreadcrumb[]>();
+      folderService.getBreadcrumbs.and.returnValue(pending.asObservable());
+
+      selComp.navigateToFolder({id: 2, name: 'Summer'} as Folder);
+      folderService.getBreadcrumbs.and.returnValue(of([]));
+      selComp.navigateToFolder({id: 4, name: 'Archive'} as Folder);
+      pending.error({status: 404});
+
+      expect(selComp.currentFolderId).toBe(4);
+    });
+
+    it('falls back to the root when the initial folder cannot be loaded', () => {
+      spyOn(console, 'error');
+      folderService.getBreadcrumbs.and.returnValue(
+        throwError(() => ({status: 404})),
+      );
+      const selComp = createSelectorGallery(77);
+      const emitSpy = spyOn(selComp.currentFolderChange, 'emit');
+
+      selComp.ngOnInit();
+
+      expect(selComp.currentFolderId).toBeNull();
+      expect(emitSpy).toHaveBeenCalledWith({folderId: null, breadcrumbs: []});
+      expect(routerSpy.navigate).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Startup search deduplication', () => {
+    it('triggers searchTerm only once during ngOnInit and ignores unchanged itemType', () => {
+      const freshFixture = TestBed.createComponent(MediaGalleryComponent);
+      const freshComp = freshFixture.componentInstance;
+      const searchSpy = spyOn(freshComp, 'searchTerm').and.callThrough();
+
+      freshComp.ngOnInit();
+      expect(searchSpy).toHaveBeenCalledTimes(1);
+
+      freshComp.itemType = '';
+      expect(searchSpy).toHaveBeenCalledTimes(1);
+
+      freshComp.itemType = 'media_item';
+      expect(searchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps isLoading true and defers searchTerm while activeWorkspaceId is null', () => {
+      activeWorkspaceIdSubject.next(null);
+      const loadingSubject = new BehaviorSubject<boolean>(false);
+      (
+        galleryService as unknown as {isLoading$: BehaviorSubject<boolean>}
+      ).isLoading$ = loadingSubject;
+
+      const freshFixture = TestBed.createComponent(MediaGalleryComponent);
+      const freshComp = freshFixture.componentInstance;
+      const searchSpy = spyOn(freshComp, 'searchTerm').and.callThrough();
+      const setFiltersSpy = spyOn(galleryService, 'setFilters');
+
+      freshComp.ngOnInit();
+      expect(freshComp.isLoading).toBeTrue();
+      expect(searchSpy).not.toHaveBeenCalled();
+      expect(setFiltersSpy).not.toHaveBeenCalled();
+
+      activeWorkspaceIdSubject.next(1);
+      expect(searchSpy).toHaveBeenCalledTimes(1);
+      expect(setFiltersSpy).toHaveBeenCalledTimes(1);
+
+      loadingSubject.next(true);
+      expect(freshComp.isLoading).toBeTrue();
+      loadingSubject.next(false);
+      expect(freshComp.isLoading).toBeFalse();
+    });
+
+    it('clears isLoading when getWorkspaces fails or returns empty while activeWorkspaceId is null', () => {
+      spyOn(console, 'error');
+      activeWorkspaceIdSubject.next(null);
+      const workspaceService = TestBed.inject(WorkspaceService);
+
+      spyOn(workspaceService, 'getWorkspaces').and.returnValue(
+        throwError(() => new Error('Workspaces failed')),
+      );
+      const errFixture = TestBed.createComponent(MediaGalleryComponent);
+      const errComp = errFixture.componentInstance;
+      errComp.ngOnInit();
+      expect(errComp.isLoading).toBeFalse();
+
+      (workspaceService.getWorkspaces as jasmine.Spy).and.returnValue(of([]));
+      const emptyFixture = TestBed.createComponent(MediaGalleryComponent);
+      const emptyComp = emptyFixture.componentInstance;
+      emptyComp.ngOnInit();
+      expect(emptyComp.isLoading).toBeFalse();
+    });
+
+    it('clears images and groups synchronously when searchTerm runs', () => {
+      const sampleItem = {
+        id: 1,
+        itemType: 'media_item' as const,
+        workspaceId: 1,
+        createdAt: new Date().toISOString(),
+        metadata: {},
+      };
+      component.images = [sampleItem];
+      component.groups = [{title: 'Today', items: [sampleItem]}];
+
+      component.searchTerm();
+      expect(component.images).toEqual([]);
+      expect(component.groups).toEqual([]);
+    });
+
+    it('fails closed when active workspace is unknown and blocks VIEWER drag-moves and tag deletion', () => {
+      activeWorkspaceIdSubject.next(999);
+      expect(component.canEditActiveWorkspace).toBeFalse();
+
+      activeWorkspaceIdSubject.next(4);
+      component.isAdmin = false;
+      component.availableTags = [
+        {id: 77, name: 'draft', color: '#ccc', workspaceId: 4, userId: 7},
+      ];
+      const tagsService = TestBed.inject(TagsService);
+      const deleteSpy = spyOn(tagsService, 'deleteTag').and.callThrough();
+
+      const dropEvent = {
+        preventDefault: jasmine.createSpy('preventDefault'),
+        dataTransfer: {
+          types: ['application/json'],
+          getData: () =>
+            JSON.stringify({
+              mediaItemIds: [11],
+              sourceAssetIds: [],
+              itemCount: 1,
+            }),
+        },
+      } as unknown as DragEvent;
+      component.onBreadcrumbDragOver(dropEvent, 5);
+      expect(dropEvent.preventDefault).not.toHaveBeenCalled();
+
+      component.onBreadcrumbDrop(dropEvent, 5);
+      component.onItemDroppedOnFolder(
+        {id: 5, name: 'F', workspaceId: 4} as Folder,
+        {mediaItemIds: [11], sourceAssetIds: [], itemCount: 1},
+      );
+      expect(folderService.moveItems).not.toHaveBeenCalled();
+
+      component.onTagDelete({label: 'draft', value: 'draft'});
+      expect(deleteSpy).not.toHaveBeenCalled();
+    });
+
+    it('gates Manage Tags button on canEditActiveWorkspace and per-tag deletable on creator or manager', () => {
+      component.isAdmin = false;
+      component.userId = 7;
+      component.showAdvancedFilters = true;
+      activeWorkspaceIdSubject.next(5);
+      component.availableTags = [
+        {id: 1, name: 'mine', color: '#aaa', workspaceId: 5, userId: 7},
+        {id: 2, name: 'theirs', color: '#bbb', workspaceId: 5, userId: 99},
+      ];
+      fixture.detectChanges();
+
+      const host: HTMLElement = fixture.nativeElement;
+      expect(host.querySelector('#gallery-manage-tags-btn')).not.toBeNull();
+      component.isSelectorMode = true;
+      fixture.detectChanges();
+      expect(host.querySelector('#gallery-manage-tags-btn')).toBeNull();
+      component.isSelectorMode = false;
+      fixture.detectChanges();
+      expect(
+        component.displayedTagOptions.map(o => [o.value, o.deletable]),
+      ).toEqual([
+        ['', false],
+        ['mine', true],
+        ['theirs', false],
+      ]);
+
+      activeWorkspaceIdSubject.next(3);
+      component.availableTags = [
+        {id: 1, name: 'mine', color: '#aaa', workspaceId: 3, userId: 7},
+        {id: 2, name: 'theirs', color: '#bbb', workspaceId: 3, userId: 99},
+      ];
+      fixture.detectChanges();
+      expect(
+        component.displayedTagOptions.map(o => [o.value, o.deletable]),
+      ).toEqual([
+        ['', false],
+        ['mine', true],
+        ['theirs', true],
+      ]);
+    });
+
+    it('shows error snackbar when deleting a tag fails', () => {
+      component.isAdmin = false;
+      component.userId = 7;
+      activeWorkspaceIdSubject.next(5);
+      component.availableTags = [
+        {id: 1, name: 'mine', color: '#aaa', workspaceId: 5, userId: 7},
+      ];
+      const dialogRef = {afterClosed: () => of(true)};
+      spyOn(component.dialog, 'open').and.returnValue(dialogRef as any);
+      const tagsService = TestBed.inject(TagsService);
+      spyOn(tagsService, 'deleteTag').and.returnValue(
+        throwError(() => ({
+          status: 403,
+          error: {detail: 'Only tag creator or workspace manager can delete.'},
+        })),
+      );
+      const snackBar = TestBed.inject(MatSnackBar);
+
+      component.onTagDelete({label: 'mine', value: 'mine'});
+
+      expect(snackBar.open).toHaveBeenCalledWith(
+        'Only tag creator or workspace manager can delete.',
+        'Close',
+        jasmine.objectContaining({duration: 4000}),
+      );
+    });
+
+    it('uses searchGalleryPage and loadMore pagination when workspaceIdOverride is set without mutating shared filters', () => {
+      const setFiltersSpy = spyOn(galleryService, 'setFilters');
+      const overrideSpy = (
+        galleryService as unknown as {searchGalleryPage: jasmine.Spy}
+      ).searchGalleryPage;
+      const item1 = {
+        id: 701,
+        itemType: 'media_item' as const,
+        workspaceId: 99,
+        createdAt: new Date().toISOString(),
+        metadata: {},
+      };
+      const item2 = {
+        id: 702,
+        itemType: 'media_item' as const,
+        workspaceId: 99,
+        createdAt: new Date().toISOString(),
+        metadata: {},
+      };
+
+      overrideSpy.and.returnValues(
+        of({
+          count: 2,
+          page: 1,
+          pageSize: 1,
+          totalPages: 2,
+          data: [item1],
+        }),
+        of({
+          count: 2,
+          page: 2,
+          pageSize: 1,
+          totalPages: 2,
+          data: [item2],
+        }),
+      );
+
+      const freshFixture = TestBed.createComponent(MediaGalleryComponent);
+      const overrideComp = freshFixture.componentInstance;
+      overrideComp.isSelectorMode = true;
+      overrideComp.workspaceIdOverride = 99;
+      overrideComp.ngOnInit();
+
+      expect(setFiltersSpy).not.toHaveBeenCalled();
+      expect(overrideSpy).toHaveBeenCalledTimes(1);
+      expect(overrideSpy.calls.argsFor(0)[0].offset).toBe(0);
+      expect(overrideSpy.calls.argsFor(0)[1]).toBe(99);
+      expect(overrideComp.images.map(i => i.id)).toEqual([701]);
+      expect(overrideComp.allImagesLoaded).toBeFalse();
+
+      overrideComp.loadMore();
+      expect(overrideSpy).toHaveBeenCalledTimes(2);
+      expect(overrideSpy.calls.argsFor(1)[0].offset).toBeGreaterThan(0);
+      expect(overrideSpy.calls.argsFor(1)[1]).toBe(99);
+      expect(overrideComp.images.map(i => i.id)).toEqual([701, 702]);
+      expect(overrideComp.allImagesLoaded).toBeTrue();
+    });
+
+    it('cancels in-flight override search on null transition, preserves external selectedKeys across reloads, and passes workspaceId to AssignTagsDialog', () => {
+      const lateOverride$ = new Subject<any>();
+      const overrideSpy = (
+        galleryService as unknown as {searchGalleryPage: jasmine.Spy}
+      ).searchGalleryPage;
+      overrideSpy.and.returnValue(lateOverride$.asObservable());
+
+      const freshFixture = TestBed.createComponent(MediaGalleryComponent);
+      const comp = freshFixture.componentInstance;
+      comp.isSelectorMode = true;
+      comp.workspaceIdOverride = 99;
+      comp.selectedKeys = new Set(['media_item:55']);
+      comp.ngOnInit();
+
+      expect(comp.selectedItems.has('media_item:55')).toBeTrue();
+
+      comp.workspaceIdOverride = null;
+      comp.ngOnChanges({
+        workspaceIdOverride: {
+          previousValue: 99,
+          currentValue: null,
+          firstChange: false,
+          isFirstChange: () => false,
+        },
+      });
+      lateOverride$.next({
+        count: 1,
+        page: 1,
+        pageSize: 40,
+        totalPages: 1,
+        data: [
+          {id: 888, itemType: 'media_item', workspaceId: 99, metadata: {}},
+        ],
+      });
+      expect(comp.images.some(i => i.id === 888)).toBeFalse();
+      expect(comp.selectedItems.has('media_item:55')).toBeTrue();
+
+      const dialog = TestBed.inject(MatDialog);
+      const openSpy = spyOn(dialog, 'open').and.returnValue({
+        afterClosed: () => of(undefined),
+      } as any);
+      comp.openBulkAssignTagsDialog();
+      expect(openSpy).toHaveBeenCalledWith(
+        jasmine.anything(),
+        jasmine.objectContaining({
+          data: jasmine.objectContaining({
+            workspaceId: activeWorkspaceIdSubject.value,
+          }),
+        }),
+      );
+    });
+
+    it('launches bulk promote and folder promote from personal workspace', () => {
+      activeWorkspaceIdSubject.next(10);
+      expect(component.isPersonalEffectiveWorkspace).toBeTrue();
+
+      const openDialogSpy = spyOn(component.dialog, 'open').and.returnValue({
+        afterClosed: () =>
+          of({
+            response: {
+              promotedCount: 2,
+              createdCount: 2,
+              updatedCount: 0,
+              promotedItems: [],
+            },
+            targetWorkspaceName: 'Private',
+          }),
+      } as never);
+      component.selectedItems = new Set(['media_item:5', 'source_asset:9']);
+      component.isSelectionMode = true;
+      let clearedCount = 0;
+      const clearedSub = component.selectionCleared.subscribe(
+        () => clearedCount++,
+      );
+
+      component.openBulkPromoteDialog();
+
+      expect(openDialogSpy).toHaveBeenCalledWith(
+        jasmine.any(Function),
+        jasmine.objectContaining({
+          data: jasmine.objectContaining({
+            sourceWorkspaceId: 10,
+            items: [
+              {id: 5, type: 'media_item'},
+              {id: 9, type: 'source_asset'},
+            ],
+          }),
+        }),
+      );
+      expect(component.selectedItems.size).toBe(0);
+      expect(component.isSelectionMode).toBeFalse();
+      expect(clearedCount).toBe(1);
+      clearedSub.unsubscribe();
+
+      openDialogSpy.calls.reset();
+      component.openPromoteFolderDialog({
+        id: 77,
+        name: 'Finals',
+        workspaceId: 10,
+      } as Folder);
+      expect(openDialogSpy).toHaveBeenCalledWith(
+        jasmine.any(Function),
+        jasmine.objectContaining({
+          data: jasmine.objectContaining({
+            sourceWorkspaceId: 10,
+            items: [{id: 77, type: 'folder'}],
+          }),
+        }),
+      );
+    });
+
+    it('hides bulk and folder promote controls when isSelectorMode is true', () => {
+      activeWorkspaceIdSubject.next(10);
+      component.isLoading = false;
+      component.folders = [
+        {
+          id: 77,
+          name: 'Finals',
+          workspaceId: 10,
+        } as Folder,
+      ];
+      component.selectedItems = new Set(['media_item:5']);
+
+      component.isSelectorMode = false;
+      fixture.detectChanges();
+      const root = fixture.nativeElement as HTMLElement;
+      expect(root.querySelector('#gallery-bulk-promote-btn')).not.toBeNull();
+      expect(
+        fixture.debugElement.query(By.css('app-folder-card')).properties[
+          'canPromote'
+        ],
+      ).toBeTrue();
+
+      component.isSelectorMode = true;
+      fixture.detectChanges();
+      expect(root.querySelector('#gallery-bulk-promote-btn')).toBeNull();
+      expect(
+        fixture.debugElement.query(By.css('app-folder-card')).properties[
+          'canPromote'
+        ],
+      ).toBeFalse();
+
+      const openDialogSpy = spyOn(component.dialog, 'open');
+      component.openBulkPromoteDialog();
+      expect(openDialogSpy).not.toHaveBeenCalled();
+    });
+
+    it('renders empty shared workspace CTAs by role and locks Promote picker', async () => {
+      component.isAdmin = false;
+      component.isLoading = false;
+      component.allImagesLoaded = true;
+      component.images = [];
+      component.folders = [];
+      component.isSelectorMode = false;
+      component.currentFolderId = null;
+
+      activeWorkspaceIdSubject.next(3);
+      fixture.detectChanges();
+
+      const root = fixture.nativeElement as HTMLElement;
+      expect(
+        root.querySelector('#shared-workspace-empty-state'),
+      ).not.toBeNull();
+      expect(root.querySelector('#empty-upload-team-btn')).not.toBeNull();
+      expect(root.querySelector('#empty-promote-personal-btn')).not.toBeNull();
+
+      const openDialogSpy = spyOn(component.dialog, 'open').and.returnValue({
+        afterClosed: () => of(undefined),
+      } as never);
+      component.promoteFromPersonalWorkspace();
+      for (let i = 0; i < 40 && !openDialogSpy.calls.any(); i++) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      expect(openDialogSpy).toHaveBeenCalledWith(
+        jasmine.anything(),
+        jasmine.objectContaining({
+          data: jasmine.objectContaining({
+            defaultSourceMode: 'personal',
+            lockToPersonalWorkspace: true,
+          }),
+        }),
+      );
+
+      activeWorkspaceIdSubject.next(4);
+      fixture.detectChanges();
+      expect(
+        root.querySelector('#shared-workspace-empty-state'),
+      ).not.toBeNull();
+      expect(root.querySelector('#empty-upload-team-btn')).toBeNull();
+      expect(root.querySelector('#empty-promote-personal-btn')).toBeNull();
+    });
+
+    it('exposes Nano Banana 3 in modelOptions, filters by NB3, and normalizes mixed-case/padded NB3 filter state', () => {
+      component.mediaTypeFilter = '';
+      expect(
+        component.modelOptions.some(
+          o =>
+            o.value === NANO_BANANA_3_MODEL_ID && o.label === 'Nano Banana 3',
+        ),
+      ).toBeTrue();
+
+      component.onMediaTypeChange('image/*');
+      expect(
+        component.modelOptions.some(o => o.value === NANO_BANANA_3_MODEL_ID),
+      ).toBeTrue();
+
+      const galleryService = TestBed.inject(GalleryService);
+      const setFiltersSpy = spyOn(galleryService, 'setFilters');
+      component.generationModelFilter = NANO_BANANA_3_MODEL_ID;
+      component.searchTerm();
+      expect(setFiltersSpy).toHaveBeenCalledWith(
+        jasmine.objectContaining({model: NANO_BANANA_3_MODEL_ID}),
+      );
+
+      component.onMediaTypeChange('video/*');
+      expect(
+        component.modelOptions.some(o => o.value === NANO_BANANA_3_MODEL_ID),
+      ).toBeFalse();
+      expect(component.generationModelFilter).toBe('');
+
+      (galleryService as unknown as {filtersState: unknown}).filtersState = {
+        query: '',
+        startDate: null,
+        endDate: null,
+        mimeType: 'image/*',
+        model: '  GEMINI-NANO-BANANA-3  ',
+        itemType: '',
+        tags: [],
+        onlyMyMedia: false,
+      };
+      component.ngOnInit();
+      expect(component.generationModelFilter).toBe(NANO_BANANA_3_MODEL_ID);
     });
   });
 });

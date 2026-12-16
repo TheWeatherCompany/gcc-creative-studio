@@ -14,49 +14,106 @@
 
 import asyncio
 import datetime
-import json
+import inspect
 import logging
+import math
+from collections.abc import Mapping
+from typing import Any
 import uuid
 
-import google.auth
-import yaml
-from fastapi import Depends
-from google.api_core.exceptions import NotFound
-from google.auth.transport.requests import AuthorizedSession
+from fastapi import Depends, HTTPException
+from google.api_core.exceptions import InvalidArgument, NotFound
 from google.cloud import workflows_v1
 from google.cloud.workflows import executions_v1
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from src.common.dto.pagination_response_dto import PaginationResponseDto
+from src.common.secret_redaction import install_secret_redaction
 from src.config.config_service import config_service
+from src.folders.repository.folder_repository import FolderRepository
 from src.images.imagen_service import ImagenService
 from src.source_assets.source_asset_service import SourceAssetService
 from src.users.user_model import UserModel
+from src.workspaces.generation_workspace import resolve_generation_context
 from src.workflows.dto.batch_execution_dto import (
     BatchExecutionRequestDto,
     BatchExecutionResponseDto,
     BatchItemResultDto,
 )
+from src.workflows.dto.workflow_run_dto import (
+    WorkflowRunDetailDto,
+    WorkflowRunSummaryDto,
+)
 from src.workflows.dto.workflow_search_dto import WorkflowSearchDto
+from src.workflows.queue.run_state_service import (
+    DispatchHook,
+    RunStateService,
+    get_dispatch_hook,
+)
 from src.workflows.repository.workflow_repository import WorkflowRepository
 from src.workflows.repository.workflow_run_repository import (
     WorkflowRunRepository,
 )
+from src.workflows.repository.workflow_template_repository import (
+    WorkflowTemplateRepository,
+)
+from src.workflows.schema.folder_parameters import folder_arg_names
 from src.workflows.schema.workflow_model import (
-    NodeTypes,
-    StepOutputReference,
+    WorkflowBase,
     WorkflowCreateDto,
     WorkflowModel,
-)
-from src.workflows.schema.workflow_run_model import (
-    WorkflowRunModel,
     WorkflowRunStatusEnum,
 )
+from src.workflows.schema.workflow_run_model import (
+    QueueReasonEnum,
+    StepState,
+    WorkflowRunModel,
+)
+from src.workflows.schema.workflow_template_model import (
+    WorkflowTemplateCreateDto,
+    WorkflowTemplateModel,
+)
+from src.workflows.run_step_entries import build_step_entries
+from src.workflows.workflow_utils import interpolate_prompt_variables
+from src.workflows.workflow_yaml_builder import (
+    RESERVED_ARGS,
+    build_workflow_yaml,
+    compute_definition_hash,
+    initial_step_states,
+    missing_required_args,
+)
+from src.workspaces.workspace_auth_guard import WorkspaceAuth
 
-logger = logging.getLogger(__name__)
+logger = install_secret_redaction(logging.getLogger(__name__))
 PROJECT_ID = config_service.PROJECT_ID
 LOCATION = config_service.WORKFLOWS_LOCATION
 BACKEND_EXECUTOR_URL = config_service.WORKFLOWS_EXECUTOR_URL
+BATCH_FOLDER_NOT_FOUND_ERROR = "Folder not found for '{name}'."
+BATCH_FOLDER_WORKSPACE_ERROR = "Workspace not found or not accessible."
+
+
+def _folder_arg_names(workflow_model: WorkflowModel | None) -> frozenset[str]:
+    """Execution argument names of the workflow's Folder parameters."""
+    if workflow_model is None:
+        return frozenset()
+    return folder_arg_names(workflow_model.steps)
+
+
+def _batch_workspace_id(raw_workspace_id: Any) -> int | None:
+    """Positive int workspace id from a batch row value (int or digits)."""
+    if isinstance(raw_workspace_id, bool):
+        return None
+    if isinstance(raw_workspace_id, int):
+        workspace_id = raw_workspace_id
+    elif isinstance(raw_workspace_id, str) and raw_workspace_id.isdigit():
+        workspace_id = int(raw_workspace_id)
+    else:
+        return None
+    return workspace_id if workspace_id > 0 else None
+
+
+class WorkflowConflictError(Exception):
+    """Raised (HTTP 409) when editing or deleting a workflow with active runs."""
 
 
 class WorkflowService:
@@ -67,99 +124,58 @@ class WorkflowService:
         workflow_repository: WorkflowRepository = Depends(),
         workflow_run_repository: WorkflowRunRepository = Depends(),
         source_asset_service: SourceAssetService = Depends(),
+        workflow_template_repository: WorkflowTemplateRepository = Depends(),
+        folder_repository: FolderRepository = Depends(),
+        workspace_auth: WorkspaceAuth = Depends(),
     ):
         self.imagen_service = ImagenService()
         self.workflow_repository = workflow_repository
         self.workflow_run_repository = workflow_run_repository
         self.source_asset_service = source_asset_service
+        self.workflow_template_repository = workflow_template_repository
+        self.folder_repository = folder_repository
+        self.workspace_auth = workspace_auth
+        self.run_state_service = RunStateService(
+            repository=workflow_run_repository,
+        )
+        self._dispatch_hook: DispatchHook | None = None
 
     def _generate_workflow_yaml(
         self,
         workflow: WorkflowModel,
-    ):
-        """This function contains the business logic for generating the workflow."""
-        user_id = workflow.user_id
-        logger.info("Received workflow generation request for user %s", user_id)
-        # A very basic transformation to a GCP-like workflow structure
-        step_outputs = {}
-        gcp_steps = []
-        # We init with this default param that is going to propagate user auth header
-        workflow_params = ["user_auth_header"]
-        user_input_step_id = None
+    ) -> str:
+        """Generates the GCP Workflows YAML of ``workflow``."""
+        logger.info(
+            "Received workflow generation request for user %s",
+            workflow.user_id,
+        )
+        return build_workflow_yaml(
+            workflow.steps,
+            executor_url=config_service.WORKFLOWS_EXECUTOR_URL,
+            step_timeout_seconds=(
+                config_service.WORKFLOW_STEP_HTTP_TIMEOUT_SECONDS
+            ),
+        )
 
-        for step in workflow.steps:
-            if step.type.value == NodeTypes.USER_INPUT:
-                print("USER INPUT FOUND")
-                # This is a user input step, so we should treat it as a workflow parameter
-                user_input_step_id = step.step_id
-                for output_name, output_value in step.outputs.items():
-                    workflow_params.append(output_name)
-                continue
-
-            step_type = step.type.value.lower()
-            step_name = step.step_id
-            config = step.settings if step.settings else {}
-            config = (
-                config.model_dump() if isinstance(config, BaseModel) else config
-            )
-
-            # Resolve inputs
-            resolved_inputs = {}
-
-            def resolve_value(value):
-                # If it's a StepOutputReference (dict with step and output)
-                if (
-                    isinstance(value, dict)
-                    and "step" in value
-                    and "output" in value
-                ):
-                    ref_step_id = value["step"]
-                    ref_output_name = value["output"]
-
-                    if ref_step_id == user_input_step_id:
-                        return f"${{args.{ref_output_name}}}"
-                    return f"${{{ref_step_id}_result.body.{ref_output_name}}}"
-                # If it's a list, resolve each item
-                if isinstance(value, list):
-                    return [resolve_value(item) for item in value]
-                # Otherwise, return as is
-                return value
-
-            for input_name, input_value in step.inputs.model_dump().items():
-                resolved_inputs[input_name] = resolve_value(input_value)
-
-            body = {
-                "workspace_id": "${args.workspace_id}",  # Dynamically injected from workspaceId passed at execution
-                "inputs": resolved_inputs,
-                "config": config,
-            }
-
-            gcp_step = {
-                step_name: {
-                    "call": "http.post",
-                    "args": {
-                        "url": f"{BACKEND_EXECUTOR_URL}/{step_type}",
-                        "headers": {
-                            "Authorization": "${args.user_auth_header}"
-                        },
-                        "body": body,
-                    },
-                    "result": f"{step_name}_result",
-                },
-            }
-            gcp_steps.append(gcp_step)
-
-            # Store mock outputs for subsequent steps
-            step_outputs[step_name] = {
-                output_name: f"{step_name}_result.{output_name}"
-                for output_name in step.outputs
-            }
-
-        gcp_workflow = {"main": {"params": ["args"], "steps": gcp_steps}}
-
-        yaml_output = yaml.dump(gcp_workflow, indent=2)
-
-        return yaml_output
+    def validate_workflow(
+        self,
+        workflow_dto: WorkflowBase,
+        user: UserModel,
+    ) -> dict[str, Any]:
+        """Validates workflow definition and steps structure without persisting to database or GCP."""
+        transient_workflow = WorkflowModel(
+            id="validation-temp",
+            user_id=user.id,
+            name=workflow_dto.name,
+            description=workflow_dto.description,
+            steps=workflow_dto.steps,
+        )
+        try:
+            self._generate_workflow_yaml(transient_workflow)
+        except Exception as e:
+            logger.error("Workflow validation failed: %s", e)
+            raise ValueError(f"Invalid workflow structure: {str(e)}")
+        return {"valid": True, "message": "Workflow structure is valid."}
 
     def _create_gcp_workflow(self, source_contents: str, workflow_id: str):
         client = workflows_v1.WorkflowsClient()
@@ -181,9 +197,12 @@ class WorkflowService:
             workflow_id=workflow_id,
         )
 
-        operation = client.create_workflow(request=request)
-        response = operation.result()
-        return response
+        try:
+            operation = client.create_workflow(request=request)
+            response = operation.result()
+            return response
+        except InvalidArgument as e:
+            raise ValueError(str(e))
 
     def _update_gcp_workflow(self, source_contents: str, workflow_id: str):
         client = workflows_v1.WorkflowsClient()
@@ -205,9 +224,93 @@ class WorkflowService:
             workflow=workflow,
         )
 
-        operation = client.update_workflow(request=request)
-        response = operation.result()
-        return response
+        try:
+            operation = client.update_workflow(request=request)
+            response = operation.result()
+            return response
+        except InvalidArgument as e:
+            raise ValueError(str(e))
+
+    def _get_gcp_workflow(
+        self, workflow_id: str
+    ) -> workflows_v1.Workflow | None:
+        """Fetches the deployed Cloud Workflow, or None if it does not exist."""
+        client = workflows_v1.WorkflowsClient()
+        name = client.workflow_path(PROJECT_ID, LOCATION, workflow_id)
+        try:
+            return client.get_workflow(name=name)
+        except NotFound:
+            return None
+
+    async def _ensure_gcp_workflow_is_current(
+        self, workflow_model: WorkflowModel
+    ) -> None:
+        """Self-heals the deployed Cloud Workflow before it is executed.
+
+        The executor URL (WORKFLOWS_EXECUTOR_URL) and the runtime service
+        account (BACKEND_SERVICE_ACCOUNT_EMAIL) are compiled into the Cloud
+        Workflows ``source_contents`` when a workflow is saved. After a
+        migration or a redeploy that changes either of them, workflows saved
+        earlier keep calling the old backend host and fail with HTTP 404.
+
+        Regenerating the definition from the current config and comparing it
+        with what is deployed makes execution idempotent: a stale workflow is
+        updated in place once, an up-to-date one costs a single cheap
+        ``get_workflow`` call, and a missing one is re-created.
+
+        This is best-effort on purpose: any error is logged and execution
+        proceeds, so a transient Workflows API issue never blocks a run that
+        would otherwise have succeeded.
+        """
+        workflow_id = workflow_model.id
+        try:
+            expected_yaml = self._generate_workflow_yaml(workflow_model)
+            expected_sa = config_service.BACKEND_SERVICE_ACCOUNT_EMAIL
+
+            deployed = await asyncio.to_thread(
+                self._get_gcp_workflow, workflow_id
+            )
+            if deployed is None:
+                logger.warning(
+                    "Cloud Workflow %s is missing in %s/%s. Re-creating it.",
+                    workflow_id,
+                    PROJECT_ID,
+                    LOCATION,
+                )
+                await asyncio.to_thread(
+                    self._create_gcp_workflow, expected_yaml, workflow_id
+                )
+                return
+
+            yaml_is_stale = deployed.source_contents != expected_yaml
+            # The API returns the SA as projects/<p>/serviceAccounts/<email>.
+            deployed_sa = deployed.service_account or ""
+            sa_is_stale = bool(expected_sa) and not (
+                deployed_sa == expected_sa
+                or deployed_sa.endswith(f"/{expected_sa}")
+            )
+
+            if not yaml_is_stale and not sa_is_stale:
+                return
+
+            logger.info(
+                "Cloud Workflow %s is stale (yaml_changed=%s, sa_changed=%s). "
+                "Re-deploying it with executor URL %s.",
+                workflow_id,
+                yaml_is_stale,
+                sa_is_stale,
+                BACKEND_EXECUTOR_URL,
+            )
+            await asyncio.to_thread(
+                self._update_gcp_workflow, expected_yaml, workflow_id
+            )
+            logger.info("Cloud Workflow %s re-deployed.", workflow_id)
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            logger.exception(
+                "Could not verify/heal Cloud Workflow %s before execution: %s",
+                workflow_id,
+                e,
+            )
 
     def _delete_gcp_workflow(self, workflow_id: str):
         client = workflows_v1.WorkflowsClient()
@@ -300,13 +403,28 @@ class WorkflowService:
     ) -> PaginationResponseDto[WorkflowModel]:
         return await self.workflow_repository.query(user_id, search_dto)
 
+    async def _ensure_no_active_runs(self, workflow_id: str) -> None:
+        """Raises :class:`WorkflowConflictError` if ``workflow_id`` has active runs."""
+        active_count = (
+            await self.workflow_run_repository.count_active_by_workflow(
+                workflow_id
+            )
+        )
+        if active_count > 0:
+            raise WorkflowConflictError(
+                "Cannot modify or delete workflow while runs are queued or "
+                "running. Please wait for active runs to finish or cancel "
+                "them first."
+            )
+
     async def update_workflow(
         self,
         workflow_id: str,
         workflow_dto: WorkflowCreateDto,
         user: UserModel,
     ) -> WorkflowModel | None:
-        """Validates and updates a workflow."""
+        """Validates and updates a workflow, rejecting edits while runs are active (Q1)."""
+        await self._ensure_no_active_runs(workflow_id)
         try:
             # Create the full model from the DTO, preserving the existing ID and user.
             updated_model = WorkflowModel(
@@ -331,100 +449,106 @@ class WorkflowService:
             raise ValueError(str(e))
 
     async def delete_by_id(self, workflow_id: str) -> bool:
-        """Deletes a workflow from the system."""
+        """Deletes a workflow from the system, rejecting deletion while runs are active."""
+        await self._ensure_no_active_runs(workflow_id)
         # The GCP workflow ID matches the DB ID
         self._delete_gcp_workflow(workflow_id)
         response = await self.workflow_repository.delete(workflow_id)
         return response
 
-    async def execute_workflow(
+    async def submit_run(
         self,
         workflow_id: str,
-        args: dict,
+        args: dict[str, Any] | None,
         user: UserModel,
-    ) -> str:
-        """Executes a workflow with snapshotting."""
-        # 1. Fetch current workflow state (Snapshot source)
+        *,
+        trigger_dispatch: bool = True,
+        ensure_current: bool = True,
+    ) -> WorkflowRunModel:
+        """Inserts a ``QUEUED`` workflow run and optionally triggers the dispatcher.
+
+        Never persists ``user_auth_header`` in ``input_args``. Raises on DB
+        errors.
+
+        ``ensure_current`` re-syncs the deployed Cloud Workflow with the current
+        executor URL / service account before running. Batch callers set it to
+        False and heal once up-front to avoid concurrent updates on the same
+        Cloud Workflow.
+        """
         workflow_model = await self.get_by_id(workflow_id)
         if not workflow_model:
             raise ValueError(f"Workflow {workflow_id} not found")
 
-        # 2. Trigger GCP Execution
-        # Initialize API clients.
-        execution_client = executions_v1.ExecutionsAsyncClient()
+        if ensure_current:
+            await self._ensure_gcp_workflow_is_current(workflow_model)
 
-        # Construct the fully qualified location path.
-        # We use the static method from WorkflowsClient to avoid partial initialization of a sync client
-        parent = workflows_v1.WorkflowsClient.workflow_path(
-            config_service.PROJECT_ID,
-            config_service.WORKFLOWS_LOCATION,
-            workflow_id,
-        )
-
-        execution = executions_v1.Execution(argument=json.dumps(args))
-
-        # Execute the workflow.
-        response = await execution_client.create_execution(
-            parent=parent,
-            execution=execution,
-        )
-
-        execution_id = response.name.split("/")[-1]
-
-        # 3. Save Snapshot
-        workspace_id = args.get("workspace_id")
-        # Ensure workspace_id is int if present
-        if workspace_id:
+        raw_args = dict(args or {})
+        cleaned_args = {
+            k: v
+            for k, v in raw_args.items()
+            if k not in RESERVED_ARGS and k != "user_token"
+        }
+        workspace_id = cleaned_args.get("workspace_id")
+        if workspace_id is not None:
             try:
                 workspace_id = int(workspace_id)
-            except:
+                cleaned_args["workspace_id"] = workspace_id
+            except (TypeError, ValueError):
                 workspace_id = None
 
-        await self._create_execution_snapshot(
-            execution_id,
-            workflow_id,
-            workflow_model,
-            user.id,
-            workspace_id,
+        snapshot_data = workflow_model.model_dump(
+            mode="json",
+            exclude={"created_at", "updated_at"},
         )
+        def_hash = compute_definition_hash(workflow_model.steps)
+        step_states = {
+            step_id: StepState.model_validate(state_dict)
+            for step_id, state_dict in initial_step_states(
+                workflow_model.steps
+            ).items()
+        }
 
-        return execution_id
+        now = datetime.datetime.now(datetime.UTC)
+        run_id = str(uuid.uuid4())
+        workflow_run = WorkflowRunModel(
+            id=run_id,
+            workflow_id=workflow_id,
+            user_id=user.id,
+            workspace_id=workspace_id,
+            status=WorkflowRunStatusEnum.QUEUED,
+            queue_reason=QueueReasonEnum.WAITING_FOR_SLOT,
+            started_at=now,
+            queued_at=now,
+            workflow_snapshot=snapshot_data,
+            input_args=cleaned_args,
+            definition_hash=def_hash,
+            step_states=step_states,
+            attempt_count=0,
+        )
+        created_run = await self.workflow_run_repository.create(workflow_run)
+        if not isinstance(created_run, WorkflowRunModel):
+            created_run = workflow_run
 
-    async def _create_execution_snapshot(
+        if trigger_dispatch:
+            await self._trigger_dispatch("submit", user.id)
+            refreshed = await self.workflow_run_repository.get_by_id(run_id)
+            if isinstance(refreshed, WorkflowRunModel):
+                return refreshed
+        return created_run
+
+    async def execute_workflow(
         self,
-        execution_id: str,
         workflow_id: str,
-        snapshot: WorkflowModel,
-        user_id: int,
-        workspace_id: int | None = None,
-    ):
-        """Creates a DB record for the execution with a snapshot of the workflow."""
-        try:
-            # workflow_snapshot field is JSON type.
-            # Use mode='json' to ensure all types (Enums, etc.) are serialized to primitives
-            # We must pass a DICT to the Pydantic model now that the field is Dict[str, Any]
-            # We MUST include 'id' and 'user_id' so that WorkflowModel.model_validate works during rehydration.
-            # We still exclude created_at/updated_at to save space/noise, as they will be re-generated (or nullable) upon validation if defaults exist.
-            snapshot_data = snapshot.model_dump(
-                mode="json",
-                exclude={"created_at", "updated_at"},
-            )
-
-            workflow_run = WorkflowRunModel(
-                id=execution_id,
-                workflow_id=workflow_id,
-                user_id=user_id,
-                workspace_id=workspace_id,
-                status=WorkflowRunStatusEnum.RUNNING,
-                started_at=datetime.datetime.now(datetime.UTC),
-                workflow_snapshot=snapshot_data,
-            )
-            await self.workflow_run_repository.create(workflow_run)
-            logger.info("Created snapshot for execution %s", execution_id)
-        except Exception as e:
-            logger.exception(
-                f"Failed to create execution snapshot for {execution_id}: {e}",
-            )
+        args: dict[str, Any],
+        user: UserModel,
+    ) -> WorkflowRunModel:
+        """Submits a workflow run to the queue and triggers inline dispatch."""
+        return await self.submit_run(
+            workflow_id=workflow_id,
+            args=args,
+            user=user,
+            trigger_dispatch=True,
+        )
 
     async def batch_execute_workflow(
         self,
@@ -432,18 +556,42 @@ class WorkflowService:
         batch_dto: BatchExecutionRequestDto,
         user: UserModel,
     ) -> BatchExecutionResponseDto:
-        """Executes a workflow for each item in the batch request.
-        Handles GCS URI ingestion for image arguments.
-        """
-        results: list[BatchItemResultDto] = []
+        """Queues a workflow run for each item in the batch request and triggers dispatch once."""
+        if not batch_dto.items:
+            return BatchExecutionResponseDto(results=[])
+
+        # Rows run concurrently, so sync the deployed Cloud Workflow exactly
+        # once here instead of racing N updates from execute_workflow.
+        workflow_model = await self.get_by_id(workflow_id)
+        if workflow_model:
+            await self._ensure_gcp_workflow_is_current(workflow_model)
+        batch_folder_arg_names = _folder_arg_names(workflow_model)
+        authorized_workspace_ids: set[int] = set()
 
         async def process_row(item) -> BatchItemResultDto:
             try:
-                # 1. Process Arguments (Ingest GCS URIs)
-                processed_args = {}
+                processed_args: dict[str, Any] = {}
+                if workflow_model is not None:
+                    missing = missing_required_args(
+                        workflow_model.steps, item.args
+                    )
+                    if missing:
+                        raise ValueError(
+                            "Missing required workflow inputs: "
+                            + ", ".join(missing)
+                        )
                 workspace_id = item.args.get("workspace_id")
+                folder_args = await self._resolve_batch_folder_args(
+                    item.args,
+                    batch_folder_arg_names,
+                    user,
+                    authorized_workspace_ids,
+                )
 
                 for key, value in item.args.items():
+                    if key in folder_args:
+                        processed_args[key] = folder_args[key]
+                        continue
                     is_gcs_string = isinstance(value, str) and value.startswith(
                         "gs://"
                     )
@@ -462,18 +610,23 @@ class WorkflowService:
                                 )
 
                             w_id = int(workspace_id)
+                            gen_ctx = await resolve_generation_context(
+                                self.workflow_run_repository.db,
+                                w_id,
+                                user,
+                                resolve_folder=False,
+                            )
+                            ingest_ws_id = gen_ctx.output_workspace_id
                             uris = [value] if is_gcs_string else value
 
-                            assets = await asyncio.gather(
-                                *[
-                                    self.source_asset_service.create_from_gcs_uri(
-                                        user=user,
-                                        workspace_id=w_id,
-                                        gcs_uri=uri,
-                                    )
-                                    for uri in uris
-                                ],
-                            )
+                            assets = [
+                                await self.source_asset_service.create_from_gcs_uri(
+                                    user=user,
+                                    workspace_id=ingest_ws_id,
+                                    gcs_uri=uri,
+                                )
+                                for uri in uris
+                            ]
 
                             ingested_results = [
                                 {"sourceAssetId": asset.id, "previewUrl": uri}
@@ -487,336 +640,421 @@ class WorkflowService:
                             )
 
                         except Exception as e:
+                            await self._rollback_if_needed()
                             logger.exception(
-                                f"Failed to ingest GCS URI in '{key}': {e!s} from row {item.row_index}",
+                                "Failed to ingest GCS URI in '%s': %s from row %s",
+                                key,
+                                e,
+                                item.row_index,
                             )
                             return BatchItemResultDto(
                                 row_index=item.row_index,
                                 status="FAILED",
+                                run_status="FAILED",
                                 error=f"Invalid GCS URI in '{key}': {e!s}",
                             )
                     else:
                         processed_args[key] = value
 
-                # 2. Execute Workflow
-                execution_id = await self.execute_workflow(
+                run = await self.submit_run(
                     workflow_id=workflow_id,
                     args=processed_args,
                     user=user,
+                    trigger_dispatch=False,
+                    ensure_current=False,
                 )
-
                 return BatchItemResultDto(
                     row_index=item.row_index,
-                    execution_id=execution_id,
+                    run_id=run.id,
+                    execution_id=run.id,
                     status="SUCCESS",
+                    run_status=WorkflowRunStatusEnum(run.status).value,
+                    queue_reason=(
+                        QueueReasonEnum(run.queue_reason).value
+                        if run.queue_reason is not None
+                        else None
+                    ),
                 )
-
-            except Exception as e:
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                await self._rollback_if_needed()
                 return BatchItemResultDto(
                     row_index=item.row_index,
                     status="FAILED",
+                    run_status="FAILED",
                     error=str(e),
                 )
 
-        tasks = [process_row(item) for item in batch_dto.items]
-        results = await asyncio.gather(*tasks)
+        results = [await process_row(item) for item in batch_dto.items]
+
+        if any(r.status == "SUCCESS" for r in results):
+            await self._trigger_dispatch("batch_submit", user.id)
+            for item_res in results:
+                if item_res.status == "SUCCESS" and item_res.run_id:
+                    refreshed = await self.workflow_run_repository.get_by_id(
+                        item_res.run_id
+                    )
+                    if isinstance(refreshed, WorkflowRunModel):
+                        item_res.run_status = WorkflowRunStatusEnum(
+                            refreshed.status
+                        ).value
+                        item_res.queue_reason = (
+                            QueueReasonEnum(refreshed.queue_reason).value
+                            if refreshed.queue_reason is not None
+                            else None
+                        )
 
         return BatchExecutionResponseDto(results=results)
 
-    async def get_execution_details(
+    async def _resolve_batch_folder_args(
+        self,
+        row_args: Mapping[str, Any],
+        folder_arg_names: frozenset[str],
+        user: UserModel,
+        authorized_workspace_ids: set[int],
+    ) -> dict[str, int]:
+        """Folder ids of the row's folder args, after the workspace check.
+
+        Raises ValueError with a generic message when the workspace is not
+        accessible or a folder value does not match an active folder.
+        """
+        present_names = sorted(
+            name for name in folder_arg_names if name in row_args
+        )
+        if not present_names:
+            return {}
+        workspace_id = await self._authorized_batch_workspace(
+            row_args.get("workspace_id"), user, authorized_workspace_ids
+        )
+        resolved: dict[str, int] = {}
+        for name in present_names:
+            folder_id = await self._batch_folder_id(
+                row_args[name], workspace_id
+            )
+            if folder_id is None:
+                raise ValueError(BATCH_FOLDER_NOT_FOUND_ERROR.format(name=name))
+            resolved[name] = folder_id
+        return resolved
+
+    async def _authorized_batch_workspace(
+        self,
+        raw_workspace_id: Any,
+        user: UserModel,
+        authorized_workspace_ids: set[int],
+    ) -> int:
+        """Int id of the row's workspace once the user may access it."""
+        workspace_id = _batch_workspace_id(raw_workspace_id)
+        if workspace_id is None:
+            raise ValueError(BATCH_FOLDER_WORKSPACE_ERROR)
+        if workspace_id in authorized_workspace_ids:
+            return workspace_id
+        try:
+            await self.workspace_auth.authorize(workspace_id, user)
+        except HTTPException as e:
+            logger.warning(
+                "Batch workspace %s rejected for user %s: %s",
+                workspace_id,
+                user.id,
+                e.detail,
+            )
+            raise ValueError(BATCH_FOLDER_WORKSPACE_ERROR) from e
+        authorized_workspace_ids.add(workspace_id)
+        return workspace_id
+
+    async def _batch_folder_id(
+        self, value: Any, workspace_id: int
+    ) -> int | None:
+        """Folder id of one batch value, or None when nothing matches."""
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            if value <= 0:
+                return None
+            folder = await self.folder_repository.get_folder_by_id(value)
+            if folder is None or folder.workspace_id != workspace_id:
+                return None
+            return folder.id
+        if isinstance(value, str):
+            return await self.folder_repository.resolve_folder_path(
+                workspace_id, value
+            )
+        return None
+
+    @staticmethod
+    def _interpolate_prompt_variables(
+        prompt: str,
+        step_inputs: dict[str, Any],
+    ) -> str:
+        """Interpolates <var_name> placeholders in prompt using step inputs."""
+        return interpolate_prompt_variables(
+            prompt=prompt,
+            variables=step_inputs,
+            keep_unresolved=True,
+        )
+
+    async def list_runs(
         self,
         workflow_id: str,
-        execution_id: str,
-    ) -> dict | None:
-        """Retrieves the details of a workflow execution."""
-        client = executions_v1.ExecutionsClient()
-
-        if not execution_id.startswith("projects/"):
-            parent = client.workflow_path(
-                config_service.PROJECT_ID,
-                config_service.WORKFLOWS_LOCATION,
-                workflow_id,
-            )
-            execution_name = f"{parent}/executions/{execution_id}"
-        else:
-            execution_name = execution_id
-
-        try:
-            execution = client.get_execution(name=execution_name)
-        except NotFound:
-            return None
-
-        result = None
-        user_inputs = (
-            json.loads(execution.argument) if execution.argument else {}
+        user_id: int,
+        *,
+        status: WorkflowRunStatusEnum | str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        workspace_id: int,
+    ) -> PaginationResponseDto[WorkflowRunSummaryDto]:
+        """Lists DB workflow runs for ``workflow_id`` owned by ``user_id`` (§9.2, Q4)."""
+        items, total = await self.workflow_run_repository.list_by_workflow(
+            workflow_id,
+            user_id=user_id,
+            status=status,
+            workspace_id=workspace_id,
+            limit=limit,
+            offset=offset,
         )
-        if execution.state == executions_v1.Execution.State.SUCCEEDED:
-            result = execution.result
-
-        # Fetch step entries using REST API
-        try:
-            credentials, project = google.auth.default(
-                scopes=["https://www.googleapis.com/auth/cloud-platform"],
+        queued_ids = [
+            item.id
+            for item in items
+            if WorkflowRunStatusEnum(item.status)
+            is WorkflowRunStatusEnum.QUEUED
+        ]
+        positions = (
+            await self.workflow_run_repository.compute_queue_positions(
+                queued_ids
             )
-            authed_session = AuthorizedSession(credentials)
-            url = f"https://workflowexecutions.googleapis.com/v1/{execution_name}/stepEntries"
-            response = authed_session.get(url)
-            if response.status_code == 200:
-                step_entries = response.json().get("stepEntries", [])
-            else:
-                logger.warning(
-                    "Failed to fetch step entries: %s", response.text
-                )
-                step_entries = []  # Ensure step_entries is defined
-        except Exception as e:
-            logger.error("Error fetching step entries: %s", e)
-            step_entries = []
-
-        # Calculate duration
-        duration = 0.0
-        if execution.start_time:
-            start_timestamp = execution.start_time.timestamp()  # type: ignore
-            if execution.end_time:
-                end_timestamp = execution.end_time.timestamp()  # type: ignore
-                duration = end_timestamp - start_timestamp
-            else:
-                import time
-
-                duration = time.time() - start_timestamp
-
-        # Try to fetch snapshot from DB
-        logger.info(
-            "Attempting to fetch snapshot for execution_id: %s", execution_id
+            if queued_ids
+            else {}
+        )
+        summaries = [
+            WorkflowRunSummaryDto.model_validate(item).model_copy(
+                update={"queue_position": positions.get(item.id)}
+            )
+            for item in items
+        ]
+        safe_limit = max(1, limit)
+        page = (offset // safe_limit) + 1
+        total_pages = math.ceil(total / safe_limit) if total > 0 else 0
+        return PaginationResponseDto[WorkflowRunSummaryDto](
+            count=total,
+            data=summaries,
+            page=page,
+            page_size=safe_limit,
+            total_pages=total_pages,
         )
 
-        # Ensure we check the short ID if a long ID is passed
-        lookup_id = execution_id
-        if execution_id.startswith("projects/") or execution_id.startswith(
-            "//"
-        ):
-            lookup_id = execution_id.rsplit("/", maxsplit=1)[-1]
+    async def get_run_details(
+        self,
+        workflow_id: str,
+        run_id: str,
+        user_id: int,
+    ) -> WorkflowRunDetailDto | None:
+        """Reads run details and step states strictly from PostgreSQL.
 
-        snapshot_run = await self.workflow_run_repository.get_by_id(lookup_id)
+        Returns ``None`` if the run does not exist, belongs to another workflow,
+        or belongs to another user. Makes no GCP API calls.
+        """
+        lookup_id = run_id
+        if run_id.startswith("projects/") or run_id.startswith("//"):
+            lookup_id = run_id.rsplit("/", maxsplit=1)[-1]
 
-        workflow_model = None
-        if snapshot_run and snapshot_run.workflow_snapshot:
-            logger.info("Snapshot FOUND for execution_id: %s", execution_id)
-            # Rehydrate WorkflowModel from snapshot
-            try:
-                # snapshot_run.workflow_snapshot is a dict
-                workflow_model = WorkflowModel.model_validate(
-                    snapshot_run.workflow_snapshot,
-                )
-            except Exception as e:
-                logger.error("Failed to rehydrate snapshot: %s", e)
-                workflow_model = None
-        else:
-            logger.warning(
-                f"Snapshot NOT FOUND for execution_id: {execution_id}. Falling back to current workflow definition.",
-            )
-            # Fallback to current definition
-            workflow_model = await self.get_by_id(workflow_id)
-
-        if not workflow_model:
-            # If workflow definition is missing, we might still return basic execution details
-            logger.warning(
-                f"Workflow definition {workflow_id} not found for execution {execution_id}",
-            )
-            return {
-                "id": execution.name,
-                "state": execution.state.name,
-                "result": result,
-                "duration": round(duration, 2),
-                "error": execution.error.context if execution.error else None,
-                "step_entries": [],  # Cannot map steps without definition
-            }
-
-        # --- Lazy Status Update Start ---
-        # If we have a snapshot and its status is RUNNING but GCP says it's done, let's update the DB.
-        # This acts as a lazy sync so we don't need a background poller.
+        run = await self.workflow_run_repository.get_by_id(lookup_id)
         if (
-            snapshot_run
-            and snapshot_run.status == WorkflowRunStatusEnum.RUNNING.value
+            run is None
+            or run.workflow_id != workflow_id
+            or run.user_id != user_id
         ):
-            final_status = None
-            if execution.state == executions_v1.Execution.State.SUCCEEDED:
-                final_status = WorkflowRunStatusEnum.COMPLETED
-            elif execution.state == executions_v1.Execution.State.FAILED:
-                final_status = WorkflowRunStatusEnum.FAILED
-            elif execution.state == executions_v1.Execution.State.CANCELLED:
-                final_status = WorkflowRunStatusEnum.CANCELED
-
-            if final_status:
-                try:
-                    update_data = {
-                        "status": final_status.value,
-                        "completed_at": (
-                            execution.end_time
-                            if execution.end_time
-                            else datetime.datetime.now(datetime.UTC)
-                        ),
-                    }
-                    # We fire and forget this update essentially (await it but don't block return on failure)
-                    await self.workflow_run_repository.update(
-                        snapshot_run.id,
-                        update_data,
-                    )
-                    logger.info(
-                        f"Lazily updated execution {execution_id} status to {final_status.value}",
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "Failed to lazily update execution status: %s", e
-                    )
-        # --- Lazy Status Update End ---
-
-        user_input_step_id = workflow_model.steps[0].step_id
-
-        previous_outputs = {}
-        formatted_step_entries = []
-
-        # 1. Add User Input Step Entry (Virtual)
-        # This ensures the User Input step appears in the history and its outputs are available for resolution
-        previous_outputs[user_input_step_id] = user_inputs
-        formatted_step_entries.append(
-            {
-                "step_id": user_input_step_id,
-                "state": "STATE_SUCCEEDED",  # User input is always considered succeeded if execution started
-                "step_inputs": {},
-                "step_outputs": user_inputs,
-                "start_time": (
-                    execution.start_time.isoformat()
-                    if execution.start_time
-                    else None
-                ),  # type: ignore
-                "end_time": (
-                    execution.start_time.isoformat()  # type: ignore
-                    if execution.start_time
-                    else None
-                ),  # Instant # type: ignore
-            },
-        )
-
-        def resolve_value(value):
-            if isinstance(value, StepOutputReference):
-                return previous_outputs.get(value.step, {}).get(value.output)
-            if isinstance(value, list):
-                return [resolve_value(item) for item in value]
-            return value
-
-        for entry in step_entries:
-            step_id = entry.get("step")
-            if step_id == "end":
-                continue
-
-            # Find the step definition
-            current_step = next(
-                (
-                    step
-                    for step in workflow_model.steps
-                    if step.step_id == step_id
-                ),
-                None,
-            )
-            if not current_step:
-                continue
-
-            step_state = entry.get("state")
-
-            # Extract inputs from step
-            step_inputs = {}
-            for inp_name, inp_value in current_step.inputs:
-                step_inputs[inp_name] = resolve_value(inp_value)
-
-            # Extract outputs from step
-            variable_data = entry.get("variableData", {})
-            variables = variable_data.get("variables", {})
-            step_results = variables.get(f"{step_id}_result", {})
-            step_outputs = step_results.get("body", {})
-
-            # Store outputs for subsequent steps
-            previous_outputs[step_id] = step_outputs
-
-            formatted_step_entries.append(
-                {
-                    "step_id": step_id,
-                    "state": step_state,
-                    "step_inputs": step_inputs,
-                    "step_outputs": step_outputs,
-                    "start_time": entry.get("createTime"),
-                    "end_time": entry.get("updateTime"),
-                },
-            )
-
-        return {
-            "id": execution.name,
-            "state": execution.state.name,
-            "result": result,
-            "duration": round(duration, 2),
-            "error": execution.error.context if execution.error else None,
-            "step_entries": formatted_step_entries,
-            "workflow_definition": (
-                workflow_model.model_dump(by_alias=True)
-                if workflow_model
-                else None
-            ),
-        }
-
-    def list_executions(
-        self,
-        workflow_id: str,
-        limit: int = 10,
-        page_token: str | None = None,
-        filter_str: str | None = None,
-    ):
-        """Lists executions for a given workflow."""
-        client = executions_v1.ExecutionsClient()
-        parent = client.workflow_path(PROJECT_ID, LOCATION, workflow_id)
-
-        request = executions_v1.ListExecutionsRequest(
-            parent=parent,
-            page_size=limit,
-            page_token=page_token,
-            filter=filter_str,
-        )
-
-        response = client.list_executions(request=request)
-        pages_iterator = response.pages
-
-        try:
-            current_page = next(pages_iterator)
-        except StopIteration:
-            print("No executions found.")
             return None
 
-        executions = []
-        for execution in current_page.executions:
-            # Calculate duration
-            duration = 0.0
-            if execution.start_time:
-                start_timestamp = execution.start_time.timestamp()  # type: ignore
-                if execution.end_time:
-                    end_timestamp = execution.end_time.timestamp()  # type: ignore
-                    duration = end_timestamp - start_timestamp
-                else:
-                    import time
+        queue_pos: int | None = None
+        if WorkflowRunStatusEnum(run.status) is WorkflowRunStatusEnum.QUEUED:
+            positions = (
+                await self.workflow_run_repository.compute_queue_positions(
+                    [run.id]
+                )
+            )
+            queue_pos = positions.get(run.id)
 
-                    duration = time.time() - start_timestamp
+        step_entries = self._build_step_entries_from_db(run)
+        detail = WorkflowRunDetailDto.model_validate(run)
+        return detail.model_copy(
+            update={
+                "queue_position": queue_pos,
+                "step_entries": step_entries,
+            }
+        )
 
-            executions.append(
+    def _build_step_entries_from_db(
+        self, run: WorkflowRunModel
+    ) -> list[dict[str, Any]]:
+        """Builds ``step_entries`` from ``step_states`` and ``workflow_snapshot``.
+
+        Each entry carries a ``history`` array (one item per completed record
+        or loop iteration); see :func:`build_step_entries`.
+
+        When ``step_states`` is empty (e.g. a legacy row migrated before step
+        checkpoints existed), returns ``[]`` without any special message.
+        """
+        if not run.step_states:
+            return []
+
+        snapshot = run.workflow_snapshot or {}
+        try:
+            workflow_model = WorkflowModel.model_validate(
                 {
-                    "id": execution.name.split("/")[-1],
-                    "state": execution.state.name,
-                    "start_time": execution.start_time,
-                    "end_time": execution.end_time,
-                    "duration": round(duration, 2),
-                    "error": (
-                        execution.error.context if execution.error else None
-                    ),
-                },
+                    "id": snapshot.get("id") or run.workflow_id,
+                    "user_id": snapshot.get("user_id") or run.user_id,
+                    "name": snapshot.get("name") or "Workflow",
+                    "description": snapshot.get("description"),
+                    "steps": snapshot.get("steps", []),
+                }
+            )
+        except ValidationError:
+            return []
+
+        return build_step_entries(
+            workflow_model.steps,
+            run.step_states,
+            user_inputs=dict(run.input_args or {}),
+            started_at=run.started_at,
+        )
+
+    async def resume_run(
+        self,
+        workflow_id: str,
+        run_id: str,
+        user: UserModel,
+        *,
+        args_override: dict[str, Any] | None = None,
+    ) -> WorkflowRunModel:
+        """Resumes a run against the latest workflow definition."""
+        current_workflow = await self.get_workflow(user.id, workflow_id)
+        return await self.run_state_service.resume(
+            run_id,
+            args_override=args_override,
+            current_workflow=current_workflow,
+            user_id=user.id,
+            workflow_id=workflow_id,
+        )
+
+    async def cancel_run(
+        self,
+        workflow_id: str,
+        run_id: str,
+        user: UserModel,
+    ) -> WorkflowRunModel:
+        """Cancels a queued, running, or paused run."""
+        return await self.run_state_service.cancel(
+            run_id,
+            user_id=user.id,
+            workflow_id=workflow_id,
+            cancel_execution_cb=self._cancel_gcp_execution,
+        )
+
+    async def _cancel_gcp_execution(
+        self, run: WorkflowRunModel, execution_id: str
+    ) -> None:
+        """Best-effort cancellation of an in-flight GCP Workflows execution."""
+        execution_client = executions_v1.ExecutionsAsyncClient()
+        parent = workflows_v1.WorkflowsClient.workflow_path(
+            config_service.PROJECT_ID,
+            config_service.WORKFLOWS_LOCATION,
+            run.workflow_id,
+        )
+        name = f"{parent}/executions/{execution_id}"
+        await execution_client.cancel_execution(name=name)
+
+    async def _trigger_dispatch(
+        self, trigger: str, user_id: int | None
+    ) -> None:
+        hook = self._dispatch_hook or get_dispatch_hook()
+        if hook is None:
+            return
+        try:
+            res = hook(trigger, user_id)
+            if inspect.isawaitable(res):
+                await res
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("Dispatch hook failed on %s.", trigger)
+
+    async def _rollback_if_needed(self) -> None:
+        """Best-effort rollback of repository DB sessions after a row failure."""
+        seen_dbs: set[int] = set()
+        candidate_dbs = [
+            getattr(self.workflow_run_repository, "db", None),
+            getattr(
+                getattr(self.source_asset_service, "repo", None), "db", None
+            ),
+        ]
+        for db in candidate_dbs:
+            if db is None or id(db) in seen_dbs:
+                continue
+            seen_dbs.add(id(db))
+            rollback_fn = getattr(db, "rollback", None)
+            if not callable(rollback_fn):
+                continue
+            try:
+                res = rollback_fn()
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.warning(
+                    "Session rollback failed in WorkflowService.",
+                    exc_info=True,
+                )
+
+    async def create_template(
+        self,
+        template_dto: WorkflowTemplateCreateDto,
+        user: UserModel,
+    ) -> WorkflowTemplateModel:
+        """Creates a new workflow template, ensuring the name is unique per user."""
+        existing = await self.workflow_template_repository.get_by_user_and_name(
+            user.id, template_dto.name
+        )
+        if existing:
+            raise ValueError(
+                f"A template named '{template_dto.name}' already exists. Please choose a unique name."
             )
 
-        return {
-            "executions": executions,
-            "next_page_token": current_page.next_page_token,
-        }
+        template_id = f"tmpl-{uuid.uuid4()}"
+        template_model = WorkflowTemplateModel(
+            id=template_id,
+            user_id=user.id,
+            name=template_dto.name.strip(),
+            description=template_dto.description,
+            steps=template_dto.steps,
+        )
+
+        # Validate workflow steps structure by generating GCP workflow YAML representation.
+        # This guarantees that the template is a correct working version before saving.
+        self.validate_workflow(template_dto, user)
+
+        return await self.workflow_template_repository.create(template_model)
+
+    async def list_templates(
+        self,
+        user_id: int,
+    ) -> list[WorkflowTemplateModel]:
+        """Retrieves all templates created by the user."""
+        return await self.workflow_template_repository.list_by_user(user_id)
+
+    async def get_template(
+        self,
+        template_id: str,
+        user_id: int,
+    ) -> WorkflowTemplateModel | None:
+        """Retrieves a single template if owned by the user."""
+        template = await self.workflow_template_repository.get_by_id(
+            template_id
+        )
+        if template and template.user_id == user_id:
+            return template
+        return None
+
+    async def delete_template(
+        self,
+        template_id: str,
+        user_id: int,
+    ) -> bool:
+        """Deletes a template if owned by the user."""
+        return await self.workflow_template_repository.delete_by_id_and_user(
+            template_id, user_id
+        )

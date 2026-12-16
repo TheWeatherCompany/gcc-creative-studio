@@ -14,10 +14,13 @@
  * limitations under the License.
  */
 
-import {Component, HostListener} from '@angular/core';
+import {Component} from '@angular/core';
+import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
 import {Router, NavigationEnd, Event as NavigationEvent} from '@angular/router';
 import {trigger, transition, style, query, animate} from '@angular/animations';
+import {isLoginPath} from './common/services/auth-token.utils';
 import {LoadingService} from './common/services/loading.service';
+import {MediaUploadService} from './common/services/media-upload/media-upload.service';
 
 @Component({
   selector: 'app-root',
@@ -49,46 +52,36 @@ import {LoadingService} from './common/services/loading.service';
       ]),
     ]),
   ],
-  standalone: false,
 })
 export class AppComponent {
   title = 'creative-studio';
-  showHeader = true;
+  showHeader = false;
 
   constructor(
     private router: Router,
     public loadingService: LoadingService,
+    public uploadService: MediaUploadService,
   ) {
-    this.router.events.subscribe((event: NavigationEvent) => {
-      if (event instanceof NavigationEnd) {
-        if (
-          event.url === '/login' ||
-          event.url === '/login/e2e' ||
-          (event.url.includes('login') && event.url.includes('email')) ||
-          (event.url.includes('login') && event.url.includes('tos')) ||
-          event.url.includes('reset-password') ||
-          event.url.includes('support-ticket')
-        ) {
-          this.showHeader = false;
-        } else {
-          this.showHeader = true;
+    this.router.events
+      .pipe(takeUntilDestroyed())
+      .subscribe((event: NavigationEvent) => {
+        if (event instanceof NavigationEnd) {
+          this.showHeader = this.shouldShowHeader(
+            event.urlAfterRedirects || event.url,
+          );
         }
-      }
-    });
+      });
   }
 
-  // A file dropped outside every drop zone would otherwise replace the app
-  // with the file, losing whatever the user had typed. A zone has already
-  // prevented its own dragover by the time it bubbles here, so only a stray
-  // drag gets the "not allowed" cursor.
-  @HostListener('window:dragover', ['$event'])
-  @HostListener('window:drop', ['$event'])
-  preventStrayFileDrop(event: DragEvent): void {
-    if (event.dataTransfer?.types.includes('Files')) {
-      if (event.type === 'dragover' && !event.defaultPrevented) {
-        event.dataTransfer.dropEffect = 'none';
-      }
-      event.preventDefault();
+  private shouldShowHeader(url: string): boolean {
+    if (isLoginPath(url)) {
+      return false;
     }
+    return !(
+      (url.includes('login') && url.includes('email')) ||
+      (url.includes('login') && url.includes('tos')) ||
+      url.includes('reset-password') ||
+      url.includes('support-ticket')
+    );
   }
 }

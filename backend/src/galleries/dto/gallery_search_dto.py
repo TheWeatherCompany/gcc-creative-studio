@@ -14,9 +14,10 @@
 
 import datetime
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from src.common.base_dto import (
+    NANO_BANANA_3_MODEL_ALIASES,
     GenerationModelEnum,
     MimeTypeEnum,
     WildcardMimeTypeEnum,
@@ -36,11 +37,21 @@ class GallerySearchDto(BaseSearchDto):
         description="The ID of the workspace to search within.",
     )
     include_deleted: bool = False
+    include_external: bool = False
     start_date: datetime.datetime | None = None
     end_date: datetime.datetime | None = None
     item_type: str | None = None  # 'media_item' or 'source_asset'
     query: str | None = None
     tags: list[str] | None = None
-    favorites_only: bool = False
     folder_id: int | None = None
     is_root: bool | None = None
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def normalize_nb3_model_alias(cls, value: object) -> object:
+        if (
+            isinstance(value, str)
+            and value.strip().lower() in NANO_BANANA_3_MODEL_ALIASES
+        ):
+            return GenerationModelEnum.GEMINI_NANO_BANANA_3
+        return value

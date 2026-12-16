@@ -22,9 +22,7 @@ import {AuthGuardService} from './common/services/auth.guard.service';
 import {FunTemplatesComponent} from './fun-templates/fun-templates.component';
 import {MediaDetailComponent} from './gallery/media-detail/media-detail.component';
 import {MediaGalleryComponent} from './gallery/media-gallery/media-gallery.component';
-import {GenerationsFeedComponent} from './gallery/generations-feed/generations-feed.component';
 import {HomeComponent} from './home/home.component';
-import {AuthCallbackComponent} from './login/auth-callback.component';
 import {LoginComponent} from './login/login.component';
 import {VideoComponent} from './video/video.component';
 import {VtoComponent} from './vto/vto.component';
@@ -33,11 +31,9 @@ import {WorkflowEditorComponent} from './workflows/workflow-editor/workflow-edit
 import {WorkflowListComponent} from './workflows/workflow-list/workflow-list.component';
 import {WorkbenchComponent} from './workbench/workbench.component';
 import {UpscaleComponent} from './upscale/upscale.component';
-import {UserRolesEnum} from './common/models/user.model';
 
 const routes: Routes = [
   {path: 'login', component: LoginComponent},
-  {path: 'login/callback', component: AuthCallbackComponent},
   {path: '', component: HomeComponent, canActivate: [AuthGuardService]},
   {
     path: 'fun-templates',
@@ -52,6 +48,11 @@ const routes: Routes = [
     component: WorkbenchComponent,
     canActivate: [AuthGuardService],
   },
+  {
+    path: 'projects',
+    redirectTo: '/workbench',
+    pathMatch: 'full',
+  },
   // When a user goes to '/gallery', show the main feed.
   {
     path: 'gallery',
@@ -62,13 +63,6 @@ const routes: Routes = [
   {
     path: 'folders/:folderId',
     component: MediaGalleryComponent,
-    canActivate: [AuthGuardService],
-  },
-  // The opt-in generations feed. It must stay above 'gallery/:id', which
-  // would otherwise take 'feed' for a media id.
-  {
-    path: 'gallery/feed',
-    component: GenerationsFeedComponent,
     canActivate: [AuthGuardService],
   },
   // When a user goes to '/gallery/some-unique-id', show the detail page.
@@ -97,7 +91,6 @@ const routes: Routes = [
   {
     path: 'workflows',
     canActivate: [AuthGuardService],
-    data: {requiredRoles: [UserRolesEnum.WORKFLOWS, UserRolesEnum.ADMIN]},
     children: [
       {path: '', component: WorkflowListComponent, pathMatch: 'full'},
       {

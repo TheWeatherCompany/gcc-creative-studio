@@ -14,67 +14,112 @@
  limitations under the License.
 -->
 
-<div
-  class="image-selector-container"
-  appFilePaste
-  [appFilePasteAccept]="getAcceptTypes()"
-  [appFilePasteMultiple]="!!data.multiSelect"
-  [appFilePasteDisabled]="isUploading"
-  (filesPasted)="onFilesAdded($event)"
-  (filesRejected)="onFilesRejected($event)"
->
+<div class="image-selector-container">
   <div class="selector-header">
-    <div class="title-group">
-      <h2 class="selector-title">Select Media</h2>
-      <span class="paste-hint">or paste with Ctrl/⌘+V</span>
+    <h2 class="selector-title">{{ title }}</h2>
+    <div *ngIf="!isFolderMode" class="selector-header-actions">
+      <div *ngIf="canChooseUploadDestination()" class="upload-target-group">
+        <span class="workspace-control-label">Save to</span>
+        <div
+          class="segmented-toggle"
+          role="group"
+          aria-label="Upload destination"
+        >
+          <button
+            id="selector-upload-personal-btn"
+            type="button"
+            class="segment-btn"
+            [class.active]="uploadTargetMode() === 'personal'"
+            [attr.aria-pressed]="uploadTargetMode() === 'personal'"
+            (click)="setUploadTargetMode('personal')"
+          >
+            <span>My Workspace (Private)</span>
+          </button>
+          <button
+            id="selector-upload-active-btn"
+            type="button"
+            class="segment-btn"
+            [class.active]="uploadTargetMode() === 'active'"
+            [attr.aria-pressed]="uploadTargetMode() === 'active'"
+            (click)="setUploadTargetMode('active')"
+          >
+            <span>{{ activeWorkspaceName() }} (Team)</span>
+          </button>
+        </div>
+      </div>
+      <mat-slide-toggle
+        [(ngModel)]="shouldCrop"
+        class="mr-2"
+        color="primary"
+      >
+        <span class="text-sm text-neutral-300">Edit before upload</span>
+      </mat-slide-toggle>
+      <studio-button
+        id="image-selector-upload-btn"
+        variant="primary"
+        size="medium"
+        (click)="!isUploading && fileInput.click()"
+        [disabled]="isUploading"
+      >
+        <mat-icon *ngIf="!isUploading">upload_file</mat-icon>
+        <mat-progress-spinner
+          *ngIf="isUploading"
+          mode="indeterminate"
+          [diameter]="18"
+          class="inline-spinner"
+        ></mat-progress-spinner>
+        {{ isUploading ? 'Uploading...' : 'Upload New' }}
+      </studio-button>
+      <input
+        hidden
+        type="file"
+        #fileInput
+        (change)="onFileSelected($event)"
+        [accept]="getAcceptTypes()"
+        [disabled]="isUploading"
+      />
     </div>
-    <mat-slide-toggle
-      [(ngModel)]="shouldCrop"
-      class="mr-4"
-      color="primary"
-    >
-      <span class="text-sm text-neutral-300">Edit before upload</span>
-    </mat-slide-toggle>
-    <studio-button
-      variant="primary"
-      size="medium"
-      (click)="!isUploading && fileInput.click()"
-      [disabled]="isUploading"
-    >
-      <mat-icon *ngIf="!isUploading">upload_file</mat-icon>
-      <mat-progress-spinner
-        *ngIf="isUploading"
-        mode="indeterminate"
-        [diameter]="18"
-        class="inline-spinner"
-      ></mat-progress-spinner>
-      {{ isUploading ? 'Uploading...' : 'Upload New' }}
-    </studio-button>
-    <input
-      hidden
-      type="file"
-      #fileInput
-      [multiple]="!!data.multiSelect"
-      (change)="onFileInputChange($event)"
-      [accept]="getAcceptTypes()"
-      [disabled]="isUploading"
-    />
   </div>
 
-  <div
-    class="gallery-wrapper"
-    appFileDrop
-    [appFileDropAccept]="getAcceptTypes()"
-    [appFileDropMultiple]="!!data.multiSelect"
-    [appFileDropDisabled]="isUploading"
-    (filesDropped)="onFilesAdded($event)"
-    (filesRejected)="onFilesRejected($event)"
-    (uriDropped)="onUriDropped($event)"
-  >
-    <div class="drop-overlay">
+  <div class="gallery-wrapper" 
+       (dragenter)="onDragOver($event)"
+       (dragover)="onDragOver($event)"
+       (dragleave)="onDragLeave($event)"
+       (drop)="onDrop($event)"
+       [class.dragging]="isDragging">
+    
+    <div *ngIf="isDragging && !isFolderMode" class="drop-overlay">
       <div class="drop-message">
         <mat-icon>cloud_upload</mat-icon>
-        <p>Drop {{ data.multiSelect ? 'files' : 'a file' }} to upload</p>
+        <p>Drop file to upload</p>
+      </div>
+    </div>
+
+    <div *ngIf="canSwitchSource()" class="workspace-source-bar">
+      <span class="workspace-control-label">Browse</span>
+      <div class="segmented-toggle" role="group" aria-label="Source workspace">
+        <button
+          id="selector-source-personal-btn"
+          type="button"
+          class="segment-btn"
+          [class.active]="sourceMode() === 'personal'"
+          [attr.aria-pressed]="sourceMode() === 'personal'"
+          (click)="setSourceMode('personal')"
+        >
+          <mat-icon>person</mat-icon>
+          <span>My Workspace</span>
+        </button>
+        <button
+          id="selector-source-active-btn"
+          type="button"
+          class="segment-btn"
+          [class.active]="sourceMode() === 'active'"
+          [attr.aria-pressed]="sourceMode() === 'active'"
+          (click)="setSourceMode('active')"
+        >
+          <mat-icon>workspaces</mat-icon>
+          <span>{{ activeWorkspaceName() }}</span>
+        </button>
       </div>
     </div>
 
@@ -87,12 +132,19 @@
             [showFiltersInSelector]="true"
             [filterByType]="data.mimeType"
             [maxSelection]="data.maxSelection ?? null"
+            [includeExternal]="data.includeExternal ?? false"
+            [firstIndexOnly]="data.firstIndexOnly ?? false"
+            [initialFolderId]="initialFolderId"
+            [workspaceIdOverride]="selectedSourceWorkspaceId()"
+            [selectedKeys]="selectedKeysSet"
             (mediaItemSelected)="onMediaItemSelected($event)"
             (mediaSelected)="onMediaSelected($event)"
+            (selectionCleared)="onSelectionCleared()"
+            (currentFolderChange)="onCurrentFolderChange($event)"
           ></app-media-gallery>
         </ng-template>
       </mat-tab>
-      <mat-tab label="My Uploaded Assets">
+      <mat-tab *ngIf="!isFolderMode" label="My Uploaded Assets">
         <ng-template matTabContent>
           <app-media-gallery
             [isSelectorMode]="true"
@@ -101,15 +153,20 @@
             [filterByUserEmail]="currentUserEmail"
             [maxSelection]="data.maxSelection ?? null"
             [itemType]="'source_asset'"
+            [includeExternal]="data.includeExternal ?? false"
+            [firstIndexOnly]="data.firstIndexOnly ?? false"
+            [workspaceIdOverride]="selectedSourceWorkspaceId()"
+            [selectedKeys]="selectedKeysSet"
             (mediaItemSelected)="onMediaItemSelected($event)"
             (mediaSelected)="onMediaSelected($event)"
+            (selectionCleared)="onSelectionCleared()"
           ></app-media-gallery>
         </ng-template>
       </mat-tab>
     </mat-tab-group>
   </div>
 
-  <div class="selector-footer" *ngIf="data.multiSelect || data.showFooter">
+  <div class="selector-footer" *ngIf="!isFolderMode && (data.multiSelect || data.showFooter)">
     <div class="selection-info">
       <ng-container *ngIf="selectedMediaItems.size > 0 || data.maxSelection">
         {{ selectedMediaItems.size }} 
@@ -132,6 +189,35 @@
       [disabled]="selectedMediaItems.size === 0"
     >
       Select {{ selectedMediaItems.size > 0 ? '(' + selectedMediaItems.size + ')' : '' }}
+    </studio-button>
+  </div>
+
+  <div class="selector-footer folder-footer" *ngIf="isFolderMode">
+    <div
+      id="folder-selector-location"
+      class="folder-location"
+      [title]="currentPath()"
+    >
+      <mat-icon class="folder-location-icon">folder</mat-icon>
+      <span class="folder-location-path">{{ currentPath() }}</span>
+    </div>
+    <div class="flex-grow"></div>
+    <studio-button
+      id="folder-selector-cancel-btn"
+      variant="primary"
+      size="medium"
+      (click)="dialogRef.close()"
+    >
+      Cancel
+    </studio-button>
+    <studio-button
+      id="folder-selector-confirm-btn"
+      variant="cta"
+      size="medium"
+      (click)="confirmFolderSelection()"
+      [disabled]="!canConfirmFolder()"
+    >
+      Use this folder
     </studio-button>
   </div>
 </div>

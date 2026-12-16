@@ -14,40 +14,102 @@
  * limitations under the License.
  */
 
-import {Component, ElementRef, Inject, ViewChild} from '@angular/core';
-import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
 import {
-  AudioService,
+  Component,
+  DestroyRef,
+  ElementRef,
+  Inject,
+  OnInit,
+  ViewChild,
+  computed,
+  inject,
+  signal,
+} from '@angular/core';
+import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
+import {Router} from '@angular/router';
+import {
   CreateAudioDto,
   GenerationModelEnum,
 } from '../services/audio/audio.service';
+import {MatChipInputEvent} from '@angular/material/chips';
 import {MatSnackBar} from '@angular/material/snack-bar';
 import {MatDialog} from '@angular/material/dialog';
-import {OnInit} from '@angular/core';
-import {finalize} from 'rxjs';
-import {DomSanitizer, SafeResourceUrl} from '@angular/platform-browser';
 import {WorkspaceStateService} from '../services/workspace/workspace-state.service';
-import {JobStatus, MediaItem} from '../common/models/media-item.model';
-import {AddVoiceDialogComponent} from '../components/add-voice-dialog/add-voice-dialog.component';
+import {
+  JobStatus,
+  MediaItem,
+  ReferenceAudio,
+  buildAudioIterationRemixState,
+} from '../common/models/media-item.model';
+import {ConfirmationDialogComponent} from '../common/components/confirmation-dialog/confirmation-dialog.component';
 import {MatIconRegistry} from '@angular/material/icon';
-import {LanguageEnum, VoiceEnum} from './audio.constants';
+import {
+  isVoiceEnum,
+  LanguageEnum,
+  normalizeVoice,
+  VoiceEnum,
+} from './audio.constants';
 import {SearchService} from '../services/search/search.service';
-import {AudioStateService} from '../services/audio-state.service';
+import {
+  AudioStateService,
+  DEFAULT_LYRIA_MODEL,
+  DEFAULT_TTS_MODEL,
+} from '../services/audio-state.service';
+import {
+  GenerationModelConfig,
+  MODEL_CONFIGS,
+} from '../common/config/model-config';
 import {GalleryService} from '../gallery/gallery.service';
-import {Observable} from 'rxjs';
+import {AssetTypeEnum} from '../admin/source-assets-management/source-asset.model';
+import {
+  ImageSelectorComponent,
+  MediaItemSelection,
+} from '../common/components/image-selector/image-selector.component';
+import {
+  ReferenceImage,
+  SourceMediaItemLink,
+} from '../common/models/search.model';
+import {
+  SourceAssetResponseDto,
+  SourceAssetService,
+} from '../common/services/source-asset.service';
+import {Observable, finalize, first} from 'rxjs';
 import {
   handleErrorSnackbar,
+  handleInfoSnackbar,
   handleSuccessSnackbar,
 } from '../utils/handleMessageSnackbar';
-import {PROMPT_SUBMIT_HINT, isSubmitEnter} from '../utils/prompt-submit';
 
-// UI Helper type
 type UiModelType = 'lyria' | 'chirp' | 'gemini-tts';
+export type AudioReferenceSelection = ReferenceAudio;
+
+const LYRIA_MODEL_HINTS: Record<string, string> = {
+  'lyria-3-clip-preview': '30-second clips · fast',
+  'lyria-3-pro-preview': 'Full songs up to ~3 min · slower',
+  'lyria-002': '~33-second instrumental clips (legacy)',
+};
+
+const AUDIO_EXT_MIMES: Record<string, string> = {
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  webm: 'audio/webm',
+};
+
+const SUPPORTED_AUDIO_MIMES: Record<string, string> = {
+  'audio/mpeg': 'audio/mpeg',
+  'audio/mp3': 'audio/mpeg',
+  'audio/wav': 'audio/wav',
+  'audio/x-wav': 'audio/wav',
+  'audio/wave': 'audio/wav',
+  'audio/ogg': 'audio/ogg',
+  'audio/webm': 'audio/webm',
+};
 
 interface VoiceOption {
-  id: VoiceEnum | string; // Allow string for custom cloned voices later
+  id: VoiceEnum;
   name: string;
-  type: 'preset' | 'custom';
+  type: 'preset';
 }
 
 interface LanguageOption {
@@ -59,43 +121,62 @@ interface LanguageOption {
   selector: 'app-lyria',
   templateUrl: './audio.component.html',
   styleUrls: ['./audio.component.scss'],
-  standalone: false,
 })
 export class AudioComponent implements OnInit {
-  // UI State
-  selectedModel: UiModelType = 'lyria';
-  isLoading = false;
-  audioUrl: SafeResourceUrl | null = null;
+  private selectedModelSignal = signal<UiModelType>('lyria');
+  get selectedModel(): UiModelType {
+    return this.selectedModelSignal();
+  }
+  set selectedModel(val: UiModelType) {
+    this.selectedModelSignal.set(val);
+  }
 
-  // Job Tracking
+  isLoading = false;
+  uploadingReferenceCount = 0;
+  uploadingReferenceImageCount = 0;
+  uploadingReferenceAudioCount = 0;
+
   activeAudioJob$: Observable<MediaItem | null>;
   public readonly JobStatus = JobStatus;
-  isJobProcessing = false;
-  // True from the moment the generate request is sent until it settles. The job
-  // only reads as PROCESSING once the response arrives, so without this a second
-  // Enter in that window would start a duplicate job.
-  isSubmitting = false;
-  readonly submitHint = PROMPT_SUBMIT_HINT;
   showErrorOverlay = true;
 
-  // Lyria Specific Inputs
+  readonly audioModes = [
+    {value: 'Music', icon: 'music_note', label: 'Music (Lyria)'},
+    {
+      value: 'Text to Speech',
+      icon: 'record_voice_over',
+      label: 'Text to Speech',
+    },
+  ];
+  readonly lyriaModels: GenerationModelConfig[] = MODEL_CONFIGS.filter(
+    m => m.type === 'AUDIO' && m.value.startsWith('lyria'),
+  );
+  readonly ttsModels: GenerationModelConfig[] = MODEL_CONFIGS.filter(
+    m => m.type === 'AUDIO' && !m.value.startsWith('lyria'),
+  );
+
+  private lyriaModelSignal = signal<string>(DEFAULT_LYRIA_MODEL);
+  get lyriaModel(): string {
+    return this.lyriaModelSignal();
+  }
+  set lyriaModel(val: string) {
+    this.lyriaModelSignal.set(val);
+  }
+
+  readonly ttsModel = signal<string>(DEFAULT_TTS_MODEL);
+
   prompt = '';
   negativePrompt = '';
+  negativePhrases: string[] = [];
   seed: number | undefined;
   sampleCount = 1;
+  enhancePrompt = false;
+  referenceImages: ReferenceImage[] = [];
+  referenceAudio: AudioReferenceSelection | null = null;
+  parentMediaItemId: number | null = null;
 
-  // TTS & Chirp Specific Inputs
-  selectedLanguage: LanguageEnum = LanguageEnum.EN_US;
-  selectedVoice: VoiceEnum | string = VoiceEnum.PUCK;
-
-  // --- Audio Player State ---
-  @ViewChild('audioPlayer') audioPlayerRef!: ElementRef<HTMLAudioElement>;
-  isPlaying = false;
-  currentTime = '0:00';
-  duration = '0:00';
-  progressValue = 0;
-
-  mediaItem: MediaItem | null = null;
+  readonly selectedLanguage = signal<LanguageEnum>(LanguageEnum.EN_US);
+  readonly selectedVoice = signal<VoiceEnum>(VoiceEnum.PUCK);
 
   languages: LanguageOption[] = [
     {code: LanguageEnum.AR_XA, name: 'Arabic'},
@@ -147,7 +228,7 @@ export class AudioComponent implements OnInit {
   ];
 
   // Map Enums to Voice Options
-  voices: VoiceOption[] = [
+  readonly voices = signal<VoiceOption[]>([
     {id: VoiceEnum.ACHERNAR, name: 'Achernar (Female)', type: 'preset'},
     {id: VoiceEnum.ACHIRD, name: 'Achird (Male)', type: 'preset'},
     {id: VoiceEnum.ALGENIB, name: 'Algenib (Male)', type: 'preset'},
@@ -178,8 +259,58 @@ export class AudioComponent implements OnInit {
     {id: VoiceEnum.VINDEMIATRIX, name: 'Vindemiatrix (Female)', type: 'preset'},
     {id: VoiceEnum.ZEPHYR, name: 'Zephyr (Female)', type: 'preset'},
     {id: VoiceEnum.ZUBENELGENUBI, name: 'Zubenelgenubi (Male)', type: 'preset'},
-  ];
-  private path = '../../assets/images';
+  ]);
+
+  currentAudioMode = computed(() =>
+    this.selectedModelSignal() === 'lyria' ? 'Music' : 'Text to Speech',
+  );
+
+  activeGenerationModels = computed(() =>
+    this.selectedModelSignal() === 'lyria' ? this.lyriaModels : this.ttsModels,
+  );
+
+  private selectedLyriaConfigSignal = computed(() =>
+    this.lyriaModels.find(m => m.value === this.lyriaModelSignal()),
+  );
+
+  selectedGenerationModelName = computed(() => {
+    if (this.selectedModelSignal() === 'lyria') {
+      return (
+        this.selectedLyriaConfigSignal()?.viewValue ?? 'Lyria 3 Clip Preview'
+      );
+    }
+    const activeTtsValue =
+      this.selectedModelSignal() === 'chirp'
+        ? GenerationModelEnum.CHIRP_3
+        : this.ttsModel();
+    return (
+      this.ttsModels.find(m => m.value === activeTtsValue)?.viewValue ??
+      'Gemini 2.5 Flash TTS'
+    );
+  });
+
+  selectedVoiceLabel = computed(() => {
+    const found = this.voices().find(v => v.id === this.selectedVoice());
+    return found
+      ? found.name.split(' (')[0]
+      : String(this.selectedVoice() || 'Voice');
+  });
+
+  selectedLanguageName = computed(() => {
+    const found = this.languages.find(l => l.code === this.selectedLanguage());
+    return found ? found.name : String(this.selectedLanguage());
+  });
+
+  @ViewChild('promptBoxHost', {read: ElementRef})
+  promptBoxHost?: ElementRef<HTMLElement>;
+
+  private readonly destroyRef = inject(DestroyRef);
+
+  private pendingRemixState?: {
+    lyriaModel?: string;
+    referenceAudio?: AudioReferenceSelection;
+    parentMediaItemId?: number | null;
+  };
 
   constructor(
     private searchService: SearchService,
@@ -187,103 +318,460 @@ export class AudioComponent implements OnInit {
     private snackBar: MatSnackBar,
     private workspaceStateService: WorkspaceStateService,
     private dialog: MatDialog,
-    private sanitizer: DomSanitizer,
+    private router: Router,
     public matIconRegistry: MatIconRegistry,
     @Inject(GalleryService)
     private galleryService: GalleryService,
+    private sourceAssetService: SourceAssetService,
   ) {
     this.activeAudioJob$ = this.searchService.activeAudioJob$;
-    this.activeAudioJob$.pipe(takeUntilDestroyed()).subscribe(job => {
-      this.isJobProcessing = job?.status === JobStatus.PROCESSING;
-    });
-
-    this.matIconRegistry.addSvgIcon(
-      'white-gemini-spark-icon',
-      this.setPath(`${this.path}/white-gemini-spark-icon.svg`),
-    );
+    const navigation = this.router.getCurrentNavigation?.();
+    const remixState =
+      navigation?.extras?.state?.['remixState'] ||
+      (typeof history !== 'undefined' ? history.state?.remixState : undefined);
+    if (remixState?.referenceAudio) {
+      this.pendingRemixState = remixState;
+    }
   }
 
   ngOnInit() {
     this.restoreState();
+    if (this.pendingRemixState?.referenceAudio) {
+      const {referenceAudio, lyriaModel, parentMediaItemId} =
+        this.pendingRemixState;
+      this.pendingRemixState = undefined;
+      if (typeof history !== 'undefined' && history.state?.remixState) {
+        const {remixState: _, ...restState} = history.state;
+        history.replaceState(restState, '');
+      }
+      const resolvedParentId =
+        parentMediaItemId ??
+        (referenceAudio.type === 'media_item' ? referenceAudio.id : null);
+      this.applyAudioIteration(referenceAudio, lyriaModel, resolvedParentId);
+    }
   }
 
   saveState() {
     this.audioStateService.updateState({
       model: this.selectedModel,
+      lyriaModel: this.lyriaModel,
+      ttsModel: this.ttsModel(),
       prompt: this.prompt,
       negativePrompt: this.negativePrompt,
       seed: this.seed,
       sampleCount: this.sampleCount,
-      selectedLanguage: this.selectedLanguage,
-      selectedVoice: this.selectedVoice,
+      enhancePrompt: this.enhancePrompt,
+      selectedLanguage: this.selectedLanguage(),
+      selectedVoice: this.selectedVoice(),
     });
   }
 
   private restoreState() {
     const state = this.audioStateService.getState();
     this.selectedModel = state.model as UiModelType;
+    this.lyriaModel = state.lyriaModel || DEFAULT_LYRIA_MODEL;
+    this.ttsModel.set(
+      state.ttsModel ||
+        (this.selectedModel === 'chirp'
+          ? GenerationModelEnum.CHIRP_3
+          : DEFAULT_TTS_MODEL),
+    );
     this.prompt = state.prompt;
     this.negativePrompt = state.negativePrompt;
+    this.negativePhrases = this.negativePrompt
+      ? this.negativePrompt
+          .split(',')
+          .map(p => p.trim())
+          .filter(Boolean)
+      : [];
     this.seed = state.seed;
     this.sampleCount = state.sampleCount;
-    this.selectedLanguage = state.selectedLanguage as LanguageEnum;
-    this.selectedVoice = state.selectedVoice as VoiceEnum;
+    this.enhancePrompt = Boolean(state.enhancePrompt);
+    this.selectedLanguage.set(state.selectedLanguage as LanguageEnum);
+    const restoredVoice = isVoiceEnum(state.selectedVoice)
+      ? state.selectedVoice
+      : VoiceEnum.PUCK;
+    this.selectedVoice.set(restoredVoice);
+    if (restoredVoice !== state.selectedVoice) {
+      this.saveState();
+    }
   }
 
-  private setPath(url: string): SafeResourceUrl {
-    return this.sanitizer.bypassSecurityTrustResourceUrl(url);
+  get selectedLyriaConfig(): GenerationModelConfig | undefined {
+    return this.selectedLyriaConfigSignal();
   }
 
-  onVoiceSelectionChange(value: string) {
-    if (value === 'add-new-voice') {
-      this.openAddVoiceDialog();
-      this.selectedVoice = '';
-    } else {
-      this.selectedVoice = value;
+  get lyriaSupportsSeed(): boolean {
+    return this.selectedLyriaConfig?.capabilities?.supportsSeed ?? false;
+  }
+
+  get lyriaMaxReferenceImages(): number {
+    return this.selectedLyriaConfig?.capabilities?.maxReferenceImages ?? 0;
+  }
+
+  get lyriaModelHint(): string {
+    return LYRIA_MODEL_HINTS[this.lyriaModel] ?? '';
+  }
+
+  addNegativePhrase(event: MatChipInputEvent): void {
+    const value = (event.value || '').trim();
+    if (value) this.negativePhrases.push(value);
+    this.negativePrompt = this.negativePhrases.join(', ');
+    event.chipInput?.clear();
+    this.saveState();
+  }
+
+  removeNegativePhrase(phrase: string): void {
+    const index = this.negativePhrases.indexOf(phrase);
+    if (index >= 0) this.negativePhrases.splice(index, 1);
+    this.negativePrompt = this.negativePhrases.join(', ');
+    this.saveState();
+  }
+
+  selectLanguage(code: LanguageEnum): void {
+    this.selectedLanguage.set(code);
+    this.saveState();
+  }
+
+  selectVoice(voiceId: VoiceEnum | string): void {
+    this.onVoiceSelectionChange(voiceId);
+  }
+
+  clearSeed(): void {
+    this.seed = undefined;
+    this.saveState();
+  }
+
+  onModeChanged(mode: string) {
+    this.selectedModel =
+      mode === 'Music'
+        ? 'lyria'
+        : this.ttsModel() === GenerationModelEnum.CHIRP_3
+          ? 'chirp'
+          : 'gemini-tts';
+    this.saveState();
+  }
+
+  onAudioModelSelected(model: GenerationModelConfig) {
+    if (!model?.value) return;
+    if (model.value.startsWith('lyria')) {
+      this.selectedModel = 'lyria';
+      this.onLyriaModelChange(model.value);
+      return;
+    }
+    this.ttsModel.set(model.value);
+    this.selectedModel =
+      model.value === GenerationModelEnum.CHIRP_3 ? 'chirp' : 'gemini-tts';
+    this.saveState();
+  }
+
+  onPromptChanged(value: string) {
+    this.prompt = value;
+    this.saveState();
+  }
+
+  onOutputsChanged(count: number) {
+    this.sampleCount = count;
+    this.saveState();
+  }
+
+  onLyriaModelChange(value: string) {
+    this.lyriaModel = value;
+    if (!this.lyriaSupportsSeed) {
+      this.seed = undefined;
+    }
+    if (this.referenceImages.length > this.lyriaMaxReferenceImages) {
+      this.referenceImages = this.referenceImages.slice(
+        0,
+        this.lyriaMaxReferenceImages,
+      );
     }
     this.saveState();
   }
 
-  openAddVoiceDialog() {
-    const dialogRef = this.dialog.open(AddVoiceDialogComponent, {
-      width: '500px',
+  openImageSelector() {
+    const maxRefs = this.lyriaMaxReferenceImages;
+    const remainingSlots = maxRefs - this.referenceImages.length;
+
+    if (remainingSlots <= 0) {
+      handleInfoSnackbar(
+        this.snackBar,
+        `You can only add up to ${maxRefs} reference images for this model.`,
+      );
+      return;
+    }
+
+    const dialogRef = this.dialog.open(ImageSelectorComponent, {
+      width: '90vw',
+      height: '80vh',
+      maxWidth: '90vw',
+      data: {
+        mimeType: 'image/*',
+        assetType: AssetTypeEnum.GENERIC_IMAGE,
+        multiSelect: true,
+        maxSelection: remainingSlots,
+      },
+      panelClass: 'image-selector-dialog',
     });
 
-    dialogRef.afterClosed().subscribe(result => {
-      if (result) {
-        const newVoice: VoiceOption = {
-          id: `custom-${Date.now()}`, // In real app, this ID comes from backend
-          name: result.name,
-          type: 'custom',
+    dialogRef.afterClosed().subscribe((result: any) => {
+      if (!result) return;
+      (Array.isArray(result) ? result : [result]).forEach(res =>
+        this.processReferenceInput(res),
+      );
+    });
+  }
+
+  onReferenceImageDrop(event: DragEvent) {
+    event.preventDefault();
+    const files = event.dataTransfer?.files;
+    if (this.selectedModel !== 'lyria' || !files?.length) return;
+
+    const maxRefs = this.lyriaMaxReferenceImages;
+    let availableSlots =
+      maxRefs - this.referenceImages.length - this.uploadingReferenceCount;
+    if (availableSlots <= 0) {
+      handleInfoSnackbar(
+        this.snackBar,
+        `You can only add up to ${maxRefs} reference images for this model.`,
+      );
+      return;
+    }
+
+    for (let i = 0; i < files.length && availableSlots > 0; i++) {
+      const file = files[i];
+      if (!file.type.startsWith('image/')) continue;
+      availableSlots--;
+      this.uploadingReferenceCount++;
+      this.uploadingReferenceImageCount++;
+      this.sourceAssetService
+        .uploadAsset(file, {assetType: AssetTypeEnum.GENERIC_IMAGE})
+        .pipe(
+          finalize(() => {
+            this.uploadingReferenceCount = Math.max(
+              0,
+              this.uploadingReferenceCount - 1,
+            );
+            this.uploadingReferenceImageCount = Math.max(
+              0,
+              this.uploadingReferenceImageCount - 1,
+            );
+          }),
+          takeUntilDestroyed(this.destroyRef),
+        )
+        .subscribe({
+          next: (asset: SourceAssetResponseDto) => {
+            if (asset?.id) this.processReferenceInput(asset);
+          },
+          error: err =>
+            handleErrorSnackbar(this.snackBar, err, 'Upload reference image'),
+        });
+    }
+  }
+
+  clearReferenceImage(index: number, event: Event) {
+    event.stopPropagation();
+    if (index >= 0 && index < this.referenceImages.length) {
+      this.referenceImages.splice(index, 1);
+    }
+  }
+
+  private processReferenceInput(
+    result: MediaItemSelection | SourceAssetResponseDto,
+  ) {
+    if (
+      this.selectedModel !== 'lyria' ||
+      this.referenceImages.length >= this.lyriaMaxReferenceImages
+    ) {
+      return;
+    }
+
+    let previewUrl: string | null = null;
+    let sourceAssetId: number | undefined;
+    let sourceMediaItem: SourceMediaItemLink | undefined;
+
+    if (!('gcsUri' in result)) {
+      previewUrl =
+        result.mediaItem.presignedUrls?.[result.selectedIndex || 0] || null;
+      sourceMediaItem = {
+        mediaItemId: result.mediaItem.id,
+        mediaIndex: result.selectedIndex,
+        role: 'input',
+      };
+    } else {
+      previewUrl = result.presignedUrl || null;
+      sourceAssetId = result.id;
+    }
+    if (!previewUrl) return;
+
+    const isDuplicate = this.referenceImages.some(
+      img =>
+        Boolean(sourceAssetId && img.sourceAssetId === sourceAssetId) ||
+        Boolean(
+          sourceMediaItem &&
+            img.sourceMediaItem?.mediaItemId === sourceMediaItem.mediaItemId &&
+            img.sourceMediaItem?.mediaIndex === sourceMediaItem.mediaIndex,
+        ),
+    );
+    if (isDuplicate) {
+      handleInfoSnackbar(this.snackBar, 'This image is already selected.');
+      return;
+    }
+
+    this.referenceImages.push({previewUrl, sourceAssetId, sourceMediaItem});
+  }
+
+  openAudioSelectorForReference(): void {
+    if (this.selectedModel !== 'lyria') return;
+
+    const dialogRef = this.dialog.open(ImageSelectorComponent, {
+      width: '90vw',
+      height: '80vh',
+      maxWidth: '90vw',
+      data: {mimeType: 'audio/*', multiSelect: false},
+      panelClass: 'image-selector-dialog',
+    });
+
+    dialogRef.afterClosed().subscribe((result: any) => {
+      if (!result || this.selectedModel !== 'lyria') return;
+      const res = Array.isArray(result) ? result[0] : result;
+      if (!res) return;
+
+      if ('gcsUri' in res) {
+        this.parentMediaItemId = null;
+        this.referenceAudio = {
+          id: res.id,
+          type: 'source_asset',
+          name:
+            res.originalFilename ||
+            res.titles?.[0] ||
+            res.name ||
+            'Audio Reference',
+          index: 0,
         };
-        this.voices = [newVoice, ...this.voices];
-        this.selectedVoice = newVoice.id;
-        handleSuccessSnackbar(this.snackBar, 'Voice cloned successfully!');
+      } else if (res.mediaItem?.id) {
+        this.parentMediaItemId = null;
+        const index = res.selectedIndex ?? 0;
+        this.referenceAudio = {
+          id: res.mediaItem.id,
+          type: 'media_item',
+          name:
+            res.mediaItem.titles?.[index] ||
+            res.mediaItem.titles?.[0] ||
+            res.mediaItem.prompt ||
+            'Audio Reference',
+          index,
+        };
       }
     });
   }
 
-  // The Create button and the Enter handler both read this, so they cannot
-  // disagree about whether a submit is allowed.
-  get canGenerate(): boolean {
-    return !this.isJobProcessing && !this.isSubmitting;
+  onReferenceAudioDrop(event: DragEvent): void {
+    event.preventDefault();
+    if (this.selectedModel !== 'lyria') return;
+
+    const dt = event.dataTransfer;
+    const file =
+      dt?.files?.[0] ??
+      (dt?.items
+        ? (Array.from(dt.items)
+            .find(item => item.kind === 'file')
+            ?.getAsFile() ?? null)
+        : null);
+    if (!file) return;
+
+    const normalizedFile = this.normalizeDroppedAudioFile(file);
+    if (!normalizedFile) {
+      handleInfoSnackbar(
+        this.snackBar,
+        'Please drop a supported audio file (MP3, WAV, OGG, or WEBM).',
+      );
+      return;
+    }
+
+    this.uploadingReferenceCount++;
+    this.uploadingReferenceAudioCount++;
+    this.sourceAssetService
+      .uploadAsset(normalizedFile)
+      .pipe(
+        finalize(() => {
+          this.uploadingReferenceCount = Math.max(
+            0,
+            this.uploadingReferenceCount - 1,
+          );
+          this.uploadingReferenceAudioCount = Math.max(
+            0,
+            this.uploadingReferenceAudioCount - 1,
+          );
+        }),
+        takeUntilDestroyed(this.destroyRef),
+      )
+      .subscribe({
+        next: (asset: SourceAssetResponseDto) => {
+          if (asset?.id && this.selectedModel === 'lyria') {
+            this.parentMediaItemId = null;
+            this.referenceAudio = {
+              id: asset.id,
+              type: 'source_asset',
+              name:
+                asset.originalFilename ||
+                asset.titles?.[0] ||
+                normalizedFile.name ||
+                'Audio Reference',
+              index: 0,
+            };
+          }
+        },
+        error: err =>
+          handleErrorSnackbar(this.snackBar, err, 'Upload reference audio'),
+      });
   }
 
-  onPromptEnter(event: Event) {
-    const keyEvent = event as KeyboardEvent;
-    if (!isSubmitEnter(keyEvent)) return;
-    event.preventDefault();
-    // A held Enter must neither resubmit nor fill the prompt with newlines.
-    if (keyEvent.repeat) return;
-    if (this.canGenerate) this.generate();
+  clearReferenceAudio(event: Event): void {
+    event.stopPropagation();
+    this.referenceAudio = null;
+    this.parentMediaItemId = null;
+  }
+
+  private normalizeDroppedAudioFile(file: File): File | null {
+    const rawType = (file.type || '').trim().toLowerCase();
+    const ext =
+      /\.([a-z0-9]+)$/i.exec(file.name || '')?.[1].toLowerCase() ?? '';
+    const mime = SUPPORTED_AUDIO_MIMES[rawType] ?? AUDIO_EXT_MIMES[ext];
+    if (!mime) return null;
+    return mime === file.type
+      ? file
+      : new File([file], file.name, {type: mime});
+  }
+
+  onVoiceSelectionChange(value: VoiceEnum | string) {
+    this.selectedVoice.set(normalizeVoice(value));
+    this.saveState();
   }
 
   generate() {
-    this.isLoading = true;
-    this.mediaItem = null; // Clear previous result
+    if (this.isLoading) return;
+    if (this.uploadingReferenceCount > 0) {
+      handleInfoSnackbar(
+        this.snackBar,
+        'Please wait for reference files to finish uploading.',
+      );
+      return;
+    }
+    if (!this.prompt.trim()) {
+      handleInfoSnackbar(
+        this.snackBar,
+        'Please enter a prompt to generate audio.',
+      );
+      return;
+    }
 
-    const activeWorkspaceId = this.workspaceStateService.getActiveWorkspaceId();
-    if (!activeWorkspaceId) {
+    this.showErrorOverlay = true;
+    this.isLoading = true;
+
+    const {workspaceId} = this.workspaceStateService.getTargetWorkspaceParam();
+    if (!workspaceId) {
+      this.isLoading = false;
       handleErrorSnackbar(
         this.snackBar,
         {message: 'Please select a workspace first.'},
@@ -292,45 +780,66 @@ export class AudioComponent implements OnInit {
       return;
     }
 
-    // 1. Determine specific backend model based on UI selection
-    let backendModel: GenerationModelEnum;
+    const isLyria = this.selectedModel === 'lyria';
+    const backendModel = (
+      isLyria
+        ? this.lyriaModel
+        : this.selectedModel === 'chirp'
+          ? GenerationModelEnum.CHIRP_3
+          : this.ttsModel() || GenerationModelEnum.GEMINI_2_5_FLASH_TTS
+    ) as GenerationModelEnum;
 
-    if (this.selectedModel === 'lyria') {
-      backendModel = GenerationModelEnum.LYRIA_002;
-    } else if (this.selectedModel === 'chirp') {
-      backendModel = GenerationModelEnum.CHIRP_3;
-    } else {
-      // Default to Flash TTS for Gemini selection
-      backendModel = GenerationModelEnum.GEMINI_2_5_FLASH_TTS;
+    const sourceAssetIds: number[] = [];
+    const sourceMediaItems: SourceMediaItemLink[] = [];
+    if (isLyria && this.lyriaMaxReferenceImages > 0) {
+      for (const img of this.referenceImages) {
+        if (img.sourceMediaItem) sourceMediaItems.push(img.sourceMediaItem);
+        else if (img.sourceAssetId) sourceAssetIds.push(img.sourceAssetId);
+      }
     }
 
-    // 2. Construct the generic DTO
+    const parentMediaItemId =
+      isLyria &&
+      this.parentMediaItemId !== null &&
+      this.referenceAudio?.type === 'media_item' &&
+      this.referenceAudio.id === this.parentMediaItemId
+        ? this.parentMediaItemId
+        : undefined;
+
     const request: CreateAudioDto = {
       model: backendModel,
       prompt: this.prompt,
-      workspaceId: activeWorkspaceId,
-      // Optional fields (backend ignores them if not relevant to the specific model)
-      negativePrompt:
-        this.selectedModel === 'lyria' ? this.negativePrompt : undefined,
-      seed: this.selectedModel === 'lyria' ? this.seed : undefined,
+      workspaceId,
+      negativePrompt: isLyria ? this.negativePrompt : undefined,
+      seed:
+        isLyria && this.lyriaSupportsSeed
+          ? (this.seed ?? undefined)
+          : undefined,
       sampleCount: this.sampleCount,
-      languageCode:
-        this.selectedModel !== 'lyria'
-          ? (this.selectedLanguage as LanguageEnum)
+      enhancePrompt: isLyria ? this.enhancePrompt : false,
+      sourceAssetIds: sourceAssetIds.length ? sourceAssetIds : undefined,
+      sourceMediaItems: sourceMediaItems.length ? sourceMediaItems : undefined,
+      referenceAudio:
+        isLyria && this.referenceAudio
+          ? {
+              id: this.referenceAudio.id,
+              type: this.referenceAudio.type,
+              index: this.referenceAudio.index,
+            }
           : undefined,
-      voiceName:
-        this.selectedModel !== 'lyria'
-          ? (this.selectedVoice as VoiceEnum)
-          : undefined,
+      ...(parentMediaItemId !== undefined ? {parentMediaItemId} : {}),
+      languageCode: !isLyria ? this.selectedLanguage() : undefined,
+      voiceName: !isLyria ? this.selectedVoice() : undefined,
     };
 
     this.saveState();
-    this.audioUrl = null;
 
-    this.isSubmitting = true;
     this.searchService
       .startAudioGeneration(request)
-      .pipe(finalize(() => (this.isSubmitting = false)))
+      .pipe(
+        finalize(() => (this.isLoading = false)),
+        takeUntilDestroyed(this.destroyRef),
+      )
       .subscribe({
         error: (error: any) => {
           handleErrorSnackbar(this.snackBar, error, 'Generation');
@@ -339,79 +848,93 @@ export class AudioComponent implements OnInit {
       });
   }
 
-  // --- Player Logic ---
   closeErrorOverlay() {
     this.showErrorOverlay = false;
     this.searchService.clearActiveAudioJob();
   }
 
-  togglePlay() {
-    const audio = this.audioPlayerRef.nativeElement;
-    if (audio.paused) {
-      void audio.play();
-      this.isPlaying = true;
-    } else {
-      audio.pause();
-      this.isPlaying = false;
+  handleIterateAudio(event: {
+    mediaItem: MediaItem;
+    selectedIndex: number;
+  }): void {
+    if (!event.mediaItem?.id) return;
+    const {referenceAudio, lyriaModel, parentMediaItemId} =
+      buildAudioIterationRemixState(
+        event.mediaItem as any,
+        event.selectedIndex,
+      );
+    this.applyAudioIteration(
+      referenceAudio,
+      lyriaModel,
+      parentMediaItemId ?? null,
+    );
+    handleInfoSnackbar(
+      this.snackBar,
+      `Attached "${referenceAudio.name}" as Audio Ref — describe your next change below.`,
+    );
+  }
+
+  private applyAudioIteration(
+    referenceAudio: AudioReferenceSelection,
+    lyriaModel?: string,
+    parentMediaItemId: number | null = null,
+  ): void {
+    this.selectedModel = 'lyria';
+    if (lyriaModel && this.lyriaModels.some(m => m.value === lyriaModel)) {
+      this.onLyriaModelChange(lyriaModel);
     }
+    this.referenceAudio = referenceAudio;
+    this.parentMediaItemId =
+      referenceAudio.type === 'media_item'
+        ? (parentMediaItemId ?? referenceAudio.id)
+        : null;
+    this.referenceImages = [];
+    this.prompt = '';
+    this.seed = undefined;
+    this.saveState();
+    this.focusPromptBox();
   }
 
-  onTimeUpdate() {
-    const audio = this.audioPlayerRef.nativeElement;
-    if (audio.duration) {
-      this.progressValue = (audio.currentTime / audio.duration) * 100;
-      this.currentTime = this.formatTime(audio.currentTime);
-    }
-  }
-
-  seek(value: number) {
-    const audio = this.audioPlayerRef.nativeElement;
-    if (audio.duration) {
-      audio.currentTime = (value / 100) * audio.duration;
-    }
-  }
-
-  onAudioLoaded() {
-    const audio = this.audioPlayerRef.nativeElement;
-    this.isPlaying = false;
-    this.duration = this.formatTime(audio.duration);
-  }
-
-  onAudioEnded() {
-    this.isPlaying = false;
-    this.progressValue = 0;
-    this.currentTime = '0:00';
-  }
-
-  private formatTime(seconds: number): string {
-    if (isNaN(seconds)) return '0:00';
-    const mins = Math.floor(seconds / 60);
-    const secs = Math.floor(seconds % 60);
-    return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+  private focusPromptBox(): void {
+    setTimeout(() => {
+      const textarea =
+        this.promptBoxHost?.nativeElement?.querySelector('textarea');
+      if (!textarea) return;
+      textarea.scrollIntoView?.({behavior: 'smooth', block: 'center'});
+      textarea.focus();
+    }, 0);
   }
 
   deleteGeneratedMedia() {
-    if (!this.mediaItem?.id) return;
+    this.activeAudioJob$.pipe(first()).subscribe(job => {
+      const workspaceId =
+        job?.workspaceId ?? this.workspaceStateService.getActiveWorkspaceId();
+      if (!job?.id || workspaceId === null || workspaceId === undefined) return;
 
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
-    if (workspaceId === null) return;
-
-    const confirmDelete = confirm(
-      'Are you sure you want to delete this generation result?',
-    );
-    if (!confirmDelete) return;
-
-    this.galleryService
-      .bulkDelete([{id: this.mediaItem.id, type: 'media_item'}], workspaceId)
-      .subscribe({
-        next: () => {
-          handleSuccessSnackbar(this.snackBar, 'Audio deleted successfully');
-          this.mediaItem = null;
-          this.searchService.clearActiveAudioJob();
-        },
-        error: err => {
-          handleErrorSnackbar(this.snackBar, err, 'Delete result');
-        },
-      });
+      this.dialog
+        .open(ConfirmationDialogComponent, {
+          data: {
+            title: 'Delete Audio',
+            message: 'Are you sure you want to delete this generation result?',
+          },
+        })
+        .afterClosed()
+        .subscribe(result => {
+          if (!result) return;
+          this.galleryService
+            .bulkDelete([{id: job.id, type: 'media_item'}], workspaceId)
+            .subscribe({
+              next: () => {
+                handleSuccessSnackbar(
+                  this.snackBar,
+                  'Audio deleted successfully',
+                );
+                this.searchService.clearActiveAudioJob();
+              },
+              error: err =>
+                handleErrorSnackbar(this.snackBar, err, 'Delete result'),
+            });
+        });
+    });
   }
 }

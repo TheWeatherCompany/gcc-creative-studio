@@ -155,10 +155,6 @@ export class VtoComponent implements OnInit, AfterViewInit {
     private galleryService: GalleryService,
   ) {
     this.activeVtoJob$ = this.searchService.activeVtoJob$;
-    this.matIconRegistry.addSvgIcon(
-      'mobile-white-gemini-spark-icon',
-      this.setPath(`${this.path}/mobile-white-gemini-spark-icon.svg`),
-    );
 
     this.firstFormGroup = this._formBuilder.group({
       modelType: ['female', Validators.required],
@@ -291,12 +287,6 @@ export class VtoComponent implements OnInit, AfterViewInit {
     }
   }
 
-  private path = '../../assets/images';
-
-  private setPath(url: string): SafeResourceUrl {
-    return this.sanitizer.bypassSecurityTrustResourceUrl(url);
-  }
-
   private loadVtoAssets(): void {
     this.isLoading = true;
     this.http
@@ -406,10 +396,18 @@ export class VtoComponent implements OnInit, AfterViewInit {
     file: File,
     assetType?: AssetTypeEnum,
   ): Observable<SourceAssetResponseDto> {
-    return this.sourceAssetService.uploadAsset(file, {
-      assetType: assetType,
-      scope: AssetScopeEnum.PRIVATE,
-    });
+    const uploadWorkspaceId =
+      this.workspaceStateService.personalWorkspaceId() ??
+      this.workspaceStateService.getActiveWorkspaceId();
+    return this.sourceAssetService.uploadAsset(
+      file,
+      {
+        assetType: assetType,
+        scope: AssetScopeEnum.PRIVATE,
+      },
+      uploadWorkspaceId,
+      null,
+    );
   }
 
   onModelFileAdded(file: File) {
@@ -477,9 +475,11 @@ export class VtoComponent implements OnInit, AfterViewInit {
 
     this.isLoading = true;
 
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
+    const {workspaceId, contextWorkspaceId} =
+      this.workspaceStateService.getReferencedGenerationWorkspaceParams();
 
     if (!workspaceId) {
+      this.isLoading = false;
       handleErrorSnackbar(
         this._snackBar,
         {message: 'Workspace ID is missing'},
@@ -488,10 +488,14 @@ export class VtoComponent implements OnInit, AfterViewInit {
       return;
     }
 
+    const parentMediaItemId =
+      selectedModel?.inputLink?.sourceMediaItem?.mediaItemId;
     const payload: VtoRequest = {
       numberOfMedia: 4, // Defaulting to 4 as per DTO
       personImage: selectedModel.inputLink,
-      workspaceId: workspaceId,
+      workspaceId,
+      contextWorkspaceId,
+      ...(parentMediaItemId !== undefined ? {parentMediaItemId} : {}),
     };
 
     if (this.selectedTop) payload.topImage = this.selectedTop.inputLink;
@@ -504,8 +508,7 @@ export class VtoComponent implements OnInit, AfterViewInit {
       .startVtoGeneration(payload)
       .pipe(finalize(() => (this.isLoading = false)))
       .subscribe({
-        next: (initialResponse: MediaItem) => {
-          console.log('VTO job started successfully:', initialResponse);
+        next: () => {
           // UI will update via activeVtoJob$ observable
         },
         error: err => {
@@ -744,8 +747,10 @@ export class VtoComponent implements OnInit, AfterViewInit {
   deleteGeneratedMedia() {
     if (!this.imagenDocuments?.id) return;
 
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
-    if (workspaceId === null) return;
+    const workspaceId =
+      this.imagenDocuments.workspaceId ??
+      this.workspaceStateService.getActiveWorkspaceId();
+    if (workspaceId === null || workspaceId === undefined) return;
 
     const confirmDelete = confirm(
       'Are you sure you want to delete this try-on result?',

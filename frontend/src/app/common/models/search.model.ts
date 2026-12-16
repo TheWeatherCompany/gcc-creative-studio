@@ -14,6 +14,28 @@
  * limitations under the License.
  */
 
+import {ResolutionTier} from '../config/model-config';
+import {MediaItem} from './media-item.model';
+
+export interface CleanUpscaleRequest {
+  workspaceId: number;
+  targetResolution: '2K' | '4K' | '8K';
+  mediaItemIds?: number[];
+  sourceAssetIds?: number[];
+  inlineImagesBase64?: string[];
+  folderId?: number | null;
+  parentMediaItemId?: number | null;
+}
+
+export interface CleanUpscaleResponse {
+  batchId: string;
+  items: MediaItem[];
+}
+
+export type ImagenBackgroundMode = 'AUTO' | 'OPAQUE' | 'TRANSPARENT';
+export type ImagenOutputFormat = 'AUTO' | 'PNG' | 'JPEG';
+export type ImagenThinkingLevel = 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH';
+
 export type ImagenRequest = {
   prompt: string;
   generationModel: string;
@@ -25,19 +47,25 @@ export type ImagenRequest = {
   lighting?: string | null;
   composition?: string | null;
   addWatermark: boolean;
-  upscaleFactor?: '' | 'x2' | 'x4';
+  upscaleFactor?: '' | 'x2' | 'x3' | 'x4';
   sourceAssetIds?: number[];
   sourceMediaItems?: SourceMediaItemLink[];
   workspaceId?: number;
+  contextWorkspaceId?: number;
+  parentMediaItemId?: number | null;
   useBrandGuidelines: boolean;
   enhancePrompt?: boolean;
   googleSearch?: boolean;
-  /**
-   * Sampling temperature for Gemini image models. Undefined means the
-   * model's own default. Imagen and Gemini Omni do not accept it.
-   */
-  temperature?: number;
-  resolution?: '1K' | '2K' | '4K';
+  resolution?: ResolutionTier;
+  referenceVideo?: AssetReferenceDto | null;
+  externalUrl?: string | null;
+  folderId?: number | null;
+  background?: ImagenBackgroundMode | null;
+  outputFormat?: ImagenOutputFormat | null;
+  thinkingLevel?: ImagenThinkingLevel | null;
+  imageSearch?: boolean;
+  urlContext?: boolean;
+  ultraHighReferenceDetail?: boolean;
 };
 
 export type SourceMediaItemLink = {
@@ -81,11 +109,11 @@ export type VeoRequest = {
   sourceVideoAssetId?: AssetReferenceDto;
   sourceMediaItems?: SourceMediaItemLink[];
   workspaceId?: number;
+  contextWorkspaceId?: number;
   useBrandGuidelines: boolean;
   enhancePrompt?: boolean;
   referenceImages?: ReferenceImageDto[];
-  referenceVideo?: AssetReferenceDto | null;
-  referenceAudio?: AssetReferenceDto | null;
+  referenceVideos?: AssetReferenceDto[];
   parentMediaItemId?: number | null;
   parentMediaIndex?: number;
   resolution?: '1K' | '2K' | '4K';
@@ -134,6 +162,7 @@ export interface GallerySearchDto {
   status?: string;
   workspaceId?: number;
   includeDeleted?: boolean;
+  includeExternal?: boolean;
   startDate?: string;
   endDate?: string;
   itemType?: string;
@@ -141,7 +170,6 @@ export interface GallerySearchDto {
   tags?: string[];
   folderId?: number;
   isRoot?: boolean;
-  favoritesOnly?: boolean;
 }
 
 export interface GalleryFiltersState {
@@ -153,19 +181,11 @@ export interface GalleryFiltersState {
   itemType: string;
   tags: string[];
   onlyMyMedia: boolean;
-  favoritesOnly: boolean;
 }
 
 export interface ReferenceVideo {
   id: number;
   type: 'source_asset' | 'media_item';
   previewUrl: string;
-  index?: number;
-}
-
-export interface ReferenceAudio {
-  id: number;
-  type: 'source_asset' | 'media_item';
-  name: string;
   index?: number;
 }

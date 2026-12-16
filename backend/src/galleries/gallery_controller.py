@@ -19,17 +19,25 @@ from src.common.dto.pagination_response_dto import PaginationResponseDto
 from src.galleries.dto.bulk_copy_dto import BulkCopyDto
 from src.galleries.dto.bulk_delete_dto import BulkDeleteDto
 from src.galleries.dto.bulk_download_dto import BulkDownloadDto
-from src.galleries.dto.bulk_move_dto import (
-    BulkMoveDto,
-    BulkMoveResponseDto,
-)
+from src.galleries.dto.bulk_move_dto import BulkMoveDto
 from src.galleries.dto.gallery_response_dto import MediaItemResponse
 from src.galleries.dto.gallery_search_dto import GallerySearchDto
+from src.galleries.dto.promote_dto import (
+    PromoteItemsDto,
+    PromoteResponseDto,
+    PromoteTargetsRequestDto,
+    PromoteTargetWorkspaceDto,
+)
 from src.galleries.dto.unified_gallery_response import (
+    RevisionHistoryResponseDto,
     UnifiedGalleryItemResponse,
 )
-from src.favorites.dto.favorite_response_dto import FavoriteResponseDto
 from src.galleries.gallery_service import GalleryService
+from src.galleries.promotion_service import PromotionService
+from src.galleries.revision_service import RevisionService
+from src.lineage.dto.lineage_dto import ItemLineageResponseDto
+from src.lineage.lineage_service import LineageService
+from src.lineage.schema.item_lineage_model import LineageItemTypeEnum
 from src.users.user_model import UserModel, UserRoleEnum
 from src.workspaces.workspace_auth_guard import WorkspaceAuth
 
@@ -109,36 +117,50 @@ async def get_single_gallery_item(
     return item
 
 
-@router.post("/item/{item_id}/favorite", response_model=FavoriteResponseDto)
-async def favorite_gallery_item(
+@router.get(
+    "/item/{item_id}/revisions",
+    response_model=RevisionHistoryResponseDto,
+)
+async def get_gallery_item_revisions(
     item_id: int,
     current_user: UserModel = Depends(get_current_user),
-    service: GalleryService = Depends(),
+    revision_service: RevisionService = Depends(),
 ):
-    """Favorite a media item for the current user (idempotent).
+    """Returns revision stack history for a media item."""
+    return await revision_service.get_revisions(
+        item_id=item_id, current_user=current_user
+    )
 
-    Returns the resulting favorite state for this user.
-    """
-    return await service.favorite_item(
+
+@router.get(
+    "/lineage/{item_type}/{item_id}",
+    response_model=ItemLineageResponseDto,
+)
+async def get_gallery_item_lineage(
+    item_type: LineageItemTypeEnum,
+    item_id: int,
+    current_user: UserModel = Depends(get_current_user),
+    lineage_service: LineageService = Depends(),
+):
+    """Returns the primary ancestor spine and derived items for a gallery item or source asset."""
+    return await lineage_service.get_item_lineage(
+        item_type=item_type,
         item_id=item_id,
         current_user=current_user,
     )
 
 
-@router.delete("/item/{item_id}/favorite", response_model=FavoriteResponseDto)
-async def unfavorite_gallery_item(
+@router.get("/item/{item_id}/audio-analysis")
+async def get_gallery_item_audio_analysis(
     item_id: int,
     current_user: UserModel = Depends(get_current_user),
     service: GalleryService = Depends(),
 ):
-    """Remove the current user's favorite on a media item (idempotent).
-
-    Returns the resulting favorite state for this user.
-    """
-    return await service.unfavorite_item(
-        item_id=item_id,
-        current_user=current_user,
+    """Returns ``audioAnalysis`` for a single media item without signing URLs."""
+    audio_analysis = await service.get_media_audio_analysis(
+        item_id=item_id, current_user=current_user
     )
+    return {"audioAnalysis": audio_analysis}
 
 
 @router.post("/bulk-delete")
@@ -195,7 +217,7 @@ async def bulk_copy_items(
     )
 
 
-@router.post("/bulk-move", response_model=BulkMoveResponseDto)
+@router.post("/bulk-move")
 async def bulk_move_items(
     bulk_move_dto: BulkMoveDto,
     current_user: UserModel = Depends(get_current_user),
@@ -204,5 +226,34 @@ async def bulk_move_items(
     """Bulk move media items, source assets, and folders to another workspace."""
     return await service.bulk_move(
         bulk_move_dto=bulk_move_dto,
+        current_user=current_user,
+    )
+
+
+@router.post(
+    "/promote-targets",
+    response_model=list[PromoteTargetWorkspaceDto],
+)
+async def list_promote_targets(
+    request_dto: PromoteTargetsRequestDto,
+    current_user: UserModel = Depends(get_current_user),
+    promotion_service: PromotionService = Depends(),
+):
+    """Lists shared workspaces the user can promote selected items into."""
+    return await promotion_service.get_promote_targets(
+        request_dto=request_dto,
+        current_user=current_user,
+    )
+
+
+@router.post("/promote", response_model=PromoteResponseDto)
+async def promote_items(
+    promote_dto: PromoteItemsDto,
+    current_user: UserModel = Depends(get_current_user),
+    promotion_service: PromotionService = Depends(),
+):
+    """Promotes curated personal creations and folders into a shared workspace."""
+    return await promotion_service.promote_items(
+        dto=promote_dto,
         current_user=current_user,
     )

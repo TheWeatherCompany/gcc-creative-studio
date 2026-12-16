@@ -13,8 +13,6 @@
 # limitations under the License.
 
 
-import logging
-
 from fastapi import Depends
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,9 +22,6 @@ from src.common.dto.pagination_response_dto import PaginationResponseDto
 from src.database import get_db
 from src.users.dto.user_search_dto import UserSearchDto
 from src.users.user_model import User, UserModel
-
-
-logger = logging.getLogger(__name__)
 
 
 class UserRepository(BaseRepository[User, UserModel]):
@@ -40,41 +35,21 @@ class UserRepository(BaseRepository[User, UserModel]):
         email: str,
         include_deleted: bool = False,
     ) -> UserModel | None:
-        """Finds a single user by their email address, ignoring case.
-
-        Case-insensitive on purpose. Addresses are not case-sensitive in
-        practice, but the unique index on `email` compares exact strings, so
-        an exact match here would happily let one person exist twice under
-        two spellings. Matching on lower() also picks up rows written before
-        addresses were normalised on the way in.
-
-        Duplicates that already exist are reported rather than raised on:
-        MultipleResultsFound during a login would read as a total outage,
-        when the correct response is to merge two rows out of hours.
-
-        include_deleted lets the soft-deleted row through the global filter
-        (src/common/events.py). Live rows sort first, so a deleted spelling
-        never shadows an active account, and only a second live row counts
-        as a duplicate.
-        """
+        """Finds a single user by their email address (case-insensitive)."""
+        normalized_email = email.strip().lower()
         result = await self.db.execute(
             select(self.model)
-            .where(func.lower(self.model.email) == email.strip().lower())
-            .order_by(self.model.deleted_at.is_(None).desc(), self.model.id)
+            .where(func.lower(self.model.email) == normalized_email)
+            .order_by(
+                self.model.deleted_at.is_(None).desc(), self.model.id.asc()
+            )
+            .limit(1)
             .execution_options(include_deleted=include_deleted),
         )
-        users = result.scalars().all()
-        if not users:
+        user = result.scalars().first()
+        if not user:
             return None
-        if len(users) > 1 and users[1].deleted_at is None:
-            logger.warning(
-                "%d rows share the address %s under different spellings. "
-                "Using the oldest, id=%s; the duplicates need merging.",
-                len(users),
-                email,
-                users[0].id,
-            )
-        return self.schema.model_validate(users[0])
+        return self.schema.model_validate(user)
 
     async def query(
         self,

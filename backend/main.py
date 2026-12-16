@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 # Register SQLAlchemy event listeners
 from src.common import events  # noqa: F401
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from os import getenv
 
@@ -35,16 +36,12 @@ from src.audios.audio_controller import router as audio_router
 from src.brand_guidelines.brand_guideline_controller import (
     router as brand_guideline_router,
 )
-from src.common.log_utils import sanitize_for_log
-from src.common.generation_executor import fail_inflight_jobs
 from src.config.config_service import config_service
 from src.galleries.gallery_controller import router as gallery_router
 from src.generation_options.generation_options_controller import (
     router as generation_options_router,
 )
 from src.images.imagen_controller import router as imagen_router
-from src.jobs.dispatch import build_executor
-from src.jobs.internal_jobs_controller import router as internal_jobs_router
 from src.media_templates.media_templates_controller import (
     router as media_template_router,
 )
@@ -55,13 +52,18 @@ from src.source_assets.source_asset_controller import (
 from src.tags.tags_controller import router as tags_router
 from src.users.user_controller import router as user_router
 from src.videos.veo_controller import router as video_router
-from src.workbench.router import router as workbench_router
+from src.workbench.workbench_controller import router as workbench_router
 from src.workflows.workflow_controller import router as workflow_router
 from src.workflows_executor.workflows_executor_controller import (
     router as workflows_executor_router,
 )
 from src.workspaces.workspace_controller import router as workspace_router
+from src.agents.agent_controller import router as agent_router
 from src.folders.folder_controller import router as folder_router
+from src.projects.project_controller import (
+    projects_router,
+    storyboards_router,
+)
 
 
 def configure_cors(app):
@@ -103,26 +105,14 @@ async def lifespan(app: FastAPI):
     # --- Startup ---
     logger.info("Starting up application...")
 
-    # Refuse to serve on an unusable Okta configuration. Uncaught on purpose:
-    # every value it checks is otherwise read lazily per request, so a typo in
-    # OKTA_GROUP_ROLE_MAP would present as a 500 on every authenticated call
-    # with nothing at deploy time to point at it. Failing here means Cloud Run
-    # keeps traffic on the previous revision instead.
-    from src.auth.okta_verifier import validate_configuration
-
-    validate_configuration()
-
-    # Advisory only. Logs early if ADC looks broken, which saves guessing when
-    # the first Vertex or Storage call fails instead. It cannot gate startup:
-    # the check needs resourcemanager.projects.get, which the Cloud Run runtime
-    # service account is not granted, so in a deployed environment this is
-    # expected to warn. Locally it catches expired credentials.
+    # Initialize Firebase Admin SDK (Auth only)
     try:
-        from src.common.adc_health_check import check_adc_authentication
+        from src.auth.firebase_client_service import firebase_client
 
-        check_adc_authentication()
+        # Trigger initialization
+        _ = firebase_client
     except Exception as e:
-        logger.warning(f"ADC authentication check did not pass: {e}")
+        logger.error(f"Failed to initialize Firebase: {e}")
 
     # Run Database Migrations
     try:
@@ -135,30 +125,46 @@ async def lifespan(app: FastAPI):
         raise e
 
     logger.info("Creating ThreadPoolExecutor...")
-    # Create the pool and attach it to the app's state. The worker count is
-    # env-overridable via GENERATION_MAX_WORKERS. Note the real ceiling is the
-    # Vertex Veo per-project/region online-prediction quota, not this pool:
-    # raising it beyond ~4 requires confirmed quota headroom, otherwise the
-    # extra workers simply contend for the same quota.
-    # That holds for the default in-process mode. With
-    # JOB_DISPATCH_MODE=cloud_tasks, generation jobs only enqueue here and run
-    # on the worker; the queue's max_concurrent_dispatches (Terraform) is the
-    # quota guard. Brand guidelines still run on this pool.
-    app.state.executor = build_executor()
+    # Create the pool and attach it to the app's state
+    app.state.executor = ThreadPoolExecutor(max_workers=8)
 
-    yield
+    # Register workflow session store + dispatcher hooks.
+    from src.auth.auth_guard import (
+        clear_post_auth_hooks,
+        register_post_auth_hook,
+    )
+    from src.auth.iam_signer_credentials_service import (
+        shutdown_signing_executor,
+    )
+    from src.workflows.queue.run_state_service import set_dispatch_hook
+    from src.workflows.queue.workflow_dispatcher import (
+        drain_post_auth_tasks,
+        run_default_dispatch,
+        schedule_post_auth_session,
+    )
+
+    register_post_auth_hook(schedule_post_auth_session)
+    set_dispatch_hook(run_default_dispatch)
+
+    try:
+        yield
+    finally:
+        clear_post_auth_hooks()
+        set_dispatch_hook(None)
+        await drain_post_auth_tasks()
+        shutdown_signing_executor()
 
     logger.info("Application shutdown terminating")
 
-    # Fail this process's in-flight jobs first: shutdown(wait=True) blocks
-    # until running jobs return, and on Cloud Run SIGKILL usually lands before
-    # that. The shared engine is never disposed here, so it is still usable.
-    await fail_inflight_jobs(app.state.executor.inflight_job_ids())
-
     logger.info("Closing ThreadPoolExecutor...")
-    # Queued jobs were just marked failed, so don't start them.
-    app.state.executor.shutdown(wait=True, cancel_futures=True)
-    # Your shutdown logic here, e.g., closing database connections
+    app.state.executor.shutdown(wait=True)
+    logger.info("Closing Cloud SQL Python Connector...")
+    try:
+        from src.database import cleanup_connector
+
+        await cleanup_connector()
+    except Exception as e:
+        logger.error(f"Error during database connector cleanup: {e}")
 
 
 app = FastAPI(
@@ -176,10 +182,7 @@ async def generic_exception_handler(request: Request, exc: Exception):
     """
     # Log the full error for debugging purposes
     logger.error(
-        "Unhandled exception for request %s %s: %s",
-        request.method,
-        sanitize_for_log(request.url),
-        sanitize_for_log(exc),
+        f"Unhandled exception for request {request.method} {request.url}: {exc}",
         exc_info=True,
     )
 
@@ -193,11 +196,6 @@ async def generic_exception_handler(request: Request, exc: Exception):
 @app.get("/", tags=["Health Check"])
 async def root():
     return "You are calling Creative Studio Backend"
-
-
-@app.get("/api/version", tags=["Health Check"])
-def version():
-    return "v0.0.1"
 
 
 configure_cors(app)
@@ -218,5 +216,7 @@ app.include_router(brand_guideline_router)
 app.include_router(workflow_router)
 app.include_router(workflows_executor_router)
 app.include_router(workbench_router)
+app.include_router(agent_router)
+app.include_router(storyboards_router)
+app.include_router(projects_router)
 app.include_router(folder_router)
-app.include_router(internal_jobs_router)

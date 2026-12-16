@@ -14,13 +14,15 @@
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.common.base_dto import BaseDto
 
 
 class BatchExecutionItemDto(BaseModel):
     """Represents a single row of execution arguments."""
+
+    model_config = ConfigDict(extra="forbid")
 
     row_index: int = Field(
         ...,
@@ -42,11 +44,14 @@ class BatchExecutionRequestDto(BaseDto):
 
 
 class BatchItemResultDto(BaseModel):
-    """Result of a single batch item execution."""
+    """Result of a single batch item submission."""
 
     row_index: int
+    run_id: str | None = None
     execution_id: str | None = None
     status: str = Field(..., description="SUCCESS or FAILED")
+    run_status: str | None = None
+    queue_reason: str | None = None
     error: str | None = None
 
 

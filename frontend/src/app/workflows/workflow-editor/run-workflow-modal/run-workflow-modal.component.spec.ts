@@ -13,8 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import {CommonModule} from '@angular/common';
-import {Injector, NO_ERRORS_SCHEMA} from '@angular/core';
+
+import {NO_ERRORS_SCHEMA} from '@angular/core';
 import {ComponentFixture, TestBed} from '@angular/core/testing';
 import {ReactiveFormsModule} from '@angular/forms';
 import {
@@ -22,147 +22,371 @@ import {
   MatDialog,
   MatDialogRef,
 } from '@angular/material/dialog';
-import {MatSnackBarModule} from '@angular/material/snack-bar';
-import {Subject, throwError} from 'rxjs';
-
-import {setAppInjector} from '../../../app-injector';
-import {NotificationService} from '../../../common/services/notification.service';
-import {
-  SourceAssetResponseDto,
-  SourceAssetService,
-} from '../../../common/services/source-asset.service';
-import {FileDropDirective} from '../../../common/upload/file-drop.directive';
+import {By} from '@angular/platform-browser';
+import {of} from 'rxjs';
+import {FolderSelectionResult} from '../../../common/models/folder.model';
+import {SourceAssetService} from '../../../common/services/source-asset.service';
+import {RunFolderService} from '../../shared/run-folder.service';
+import {NodeTypes, StepStatusEnum, WorkflowStep} from '../../workflow.models';
 import {RunWorkflowModalComponent} from './run-workflow-modal.component';
 
 describe('RunWorkflowModalComponent', () => {
-  let fixture: ComponentFixture<RunWorkflowModalComponent>;
   let component: RunWorkflowModalComponent;
-  let uploadAsset: jasmine.Spy;
-  let notifications: jasmine.SpyObj<NotificationService>;
+  let fixture: ComponentFixture<RunWorkflowModalComponent>;
+  let mockSourceAssetService: jasmine.SpyObj<SourceAssetService>;
+  let mockDialog: jasmine.SpyObj<MatDialog>;
+  let mockDialogRef: jasmine.SpyObj<MatDialogRef<RunWorkflowModalComponent>>;
 
-  const png = () => new File(['x'], 'in.png', {type: 'image/png'});
-  const uploaded = {id: 9, presignedUrl: 'https://example.test/in.png'};
-
-  function dropOn(zone: number, file = png()): void {
-    const dt = new DataTransfer();
-    dt.items.add(file);
-    fixture.nativeElement
-      .querySelectorAll('.border-dashed')
-      [zone].dispatchEvent(
-        new DragEvent('drop', {
-          dataTransfer: dt,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
-  }
-
-  beforeEach(() => {
-    uploadAsset = jasmine.createSpy('uploadAsset');
-    notifications = jasmine.createSpyObj('NotificationService', ['show']);
-
-    TestBed.configureTestingModule({
-      declarations: [RunWorkflowModalComponent],
-      imports: [
-        CommonModule,
-        ReactiveFormsModule,
-        MatSnackBarModule,
-        FileDropDirective,
+  const mockUserInputStep: any = {
+    stepId: 'user_input',
+    type: 'user_input',
+    outputs: {
+      user_prompt: {type: 'text'},
+      input_image: {type: 'image'},
+      input_video: {type: 'video'},
+    },
+    settings: {
+      definitions: [
+        {id: 'def-1', name: 'User Prompt', type: 'text'},
+        {id: 'def-2', name: 'Input Image', type: 'image'},
+        {id: 'def-3', name: 'Input Video', type: 'video'},
       ],
+    },
+  };
+
+  beforeEach(async () => {
+    mockSourceAssetService = jasmine.createSpyObj('SourceAssetService', [
+      'uploadAsset',
+    ]);
+    mockDialog = jasmine.createSpyObj('MatDialog', ['open']);
+    mockDialogRef = jasmine.createSpyObj('MatDialogRef', ['close']);
+
+    await TestBed.configureTestingModule({
+      declarations: [RunWorkflowModalComponent],
+      imports: [ReactiveFormsModule],
       providers: [
-        {provide: NotificationService, useValue: notifications},
-        {provide: SourceAssetService, useValue: {uploadAsset}},
-        {provide: MatDialogRef, useValue: {close: () => {}}},
-        {provide: MatDialog, useValue: {open: () => {}}},
+        {provide: SourceAssetService, useValue: mockSourceAssetService},
+        {
+          provide: RunFolderService,
+          useValue: jasmine.createSpyObj<RunFolderService>('RunFolderService', [
+            'pickFolder',
+          ]),
+        },
+        {provide: MatDialog, useValue: mockDialog},
+        {provide: MatDialogRef, useValue: mockDialogRef},
         {
           provide: MAT_DIALOG_DATA,
-          useValue: {
-            userInputStep: {
-              outputs: {
-                first: {type: 'image'},
-                second: {type: 'image'},
-              },
-            },
-          },
+          useValue: {userInputStep: mockUserInputStep},
         },
       ],
       schemas: [NO_ERRORS_SCHEMA],
-    });
-    setAppInjector(TestBed.inject(Injector));
+    }).compileComponents();
 
     fixture = TestBed.createComponent(RunWorkflowModalComponent);
     component = fixture.componentInstance;
     fixture.detectChanges();
   });
 
-  it('fills the input the file was dropped on, and only that one', () => {
-    const upload = new Subject<SourceAssetResponseDto>();
-    uploadAsset.and.returnValue(upload);
+  it('should create and initialize form controls', () => {
+    expect(component).toBeTruthy();
+    expect(component.runForm.contains('user_prompt')).toBeTrue();
+    expect(component.runForm.contains('input_image')).toBeTrue();
+    expect(component.runForm.contains('input_video')).toBeTrue();
+  });
 
-    dropOn(1);
-    upload.next(uploaded as SourceAssetResponseDto);
-    fixture.detectChanges();
-
-    expect(uploadAsset).toHaveBeenCalledTimes(1);
-    expect(component.runForm.get('second')?.value).toEqual({
-      sourceAssetId: 9,
-      previewUrl: 'https://example.test/in.png',
+  it('should close dialog with form values on onRun when valid', () => {
+    component.runForm.get('user_prompt')?.setValue('Test prompt');
+    component.runForm.get('input_image')?.setValue({
+      previewUrl: 'https://example.com/test.png',
+      sourceAssetId: 1,
     });
-    expect(component.runForm.get('first')?.value).toBeNull();
+    component.runForm.get('input_video')?.setValue({
+      previewUrl: 'https://example.com/test.mp4',
+      sourceAssetId: 2,
+    });
+
+    component.onRun();
+    expect(mockDialogRef.close).toHaveBeenCalledWith(component.runForm.value);
   });
 
-  it('does not replace an image the input already holds', () => {
-    component.referenceImages['first'] = {sourceAssetId: 1, previewUrl: 'u'};
-
-    component.onReferenceFileAdded(png(), 'first');
-
-    expect(uploadAsset).not.toHaveBeenCalled();
+  it('should close dialog on onCancel', () => {
+    component.onCancel();
+    expect(mockDialogRef.close).toHaveBeenCalled();
   });
 
-  it('only offers the drop highlight on inputs that are still empty', () => {
-    component.referenceImages['first'] = {sourceAssetId: 1, previewUrl: 'u'};
-    fixture.detectChanges();
-    const [filled, empty] = Array.from<HTMLElement>(
-      fixture.nativeElement.querySelectorAll('.border-dashed'),
+  it('should set referenceImage previewUrl from SourceAsset with thumbnail', () => {
+    const mockAsset = {
+      id: 101,
+      gcsUri: 'gs://bucket/image.png',
+      presignedUrl: 'https://example.com/orig.png',
+      presignedThumbnailUrl: 'https://example.com/thumb.png',
+    };
+    mockDialog.open.and.returnValue({
+      afterClosed: () => of(mockAsset),
+    } as any);
+
+    component.openImageSelectorForReference('input_image');
+
+    expect(component.referenceImages['input_image']).toEqual({
+      sourceAssetId: 101,
+      previewUrl: 'https://example.com/thumb.png',
+    });
+    expect(component.runForm.get('input_image')?.value).toEqual({
+      sourceAssetId: 101,
+      previewUrl: 'https://example.com/thumb.png',
+    });
+  });
+
+  it('should set referenceMedia previewUrl from MediaItem selection for video', () => {
+    const mockMediaSelection = {
+      mediaItem: {
+        id: 202,
+        presignedUrls: ['https://example.com/media.mp4'],
+        presignedThumbnailUrls: ['https://example.com/media_thumb.png'],
+      },
+      selectedIndex: 0,
+    };
+    mockDialog.open.and.returnValue({
+      afterClosed: () => of(mockMediaSelection),
+    } as any);
+
+    component.openImageSelectorForReference('input_video');
+
+    expect(component.referenceImages['input_video']).toEqual({
+      previewUrl: 'https://example.com/media_thumb.png',
+      sourceMediaItem: {
+        mediaItemId: 202,
+        mediaIndex: 0,
+        role: 'reference_video',
+      },
+    });
+  });
+
+  it('should set referenceImage previewUrl from MediaItem selection', () => {
+    const mockMediaSelection = {
+      mediaItem: {
+        id: 202,
+        presignedUrls: ['https://example.com/media.png'],
+        presignedThumbnailUrls: ['https://example.com/media_thumb.png'],
+      },
+      selectedIndex: 0,
+    };
+    mockDialog.open.and.returnValue({
+      afterClosed: () => of(mockMediaSelection),
+    } as any);
+
+    component.openImageSelectorForReference('input_image');
+
+    expect(component.referenceImages['input_image']).toEqual({
+      previewUrl: 'https://example.com/media_thumb.png',
+      sourceMediaItem: {
+        mediaItemId: 202,
+        mediaIndex: 0,
+        role: 'image_reference_asset',
+      },
+    });
+  });
+
+  it('should upload asset and set previewUrl on drag and drop', () => {
+    const mockFile = new File(['image'], 'drop.png', {type: 'image/png'});
+    const mockDropEvent = {
+      preventDefault: jasmine.createSpy('preventDefault'),
+      dataTransfer: {files: [mockFile]},
+    } as unknown as DragEvent;
+
+    mockSourceAssetService.uploadAsset.and.returnValue(
+      of({
+        id: 303,
+        presignedUrl: 'https://example.com/drop.png',
+        presignedThumbnailUrl: 'https://example.com/drop_thumb.png',
+      } as any),
     );
 
-    [filled, empty].forEach(zone => {
-      const dt = new DataTransfer();
-      dt.items.add(png());
-      zone.dispatchEvent(
-        new DragEvent('dragenter', {dataTransfer: dt, cancelable: true}),
-      );
-    });
-    fixture.detectChanges();
+    component.onReferenceImageDrop(mockDropEvent, 'input_image');
 
-    expect(filled.classList).not.toContain('file-drop-active');
-    expect(empty.classList).toContain('file-drop-active');
+    expect(component.referenceImages['input_image']).toEqual({
+      sourceAssetId: 303,
+      previewUrl: 'https://example.com/drop_thumb.png',
+    });
   });
 
-  it('says so when the dropped file is not an image', () => {
-    dropOn(0, new File(['x'], 'notes.pdf', {type: 'application/pdf'}));
+  it('should upload video asset and set previewUrl on video drag and drop', () => {
+    const mockFile = new File(['video'], 'drop.mp4', {type: 'video/mp4'});
+    const mockDropEvent = {
+      preventDefault: jasmine.createSpy('preventDefault'),
+      dataTransfer: {files: [mockFile]},
+    } as unknown as DragEvent;
 
-    expect(uploadAsset).not.toHaveBeenCalled();
-    expect(notifications.show.calls.mostRecent().args.slice(0, 2)).toEqual([
-      "Can't use notes.pdf here.",
-      'info',
+    mockSourceAssetService.uploadAsset.and.returnValue(
+      of({
+        id: 404,
+        presignedUrl: 'https://example.com/drop.mp4',
+        presignedThumbnailUrl: 'https://example.com/drop_video_thumb.png',
+      } as any),
+    );
+
+    component.onReferenceImageDrop(mockDropEvent, 'input_video');
+
+    expect(component.referenceImages['input_video']).toEqual({
+      sourceAssetId: 404,
+      previewUrl: 'https://example.com/drop_video_thumb.png',
+    });
+  });
+
+  it('should clear reference image', () => {
+    component.referenceImages['input_image'] = {
+      previewUrl: 'https://example.com/img.png',
+    };
+    component.runForm.get('input_image')?.setValue({
+      previewUrl: 'https://example.com/img.png',
+    });
+
+    component.clearReferenceImage('input_image');
+
+    expect(component.referenceImages['input_image']).toBeNull();
+    expect(component.runForm.get('input_image')?.value).toBeNull();
+  });
+});
+
+describe('RunWorkflowModalComponent with a Folder parameter', () => {
+  let component: RunWorkflowModalComponent;
+  let fixture: ComponentFixture<RunWorkflowModalComponent>;
+  let runFolderServiceSpy: jasmine.SpyObj<RunFolderService>;
+  let dialogRefSpy: jasmine.SpyObj<MatDialogRef<RunWorkflowModalComponent>>;
+
+  const SHOES: FolderSelectionResult = {
+    folderId: 42,
+    folderName: 'Shoes',
+    path: 'Campaign / Shoes',
+  };
+
+  const folderUserInputStep: WorkflowStep = {
+    stepId: 'user_input',
+    type: NodeTypes.USER_INPUT,
+    status: StepStatusEnum.IDLE,
+    position: {x: 0, y: 0},
+    collapsed: false,
+    inputs: {},
+    outputs: {Target: {type: 'folder'}},
+    settings: {
+      definitions: [{id: 'def-target', name: 'Target', type: 'folder'}],
+    },
+  };
+
+  beforeEach(async () => {
+    runFolderServiceSpy = jasmine.createSpyObj<RunFolderService>(
+      'RunFolderService',
+      ['pickFolder'],
+    );
+    runFolderServiceSpy.pickFolder.and.returnValue(of(SHOES));
+    dialogRefSpy = jasmine.createSpyObj<
+      MatDialogRef<RunWorkflowModalComponent>
+    >('MatDialogRef', ['close']);
+
+    await TestBed.configureTestingModule({
+      declarations: [RunWorkflowModalComponent],
+      imports: [ReactiveFormsModule],
+      providers: [
+        {
+          provide: SourceAssetService,
+          useValue: jasmine.createSpyObj<SourceAssetService>(
+            'SourceAssetService',
+            ['uploadAsset'],
+          ),
+        },
+        {provide: RunFolderService, useValue: runFolderServiceSpy},
+        {
+          provide: MatDialog,
+          useValue: jasmine.createSpyObj<MatDialog>('MatDialog', ['open']),
+        },
+        {provide: MatDialogRef, useValue: dialogRefSpy},
+        {
+          provide: MAT_DIALOG_DATA,
+          useValue: {userInputStep: folderUserInputStep},
+        },
+      ],
+      schemas: [NO_ERRORS_SCHEMA],
+    }).compileComponents();
+
+    fixture = TestBed.createComponent(RunWorkflowModalComponent);
+    component = fixture.componentInstance;
+    fixture.detectChanges();
+  });
+
+  const queryById = (id: string): HTMLElement =>
+    fixture.debugElement.query(By.css(`#${id}`)).nativeElement as HTMLElement;
+
+  it('requires a folder id before running', () => {
+    const control = component.runForm.get('Target');
+    expect(control?.value).toBeNull();
+    expect(control?.hasError('required')).toBeTrue();
+    expect(component.runForm.invalid).toBeTrue();
+    expect(component.folderSelections()).toEqual({Target: null});
+  });
+
+  it('rejects a value that is not a folder id', () => {
+    const control = component.runForm.get('Target');
+    control?.setValue(0);
+    expect(control?.valid).toBeFalse();
+  });
+
+  it('renders a Browse button with the empty label', () => {
+    const button = queryById('run-folder-btn-Target');
+    expect(button.textContent).toContain('Browse');
+    expect(button.classList).not.toContain('has-folder');
+    expect(queryById('run-folder-path-Target').textContent?.trim()).toBe(
+      'Choose folder…',
+    );
+  });
+
+  it('stores the picked folder id and shows its path', () => {
+    queryById('run-folder-btn-Target').click();
+    fixture.detectChanges();
+
+    const control = component.runForm.get('Target');
+    const path = queryById('run-folder-path-Target');
+    const button = queryById('run-folder-btn-Target');
+    expect(runFolderServiceSpy.pickFolder).toHaveBeenCalledOnceWith(null);
+    expect(control?.value).toBe(42);
+    expect(control?.touched).toBeTrue();
+    expect(component.runForm.valid).toBeTrue();
+    expect(path.textContent?.trim()).toBe('Campaign / Shoes');
+    expect(path.title).toBe('Campaign / Shoes');
+    expect(button.classList).toContain('has-folder');
+    expect(button.textContent).toContain('Change');
+  });
+
+  it('reopens the picker at the current folder', () => {
+    component.openFolderPicker('Target');
+    component.openFolderPicker('Target');
+    expect(runFolderServiceSpy.pickFolder.calls.mostRecent().args).toEqual([
+      42,
     ]);
   });
 
-  it('toasts a failed upload and leaves the input empty', () => {
-    uploadAsset.and.returnValue(
-      throwError(() => ({message: 'File too large'})),
-    );
+  it('keeps the value when the picker is cancelled', () => {
+    component.openFolderPicker('Target');
+    const selectionsBefore = component.folderSelections();
+    expect(component.runForm.get('Target')?.value).toBe(42);
 
-    component.onReferenceFileAdded(png(), 'first');
+    runFolderServiceSpy.pickFolder.and.returnValue(of(null));
+    component.openFolderPicker('Target');
 
-    expect(notifications.show).toHaveBeenCalledWith(
-      'File too large',
-      'error',
-      jasmine.anything(),
-      undefined,
-      jasmine.anything(),
-    );
-    expect(component.referenceImages['first']).toBeNull();
+    expect(runFolderServiceSpy.pickFolder.calls.mostRecent().args).toEqual([
+      42,
+    ]);
+    expect(component.runForm.get('Target')?.value).toBe(42);
+    expect(component.folderSelections()).toEqual(selectionsBefore);
+  });
+
+  it('ignores an unknown parameter', () => {
+    component.openFolderPicker('Missing');
+    expect(runFolderServiceSpy.pickFolder).not.toHaveBeenCalled();
+  });
+
+  it('closes with the folder id as a number', () => {
+    component.openFolderPicker('Target');
+    component.onRun();
+    expect(dialogRefSpy.close).toHaveBeenCalledOnceWith({Target: 42});
   });
 });

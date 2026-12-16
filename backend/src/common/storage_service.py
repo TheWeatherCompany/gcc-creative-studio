@@ -27,6 +27,32 @@ from src.config.config_service import config_service
 logger = logging.getLogger(__name__)
 
 
+def parse_gcs_uri_for_bucket(gcs_uri: str, expected_bucket: str) -> str | None:
+    """Validates that gcs_uri targets expected_bucket and returns blob name."""
+    if not expected_bucket:
+        logger.error("GCS bucket name is not configured.")
+        return None
+    if not gcs_uri or not gcs_uri.startswith("gs://"):
+        logger.error("Invalid GCS URI provided: %s", gcs_uri)
+        return None
+
+    parts = gcs_uri.removeprefix("gs://").split("/", 1)
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        logger.error("Invalid GCS URI provided: %s", gcs_uri)
+        return None
+
+    bucket_name, blob_name = parts
+    if bucket_name != expected_bucket:
+        logger.error(
+            "GCS URI '%s' does not belong to bucket '%s'.",
+            gcs_uri,
+            expected_bucket,
+        )
+        return None
+
+    return blob_name
+
+
 class GcsService:
     """A service for interacting with Google Cloud Storage."""
 
@@ -86,13 +112,12 @@ class GcsService:
             The blob content as bytes, or None on failure.
 
         """
-        if not gcs_uri.startswith("gs://"):
-            logger.error("Invalid GCS URI provided: %s", gcs_uri)
+        blob_name = parse_gcs_uri_for_bucket(gcs_uri, self.bucket_name)
+        if blob_name is None:
             return None
 
         try:
-            bucket_name, blob_name = gcs_uri.replace("gs://", "").split("/", 1)
-            bucket = self.client.bucket(bucket_name)
+            bucket = self.client.bucket(self.bucket_name)
             blob = bucket.blob(blob_name)
             return blob.download_as_bytes()
         except exceptions.NotFound:
@@ -109,13 +134,12 @@ class GcsService:
             gcs_uri: The full GCS URI (e.g., "gs://bucket-name/path/to/blob").
 
         """
-        if not gcs_uri.startswith("gs://"):
-            logger.error("Invalid GCS URI provided: %s", gcs_uri)
+        blob_name = parse_gcs_uri_for_bucket(gcs_uri, self.bucket_name)
+        if blob_name is None:
             return
 
         try:
-            bucket_name, blob_name = gcs_uri.replace("gs://", "").split("/", 1)
-            bucket = self.client.bucket(bucket_name)
+            bucket = self.client.bucket(self.bucket_name)
             blob = bucket.blob(blob_name)
 
             with blob.open("rb") as f:
@@ -153,7 +177,9 @@ class GcsService:
                     f"Cannot upload file, not found at: {local_path}",
                 )
 
-            blob = self.bucket.blob(destination_blob_name)
+            fresh_client = storage.Client(project=self.cfg.PROJECT_ID)
+            bucket = fresh_client.bucket(self.bucket_name)
+            blob = bucket.blob(destination_blob_name)
             blob.upload_from_filename(local_path, content_type=mime_type)
             return f"gs://{self.bucket_name}/{destination_blob_name}"
         except exceptions.NotFound:
@@ -181,7 +207,9 @@ class GcsService:
 
         """
         try:
-            blob = self.bucket.blob(destination_blob_name)
+            fresh_client = storage.Client(project=self.cfg.PROJECT_ID)
+            bucket = fresh_client.bucket(self.bucket_name)
+            blob = bucket.blob(destination_blob_name)
             blob.upload_from_string(content_bytes, content_type=mime_type)
             return f"gs://{self.bucket_name}/{destination_blob_name}"
         except exceptions.NotFound:
@@ -201,15 +229,10 @@ class GcsService:
             True if deletion was successful or blob didn't exist, False on error.
 
         """
-        if not gcs_uri.startswith(f"gs://{self.bucket_name}/"):
-            logger.error(
-                "GCS URI '%s' does not belong to bucket '%s'.",
-                gcs_uri,
-                self.bucket_name,
-            )
+        blob_name = parse_gcs_uri_for_bucket(gcs_uri, self.bucket_name)
+        if blob_name is None:
             return False
 
-        blob_name = gcs_uri.replace(f"gs://{self.bucket_name}/", "")
         blob = self.bucket.blob(blob_name)
         try:
             blob.delete()
