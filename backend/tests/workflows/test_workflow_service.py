@@ -14,10 +14,14 @@
 """Tests for Workflow Service."""
 
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import pytest_asyncio
 import yaml
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from src.users.user_model import UserModel
 from src.workflows.schema.workflow_model import (
@@ -27,6 +31,9 @@ from src.workflows.schema.workflow_model import (
     NodeTypes,
     WorkflowCreateDto,
     WorkflowModel,
+)
+from src.workflows.repository.workflow_run_repository import (
+    WorkflowRunRepository,
 )
 from src.workflows.schema.workflow_run_model import (
     WorkflowRunStatusEnum,
@@ -334,6 +341,98 @@ class TestGetExecutionDetails:
 
         # Verify lazy update was triggered (RUNNING -> SUCCEEDED transition)
         mock_run_repo.update.assert_called_once()
+
+
+class TestExecutionDetailsOfUpstreamRuns:
+    """Reads of runs carrying the statuses upstream's release writes.
+
+    Upstream's migration backfills `needs_attention`, and its code writes
+    `queued` and `step_failed`. This image has to load those rows, during the
+    migration window and after a rollback over the migrated database. The
+    real repository runs on SQLite; the Postgres JSONB column is plain text.
+    """
+
+    @pytest_asyncio.fixture(name="seeded_runs")
+    async def fixture_seeded_runs(self, tmp_path, sample_workflow_model):
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/r.db")
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "CREATE TABLE workflow_runs (id VARCHAR PRIMARY KEY,"
+                    " workflow_id VARCHAR NOT NULL, user_id INTEGER NOT NULL,"
+                    " workspace_id INTEGER, status VARCHAR NOT NULL,"
+                    " workflow_snapshot TEXT NOT NULL,"
+                    " started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+                    " completed_at TIMESTAMP)"
+                ),
+            )
+            snapshot = json.dumps(sample_workflow_model.model_dump(mode="json"))
+            for status in ("queued", "step_failed", "needs_attention"):
+                await conn.execute(
+                    text(
+                        "INSERT INTO workflow_runs (id, workflow_id, user_id,"
+                        " status, workflow_snapshot) VALUES (:id, 'wf', 1,"
+                        " :status, :snapshot)"
+                    ),
+                    {
+                        "id": f"run-{status}",
+                        "status": status,
+                        "snapshot": snapshot,
+                    },
+                )
+        sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
+        async with sessionmaker() as session:
+            yield session
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status", ["queued", "step_failed", "needs_attention"]
+    )
+    @patch("src.workflows.workflow_service.executions_v1.ExecutionsClient")
+    @patch("src.workflows.workflow_service.google.auth.default")
+    @patch("src.workflows.workflow_service.AuthorizedSession")
+    async def test_run_with_an_upstream_status_loads_and_keeps_its_status(
+        self,
+        mock_auth_session_class,
+        mock_auth_default,
+        mock_exec_client_class,
+        seeded_runs,
+        status,
+    ):
+        from google.cloud.workflows import executions_v1 as exec_v1
+
+        execution = MagicMock()
+        execution.name = (
+            f"projects/p/locations/l/workflows/wf/executions/run-{status}"
+        )
+        execution.state = exec_v1.Execution.State.SUCCEEDED
+        execution.argument = "{}"
+        execution.start_time = MagicMock()
+        execution.end_time = MagicMock()
+        mock_exec_client_class.return_value.get_execution.return_value = (
+            execution
+        )
+        mock_auth_default.return_value = (MagicMock(), "project-id")
+        mock_auth_session_class.return_value.get.return_value = MagicMock(
+            status_code=200, json=MagicMock(return_value={"stepEntries": []})
+        )
+        service = WorkflowService(
+            workflow_repository=AsyncMock(),
+            workflow_run_repository=WorkflowRunRepository(db=seeded_runs),
+            source_asset_service=MagicMock(),
+        )
+
+        details = await service.get_execution_details("wf", f"run-{status}")
+
+        assert details["state"] == "SUCCEEDED"
+        # Only a RUNNING row is synced from the execution state; this image
+        # must not overwrite a status that upstream's reconciler owns.
+        stored = await seeded_runs.execute(
+            text("SELECT status FROM workflow_runs WHERE id = :id"),
+            {"id": f"run-{status}"},
+        )
+        assert stored.scalar_one() == status
 
 
 class TestBatchExecuteWorkflow:
