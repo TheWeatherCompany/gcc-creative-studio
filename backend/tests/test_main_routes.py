@@ -245,6 +245,25 @@ async def test_workflow_hooks_are_registered_only_when_enabled(enabled):
     assert get_dispatch_hook() is None
 
 
+@pytest.mark.anyio
+async def test_shutdown_fails_jobs_and_stops_the_pool_even_when_serving_fails():
+    # Code after a bare yield is skipped when the app exits on an exception,
+    # which would leave this process's PROCESSING rows to the sweep.
+    module = _load_main(False)
+    failed = AsyncMock()
+    with (
+        patch.object(module, "fail_inflight_jobs", failed),
+        patch("src.auth.okta_verifier.validate_configuration"),
+        patch("src.common.adc_health_check.check_adc_authentication"),
+        pytest.raises(RuntimeError, match="serving failed"),
+    ):
+        async with module.lifespan(module.app):
+            raise RuntimeError("serving failed")
+    failed.assert_awaited_once()
+    with pytest.raises(RuntimeError, match="after shutdown"):
+        module.app.state.executor.submit(print)
+
+
 def test_importing_main_with_agents_off_never_initialises_vertex_agents():
     # Alembic's env.py imports main, so whatever main imports runs on every
     # migration. The agent service calls vertexai.init at import time.
