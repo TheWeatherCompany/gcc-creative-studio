@@ -28,7 +28,7 @@ from sqlalchemy import DateTime, ForeignKey, String, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from src.common.base_dto import BaseDto
+from src.common.base_dto import BaseDto, normalize_retired_text_model
 from src.common.base_repository import BaseStringDocument
 from src.database import Base
 
@@ -153,6 +153,13 @@ class GenerateTextInputs(BaseModel):
 class GenerateTextSettings(BaseModel):
     model: str
     temperature: float
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def normalize_model(cls, value: Any) -> Any:
+        if isinstance(value, (str, Enum)):
+            return normalize_retired_text_model(value)
+        return value
 
 
 class GenerateTextStep(BaseStep[GenerateTextInputs, GenerateTextSettings]):

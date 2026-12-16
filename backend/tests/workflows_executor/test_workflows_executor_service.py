@@ -20,7 +20,14 @@ from fastapi import HTTPException
 from httpx import Response
 
 from src.common.schema.media_item_model import AssetRoleEnum
-from src.workflows.schema.workflow_model import ReferenceMediaOrAsset
+from src.workflows.schema.workflow_model import (
+    GenerateTextInputs,
+    GenerateTextSettings,
+    ReferenceMediaOrAsset,
+)
+from src.workflows_executor.dto.workflows_executor_dto import (
+    GenerateTextRequest,
+)
 from src.workflows_executor.workflows_executor_service import (
     WorkflowsExecutorService,
 )
@@ -178,6 +185,29 @@ async def test_resolve_media_to_parts_success(service):
             file_uri="gs://bucket/asset.jpg",
             mime_type="image/jpeg",
         )
+
+
+@pytest.mark.anyio
+async def test_generate_text_sends_mapped_model_for_retired_request(service):
+    """A submitted workflow text step naming a retired model reaches Vertex
+    as the Gemini 4 replacement.
+    """
+    request = GenerateTextRequest(
+        inputs=GenerateTextInputs(prompt="Write a story"),
+        config=GenerateTextSettings(model="gemini-2.5-pro", temperature=0.7),
+    )
+    chunk = MagicMock()
+    chunk.text = "Hi"
+    service.mock_genai_client.models.generate_content_stream.return_value = [
+        chunk
+    ]
+
+    await service.generate_text(request)
+
+    kwargs = (
+        service.mock_genai_client.models.generate_content_stream.call_args.kwargs
+    )
+    assert kwargs["model"] == "gemini-4-argon"
 
 
 @pytest.mark.anyio

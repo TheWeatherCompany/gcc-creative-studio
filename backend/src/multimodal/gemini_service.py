@@ -37,6 +37,7 @@ from src.brand_guidelines.repository.brand_guideline_repository import (
 from src.brand_guidelines.schema.brand_guideline_model import (
     BrandGuidelineModel,
 )
+from src.common.base_dto import normalize_retired_text_model
 from src.common.log_utils import sanitize_for_log
 from src.config.config_service import config_service
 from src.images.dto.create_imagen_dto import CreateImagenDto
@@ -78,7 +79,9 @@ class GeminiService:
         """Initializes the Gemini client and configuration."""
         self.client: Client = GeminiModelSetup.init()
         self.cfg = config_service
-        self.rewriter_model = self.cfg.GEMINI_MODEL_ID
+        self.rewriter_model = normalize_retired_text_model(
+            self.cfg.GEMINI_MODEL_ID
+        )
         self.brand_guideline_repo = brand_guideline_repo
 
     def _get_response_schema(self, target: PromptTargetEnum) -> type[BaseModel]:
@@ -349,7 +352,11 @@ class GeminiService:
 
         """
         # Use the provided model_id or fall back to the service's default rewriter model
-        target_model = model_id or self.rewriter_model
+        target_model = (
+            normalize_retired_text_model(model_id)
+            if model_id
+            else self.rewriter_model
+        )
 
         logger.info(
             "Sending text generation request to model: %s", target_model
@@ -404,7 +411,7 @@ class GeminiService:
 
         try:
             response = self.client.models.generate_content(
-                model=self.cfg.GEMINI_MODEL_ID,
+                model=self.rewriter_model,
                 contents=[pdf_file, prompt],
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
