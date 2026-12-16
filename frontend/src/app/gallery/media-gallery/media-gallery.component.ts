@@ -2443,12 +2443,16 @@ export class MediaGalleryComponent
     requested: number,
     destinationName: string,
   ): void {
-    const gone = new Set([
-      ...res.moved.map(item => `${item.type}:${item.id}`),
-      ...res.failed
-        .filter(item => item.reason === 'NOT_FOUND')
-        .map(item => `${item.type}:${item.id}`),
-    ]);
+    const leftSource = [
+      ...res.moved,
+      ...res.failed.filter(item => item.reason === 'NOT_FOUND'),
+    ];
+    const gone = new Set(leftSource.map(item => `${item.type}:${item.id}`));
+    // The service keeps its own list and paging offset; without this the next
+    // page skips as many items as left, and the moved ones come back with it.
+    this.galleryService.removeLoadedItems(
+      leftSource.filter(item => item.type !== 'folder'),
+    );
     this.images = snapshot.images.filter(
       img => !gone.has(`${img.itemType}:${img.id}`),
     );

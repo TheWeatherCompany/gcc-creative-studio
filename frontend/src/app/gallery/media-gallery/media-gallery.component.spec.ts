@@ -193,6 +193,7 @@ describe('MediaGalleryComponent', () => {
             bulkDownload: () => of(new Blob()),
             bulkCopy: () => of({}),
             bulkMove: () => of(bulkMoved(1)),
+            removeLoadedItems: () => {},
           },
         },
         {
@@ -461,6 +462,8 @@ describe('MediaGalleryComponent', () => {
         row(4, 'media_item'),
       ];
 
+      const removeLoadedItems = spyOn(galleryService, 'removeLoadedItems');
+
       (
         component as unknown as {
           executeMoveToWorkspace(
@@ -473,6 +476,13 @@ describe('MediaGalleryComponent', () => {
         }
       ).executeMoveToWorkspace([1, 2], [3], [], 88, 'Other');
 
+      // The service must drop what left too, or its offset and cached list go
+      // stale: the moved row would come back with the next page. The row that
+      // stayed (3) is not removed.
+      expect(removeLoadedItems).toHaveBeenCalledOnceWith([
+        {id: 1, type: 'media_item'},
+        jasmine.objectContaining({id: 2, type: 'media_item'}),
+      ]);
       // Moved (1) and vanished (2) rows leave; the one that stayed is still
       // there and still selected so the user can retry or move it elsewhere.
       expect(component.images.map(i => `${i.itemType}:${i.id}`)).toEqual([
