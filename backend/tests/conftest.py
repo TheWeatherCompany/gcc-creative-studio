@@ -35,6 +35,10 @@ os.environ["AGENT_ENGINE_RESOURCE_NAME"] = (
 # ENVIRONMENT=local would route AgentService to the local Izumi container;
 # keep the suite on the Vertex path (local-mode tests patch this explicitly).
 os.environ["USE_LOCAL_IZUMI_AGENT"] = "false"
+# Upstream's tests drive the hidden features through main.app, so the suite
+# mounts them; tests/test_main_routes.py sets both flag states itself.
+os.environ["ENABLE_AGENTS"] = "true"
+os.environ["ENABLE_WORKFLOWS"] = "true"
 
 # The app validates its Okta configuration during lifespan startup and refuses
 # to serve without one, so any fixture that boots a TestClient needs these.

@@ -267,12 +267,16 @@ def test_local_id_token_is_verified_and_forwarded_downstream(real_service):
 
     with (
         patch(
-            "src.auth.auth_guard.auth.verify_id_token",
-            return_value={"email": USER.email, "name": USER.name},
+            "src.auth.auth_guard.identity_provider.verify",
+            return_value={
+                "email": USER.email,
+                "name": USER.name,
+                "groups": ["G"],
+            },
         ) as verify,
-        patch.object(config_service, "ENVIRONMENT", "local"),
-        patch.object(config_service, "ALLOWED_ORGS_STR", ""),
-        patch.object(config_service, "ALLOWED_EMAILS_STR", ""),
+        patch.object(
+            config_service, "OKTA_GROUP_ROLE_MAP_STR", '{"G": "user"}'
+        ),
         patch.object(real_service, "_poll_job_status", AsyncMock()) as poll,
     ):
         response = client.post(

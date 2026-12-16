@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import io
 import logging
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -2198,3 +2199,47 @@ async def test_poll_job_status_treats_stopped_as_terminal_failure(service):
         await service._poll_job_status(
             media_id=55, authorization=USER_AUTH, budget_seconds=0
         )
+
+
+FORGED_LINE = "\nERROR forged entry"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "answer,step",
+    [
+        (
+            Response(500, text=f"boom{FORGED_LINE}"),
+            lambda service: service.execute_image(_image_request(), USER_AUTH),
+        ),
+        (
+            Response(
+                200,
+                json={
+                    "gcsUris": [f"gs://bucket/a.png{FORGED_LINE}"],
+                    "mimeType": "image/png",
+                },
+            ),
+            lambda service: service._resolve_media_to_parts([123]),
+        ),
+    ],
+    ids=["backend error text", "gallery item URI"],
+)
+async def test_backend_answers_cannot_forge_log_lines(
+    service, caplog, answer, step
+):
+    # Backend answers and stored URIs carry text a user controls; a raw line
+    # break in one would start a new, fake-looking log entry.
+    service.mock_rest_client.post.return_value = answer
+    service.mock_rest_client.get.return_value = answer
+
+    with (
+        caplog.at_level(logging.DEBUG),
+        patch("asyncio.sleep", AsyncMock()),
+        contextlib.suppress(StepError),
+    ):
+        await step(service)
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("\\nERROR forged entry" in m for m in messages)
+    assert not any(FORGED_LINE in m for m in messages)
