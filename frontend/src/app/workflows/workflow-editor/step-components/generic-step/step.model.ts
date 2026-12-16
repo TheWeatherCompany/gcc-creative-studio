@@ -14,20 +14,77 @@
  * limitations under the License.
  */
 
+import {StepOutputReference} from '../../../workflow.models';
+
+interface Option {
+  value: string | number | null;
+  label: string;
+  disabled?: boolean;
+}
+
+export interface UnlinkOption {
+  ref: StepOutputReference;
+  label: string;
+}
+export interface UnlinkMenuItem extends UnlinkOption {
+  id: string;
+  text: string;
+  ariaLabel: string;
+}
+export interface InputUnlinkState {
+  canUnlink: boolean;
+  ariaLabel: string | null;
+  items: UnlinkMenuItem[];
+}
+
+/** Data type of a step input port. `loop_ending` only accepts a `loop_ending` output. */
+export type StepInputType =
+  | 'text'
+  | 'textarea'
+  | 'select'
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'loop_ending'
+  | 'folder';
+
+/** Data type of a step output port. */
+export type StepOutputType =
+  | 'text'
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'loop_ending'
+  | 'folder';
+
 export interface StepInput {
   name: string;
   label: string;
-  type: 'text' | 'textarea' | 'select' | 'image' | 'video' | 'audio';
-  options?: {value: string; label: string}[];
+  type: StepInputType;
+  options?: Option[];
   required: boolean;
   hidden?: boolean;
+  isVariable?: boolean;
+  /** When true, the input can only be wired from another step (no fixed value). */
+  linkedOnly?: boolean;
+  /** `folder` only: in Fixed mode, `null` is an enabled "All Media (root)" choice. */
+  allowRoot?: boolean;
 }
+
+/** Control rendered for a step setting. */
+export type StepSettingType =
+  | 'text'
+  | 'textarea'
+  | 'select'
+  | 'checkbox'
+  | 'slider'
+  | 'radio';
 
 export interface StepSetting {
   name: string;
   label: string;
-  type: 'text' | 'textarea' | 'select' | 'checkbox' | 'slider' | 'radio';
-  options?: {value: string; label: string}[];
+  type: StepSettingType;
+  options?: Option[];
   defaultValue: any;
   hidden?: boolean;
   min?: number;
@@ -38,7 +95,7 @@ export interface StepSetting {
 export interface StepOutput {
   name: string;
   label: string;
-  type: 'text' | 'image' | 'video' | 'audio';
+  type: StepOutputType;
 }
 
 export interface StepConfig {

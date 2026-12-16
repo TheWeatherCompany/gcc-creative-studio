@@ -16,13 +16,14 @@
 
 import {
   AfterViewInit,
+  ChangeDetectorRef,
   Component,
   OnDestroy,
   OnInit,
   ViewChild,
 } from '@angular/core';
 import {MatDialog} from '@angular/material/dialog';
-import {MatPaginator, PageEvent} from '@angular/material/paginator';
+import {MatPaginator} from '@angular/material/paginator';
 import {MatSort} from '@angular/material/sort';
 import {MatTableDataSource} from '@angular/material/table';
 import {Router} from '@angular/router';
@@ -80,6 +81,7 @@ export class WorkflowListComponent implements OnInit, OnDestroy, AfterViewInit {
     private router: Router,
     public dialog: MatDialog,
     public authService: AuthService,
+    private cdr: ChangeDetectorRef,
   ) {}
 
   ngOnInit(): void {
@@ -106,12 +108,13 @@ export class WorkflowListComponent implements OnInit, OnDestroy, AfterViewInit {
   }
 
   ngAfterViewInit() {
-    this.dataSource.sort = this.sort;
-    this.dataSource.paginator = this.paginator;
-  }
-
-  handlePageEvent(event: PageEvent) {
-    // This will be implemented once pagination is handled in the component
+    if (this.sort) {
+      this.dataSource.sort = this.sort;
+    }
+    if (this.paginator) {
+      this.dataSource.paginator = this.paginator;
+    }
+    this.cdr.detectChanges();
   }
 
   onFilterValueChange(value: string): void {
@@ -139,7 +142,14 @@ export class WorkflowListComponent implements OnInit, OnDestroy, AfterViewInit {
           // The service handles list updates automatically
           error: err => {
             console.error('Failed to delete workflow', err);
-            this.errorMessage = 'Failed to delete workflow. Please try again.';
+            if (err?.status === 409) {
+              this.errorMessage =
+                err.error?.detail ||
+                'Cannot delete workflow while runs are in flight — wait for active/queued runs to finish or cancel them in Execution History.';
+            } else {
+              this.errorMessage =
+                'Failed to delete workflow. Please try again.';
+            }
           },
         });
       }
@@ -150,6 +160,7 @@ export class WorkflowListComponent implements OnInit, OnDestroy, AfterViewInit {
     this.destroy$.next();
     this.destroy$.complete();
     this.subscriptions.unsubscribe();
+    this.dataSource.disconnect();
   }
 
   public getWorkflowRunStatusChipClass(status: WorkflowRunStatusEnum): string {
@@ -160,9 +171,12 @@ export class WorkflowListComponent implements OnInit, OnDestroy, AfterViewInit {
         return '!bg-blue-500/20 !text-blue-300';
       case WorkflowRunStatusEnum.COMPLETED.toLowerCase():
         return '!bg-green-500/20 !text-green-300';
-      case WorkflowRunStatusEnum.SCHEDULED.toLowerCase():
+      case WorkflowRunStatusEnum.QUEUED.toLowerCase():
         return '!bg-amber-500/20 !text-amber-300';
-      case WorkflowRunStatusEnum.FAILED.toLowerCase():
+      case WorkflowRunStatusEnum.STEP_FAILED.toLowerCase():
+        return '!bg-orange-500/20 !text-orange-300';
+      case WorkflowRunStatusEnum.NEEDS_ATTENTION.toLowerCase():
+        return '!bg-amber-500/20 !text-amber-300';
       case WorkflowRunStatusEnum.CANCELED.toLowerCase():
         return '!bg-red-500/20 !text-red-300';
       default:
@@ -178,14 +192,23 @@ export class WorkflowListComponent implements OnInit, OnDestroy, AfterViewInit {
         return 'directions_run';
       case WorkflowRunStatusEnum.COMPLETED.toLowerCase():
         return 'check_circle';
-      case WorkflowRunStatusEnum.SCHEDULED.toLowerCase():
+      case WorkflowRunStatusEnum.QUEUED.toLowerCase():
         return 'schedule';
-      case WorkflowRunStatusEnum.FAILED.toLowerCase():
+      case WorkflowRunStatusEnum.STEP_FAILED.toLowerCase():
+        return 'sync_problem';
+      case WorkflowRunStatusEnum.NEEDS_ATTENTION.toLowerCase():
+        return 'warning';
       case WorkflowRunStatusEnum.CANCELED.toLowerCase():
         return 'cancel';
       default:
         return 'help_outline';
     }
+  }
+
+  navigateToEdit(workflow: WorkflowModel): void {
+    void this.router.navigate(['/workflows/edit', workflow.id], {
+      queryParams: {returnUrl: '/workflows'},
+    });
   }
 
   navigateToHistory(workflow: WorkflowModel): void {

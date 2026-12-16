@@ -21,6 +21,8 @@ on:
       - main
       - develop
       - test
+      # Upstream-sync integration branches, such as merge/v26.12.08.
+      - 'merge/**'
     paths:
       - 'backend/**'
 
@@ -31,9 +33,37 @@ jobs:
   test:
     name: Lint & Test
     runs-on: ubuntu-latest
+    # Upstream's tests under tests/e2e and its Postgres harness tests need a
+    # real database. Same major version as prod Cloud SQL (POSTGRES_18).
+    # Pulled from AWS's public mirror of the official Docker image (same
+    # digest): anonymous Docker Hub pulls from shared runner IPs get refused.
+    services:
+      postgres:
+        image: public.ecr.aws/docker/library/postgres:18.7-alpine@sha256:5a7b763f3942d5a6fb42d1d966db8b86de69dfb6ebe7a95670231bc110622a9d
+        env:
+          POSTGRES_DB: creative_studio
+          POSTGRES_USER: studio_user
+          POSTGRES_PASSWORD: studio_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     env:
       PROJECT_ID: 'dummy-project-id'
-
+      DB_HOST: 'localhost'
+      DB_PORT: '5432'
+      DB_USER: 'studio_user'
+      DB_PASS: 'studio_password'
+      DB_NAME: 'creative_studio'
+      USE_CLOUD_SQL_AUTH_PROXY: 'false'
+      # Harness tests fail instead of skipping when the database is missing.
+      REQUIRE_POSTGRES_TESTS: '1'
+      # tests/alembic/test_fork_tie_in.py dumps schemas; pg_dump must match
+      # the service's major version.
+      PG_DUMP: '/usr/lib/postgresql/18/bin/pg_dump'
 
     steps:
     - name: Checkout code
@@ -64,6 +94,19 @@ jobs:
       run: |
         cd backend
         uvx pylint --rcfile=pylintrc --fail-under=9.0 src tests
+
+    - name: Install pg_dump 18
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends postgresql-client-18 \
+          || { sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y \
+               && sudo apt-get install -y -qq --no-install-recommends postgresql-client-18; }
+        "$PG_DUMP" --version
+
+    - name: Run database migrations
+      run: |
+        cd backend
+        uv run alembic upgrade head
 
     - name: Run tests
       run: |

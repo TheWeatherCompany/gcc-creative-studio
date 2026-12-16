@@ -29,7 +29,7 @@ Built for creators, marketers, and developers, this application provides a hands
 
 ## ☁️ Google Cloud Next '26 & Izumi Integration
 
-We are super excited to announce that we will be at **Google Cloud Next '26**! Our team will be attending and showcasing our deep integration with the **Izumi Agent**. 
+We are super excited to announce that we will be at **Google Cloud Next '26**! Our team will be attending and showcasing our deep integration with the **Izumi Agent**.
 
 Learn more about the multi-agent multimedia ecosystem at the [Izumi Agent Repository](https://github.com/GoogleCloudPlatform/genmedia-izumi-agent/tree/main).
 
@@ -70,13 +70,37 @@ Creative Studio goes beyond simple demos, implementing advanced, real-world feat
   <img src="./screenshots/creative-studio-screenshots.gif" alt="Creative Studio Screenshots Walkthrough" width="800">
 </p>
 
-
 ## Deploy in 20min!!
 
 Just run this script which has a step by step approach for you to deploy the infrastructure and start the app, just follow the instructions
 
-```
+```bash
 curl https://raw.githubusercontent.com/GoogleCloudPlatform/gcc-creative-studio/refs/heads/main/bootstrap.sh | bash
+```
+
+> 📘 For a step-by-step explanation of every prompt, what Terraform creates, how to open the app to your users, how to resume/upgrade, and the **fixes for known deployment errors** (Cloud Build connection `409 already exists`, half-failed DB migrations → `--use-existing-backup`, organisation guardrails on bucket IAM, …), read the [Deployment Guide](./DEPLOYMENT.md).
+
+### Can't create the Cloud Build host connection in the console?
+
+Some organisations block the console wizard (`Error processing oauth callback: Structured justification provided is incorrect`). Nothing is wrong with your project — create the connection **programmatically** with a classic GitHub token instead, then answer `y` to *"Do you already have a Cloud Build Host Connection…?"* in the script. The token-free pre-flight, the exact commands and the fork-based fallback live in one place: [Deployment Guide §6.16](./DEPLOYMENT.md#616-the-console-cannot-create-the-host-connection-error-processing-oauth-callback-structured-justification-provided-is-incorrect).
+
+### Advanced Automation (CI/CD & Headless)
+
+The `bootstrap.sh` script supports several command-line flags to enable fully automated, non-interactive deployments. This is especially useful for CI/CD pipelines or rapid redeployments. The most used ones (full table with every flag in the [Deployment Guide §4.1](./DEPLOYMENT.md#41-flags)):
+
+- **`--profile <profile_name>`** (`-p`): Bypasses the profile selection prompt by automatically loading a saved configuration (e.g., `--profile dev-infra`).
+- **`--auto-approve`** (`-a`): Skips the interactive `yes/no` confirmation prompt during `terraform apply`.
+- **`--skip-builds`**: Prevents the script from automatically triggering Cloud Build for the frontend/backend and skips the wait loops. Ideal if you only want to update infrastructure (Terraform).
+- **`--force-builds`**: Forces the Cloud Build triggers to run without asking for interactive confirmation.
+- **`--skip-migrations`** / **`--skip-seeding`**: Skips the Cloud Run Job that runs the Alembic schema migrations and the seeders.
+- **`--migrate-db`**, **`--use-existing-backup`**, **`--skip-db-import`**: Control the safe database migration flow (export → dummy image → apply → import); see [Deployment Guide §5.4](./DEPLOYMENT.md#54-migrating-a-legacy-v1-public-ip-database).
+- **`--help`** (`-h`): Prints the usage menu.
+
+
+**Example: Passing flags directly via curl**
+When piping the script from `curl` to `bash`, you must use `bash -s --` so that Bash passes the flags to the script rather than trying to parse them itself:
+```bash
+curl https://raw.githubusercontent.com/GoogleCloudPlatform/gcc-creative-studio/refs/heads/main/bootstrap.sh | bash -s -- --profile default --auto-approve --skip-builds
 ```
 
 For better guidance, [we recorded a video](./screenshots/how_to_deploy_creative_studio.mp4) to showcase how to deploy Creative Studio in a completely new and fresh GCP Account.
@@ -89,9 +113,18 @@ The Cloud Build triggers will automatically detect the new code changes and star
 
 ![](./screenshots/github-sync-with-main.png)
 
-*💡 Tip: If your fork is behind the upstream repository, you will see a **"Sync fork"** or **"Update branch"** button in this section that allows you to pull latest changes automatically with one click.*
+_💡 Tip: If your fork is behind the upstream repository, you will see a **"Sync fork"** or **"Update branch"** button in this section that allows you to pull latest changes automatically with one click._
 
 In case there are infrastructure changes (e.g., new cloud resources or configuration), you may need to redeploy Creative Studio by running Terraform manually. However, that is usually not the case, and if required, a note will be added to the version release documentation.
+
+#### ⚠️ Important: Upgrading from an Older Version (Database Migrations)
+
+If you are upgrading an existing deployment of Creative Studio to a newer version that includes database schema changes (Alembic migrations), please follow these critical steps:
+
+1. **Preventive Backup (Recommended)**: Older versions of Creative Studio (from the `main` branch) did not have Point-In-Time Recovery enabled by default. Before running the deployment script, **manually export a SQL dump** of your database to a GCS bucket using the Google Cloud Console (`Cloud SQL -> Export`). This guarantees your data is safe if a migration fails.
+2. **Automated Migrations**: The `bootstrap.sh` script automatically provisions a temporary Cloud Run Job (`temp-db-bootstrap-job`) to run database migrations and seed new templates. 
+3. **Graceful Failures**: If the migration job fails (e.g., due to conflicting data), the script will **not** abort your deployment. It will print a warning and leave the `temp-db-bootstrap-job` intact. This allows you to inspect the Cloud Run Job logs, resolve the issue, and manually re-execute the job from the GCP Console while the rest of the application finishes deploying.
+4. **Point-In-Time Recovery (PITR)**: Once your infrastructure is updated to this latest version, Point-In-Time Recovery and automated backups will be permanently enabled for your Cloud SQL instance, meaning future manual SQL dumps will no longer be strictly necessary!
 
 <video controls autoplay loop width="100%" style="max-width: 1200px;">
   <source src="./screenshots/how_to_deploy_creative_studio.mp4" type="video/mp4">
@@ -110,6 +143,13 @@ The backend follows a **Modular, Feature-Driven Architecture**, heavily inspired
   - **Maintainability:** All code related to a single feature is co-located, making it easier to understand, modify, and test.
   - **High Cohesion, Low Coupling:** Modules are self-contained and interact through well-defined interfaces (services and DTOs), making the system robust and flexible.
 
+### Going deeper: infrastructure and data model diagrams
+
+The picture above is the high-level overview. Two comprehensive, always-current Mermaid diagrams complement it (kept next to the code they describe, so they are maintained in one place):
+
+- **Infrastructure deep-dive** — [`infrastructure/README.md` → Architecture](./infrastructure/README.md#architecture): every GCP resource Terraform creates (Firebase Hosting, Identity Platform, the private Cloud Run backend, the VPC / Private Service Access / Cloud SQL private-IP path, buckets, Secret Manager, Vertex AI and Agent Engine, Cloud Build triggers and Artifact Registry) and how requests, data, the Izumi agent, CI/CD and `bootstrap.sh` flow between them. The resource names and sizes are tabulated in the [Deployment Guide §1.1](./DEPLOYMENT.md#11-what-gets-created).
+- **Database schema** — [`backend/README.md` → Database schema](./backend/README.md#database-schema-er-diagram): the ER diagram of all tables, generated from the SQLAlchemy models.
+
 ### Technology Stack
 
 | Category           | Technology / Service                                     |
@@ -122,11 +162,34 @@ The backend follows a **Modular, Feature-Driven Architecture**, heavily inspired
 | **AI Models**      | Imagen, Veo, Gemini (via Vertex AI SDK)                  |
 | **Authentication** | Okta (OIDC authorization code flow with PKCE)            |
 
+### Infrastructure & Secret Management
+
+Creative Studio uses the **"Idempotent Shell"** pattern to securely manage infrastructure and secrets, combining Terraform with bash scripts.
+
+**1. Declared by Terraform (The "Shells")**
+Terraform is the single source of truth for the existence of all secrets and their IAM permissions. It defines the secret manager resources but purposefully ignores their data values (`ignore_changes = [secret_data]`) to prevent secrets from being stored in plaintext in the Terraform state file.
+These are defined in `infrastructure/variables.tf`:
+
+- **Backend Secrets:** `agent_engine_resource_name`, `agent_engine_user_auth_token_key`, `workflow_token_encryption_key`, `database_url`
+- **Frontend Secrets:** `GOOGLE_CLIENT_ID`, `GOOGLE_TOKEN_AUDIENCE`, `FIREBASE_API_KEY`, `FIREBASE_AUTH_DOMAIN`, etc.
+
+**2. Generated by Terraform**
+Some secure values are generated dynamically by Terraform during provisioning and then passed directly to the Cloud Run services or Secret Manager shells.
+
+- `database_url` (Database Password) is generated randomly by Terraform via the `random_password` provider and injected into the backend.
+
+**3. Idempotent Population via Script**
+The deployment script (`bootstrap.sh`) is responsible for populating the actual _versions_ of the secrets. Since Terraform handles creating the secret "shells", the bash script uses an idempotent `ensure_secret` function. This function checks if a secret needs to be created or if it can simply add a new data version using `gcloud secrets versions add`. This includes:
+
+- Auto-discovering Firebase SDK configuration parameters.
+- Generating random secure tokens for Agent Authentication.
+- Prompting for missing manual inputs (e.g., OAuth Client ID).
+
 ### Dependencies
 
 Regarding the dependencies of the APIs and Services we’ll use (the Google APIs `‘xxxx.googleapis.com’` will be enabled by the script automatically):
 
-- `Github Account` (You must have a Github Account to fork the repository)
+- `GitHub or GitLab Account` (You must have a repository account to fork the repository)
 - `Google Cloud Account` (A GCP Project)
 - `Okta tenant` with an OIDC Single-Page Application for Creative Studio.
   Access is governed by Okta app assignment and group membership rather than
@@ -144,6 +207,7 @@ Regarding the dependencies of the APIs and Services we’ll use (the Google APIs
 - `cloudbuild.googleapis.com` (Cloud Build)
 - `cloudfunctions.googleapis.com` (Cloud Functions)
 - `compute.googleapis.com` (Compute Engine)
+- `drive.googleapis.com` (Google Drive API)
 - `firebase.googleapis.com` (Firebase)
 - `sqladmin.googleapis.com` (Cloud SQL)
 - `iamcredentials.googleapis.com` (IAM Service API)
@@ -160,43 +224,12 @@ For the deployment you can use CloudShell which already has all of the necessary
 - `uv` (Python package installer)
 - `terraform` (version 1.13.0 or newer)
 
-## 🛡️ Quality Standards & CI/CD
-
-To ensure the highest level of quality and security, we enforce strict style guidelines and automated checks both locally and in our CI/CD pipeline.
-
-### 🎨 Code Style Guidelines
-- **Python**: We adhere to the [Google Python Style Guide](https://google.github.io/styleguide/pyguide.html), using `pylint` and `black`.
-- **TypeScript**: We follow the [Angular Coding Style Guide](https://angular.dev/style-guide) and [Google's TypeScript Style Guide](https://github.com/google/gts) using `gts`.
-- **Commit Messages**: We suggest following [Angular's Commit Message Guidelines](https://github.com/angular/angular/blob/main/contributing-docs/commit-message-guidelines.md).
-
-### 🌿 Branching Model
-We follow the [Git Flow](https://nvie.com/posts/a-successful-git-branching-model/) branching model. Please create feature branches from `dev` and submit pull requests back to `dev`.
-
-### ⚙️ Automated Checks (Pre-commit & GitHub Actions)
-
-Every Pull Request to `develop`, `test`, or `main` branches undergoes automated checks via GitHub Actions, and you can also run them locally:
-
-- **Local Pre-commit Hook**: Runs in a Docker container on every commit to check styling and licenses. See the [Development Guide](./DEVELOPMENT.md#5-code-quality--pre-commit-hooks) for setup instructions.
-- **Backend Tests**: Minimum **80%** code coverage enforced by `pytest-cov`.
-- **Backend Linting**: Minimum score of **9.0/10** enforced by `pylint`.
-- **Frontend Linting**: Enforced by `gts` in CI.
-- **AI-Powered Review**: Automated reviews powered by Gemini to catch issues early.
-
 ## 🛠️ Contributing
 
-We welcome contributions to Creative Studio! Whether it's new templates, features, bug fixes, or documentation improvements, your help is valued.
+We welcome contributions to Creative Studio: new templates, features, bug fixes and docs.
 
-### Prerequisites for Contributing
-
-- A **GitHub Account**.
-- **2-Factor Authentication (2FA)** enabled on your GitHub account.
-- Familiarity with the "Getting Started" section to set up your development environment.
-
-For more detailed contribution guidelines, please refer to the `CONTRIBUTING.md` file.
-
-### Local Development
-
-For a comprehensive, step-by-step guide on how to set up and run Creative Studio on your local machine using Docker Compose, please refer to the [Local Development Guide](./DEVELOPMENT.md).
+- **How to contribute** (CLA, branches, code style, checks, pull requests): see [CONTRIBUTING.md](./CONTRIBUTING.md).
+- **Run it locally** with Docker Compose: see the [Local Development Guide](./DEVELOPMENT.md).
 
 ## Feedback
 

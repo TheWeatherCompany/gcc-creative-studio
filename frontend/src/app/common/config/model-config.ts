@@ -22,47 +22,40 @@ export type GenerationMode =
   | 'Text to Video'
   | 'Frames to Video'
   | 'Ingredients to Video'
+  | 'Extend Video'
   | 'Text to Audio'
   | 'Multimodal to text';
+
+export type ResolutionTier = '1K' | '2K' | '4K' | '8K';
+
+export const NANO_BANANA_3_MODEL_ID = 'gemini-nano-banana-3';
+export const DEFAULT_IMAGE_MODEL_ID = NANO_BANANA_3_MODEL_ID;
+export const NANO_BANANA_3_ALIASES: ReadonlySet<string> = new Set([
+  'gemini-nano-banana-3',
+]);
 
 export interface ModelCapability {
   supportedModes: GenerationMode[];
   maxReferenceImages: number; // Max images for ingredients/frames modes
+  maxReferenceVideos?: number; // Max videos for ingredients mode
+  maxConstrainedDuration?: number; // Max duration (s) when constrained by refs, extend, or end frame
   supportedAspectRatios: string[]; // e.g., ['16:9', '1:1']
-  supportedResolutions: ('1K' | '2K' | '4K')[]; // e.g., ['1K', '2K', '4K']
+  supportedResolutions: ResolutionTier[]; // e.g., ['1K', '2K', '4K', '8K']
+  defaultResolution?: ResolutionTier;
   supportedDurations: number[];
   supportsAudio?: boolean; // For video
   supportsNegativePrompt?: boolean;
   supportsGoogleSearch?: boolean;
+  supportsImageSearch?: boolean;
+  supportsUrlContext?: boolean;
   supportsVoice?: boolean;
   supportsLanguage?: boolean;
   supportsSeed?: boolean;
-  supportsVideoReference?: boolean;
-  /**
-   * Whether sampling temperature can be set. Most Gemini image models accept
-   * it; Nano Banana 2.1 and 3 reject it, Imagen does not expose it, and Gemini
-   * Omni rejects it outright.
-   */
-  supportsTemperature?: boolean;
-  /** Most outputs one prompt may ask for. Absent means MAX_OUTPUTS. */
-  maxOutputs?: number;
-  /**
-   * Accepts a reference video or audio in Ingredients to Video. Only Gemini
-   * Omni does: the backend's Veo path accepts both fields but never sends
-   * them to Veo.
-   */
-  supportsReferenceMedia?: boolean;
-  /**
-   * Accepts a reference audio, on top of supportsReferenceMedia. Omni 1.2
-   * takes a reference video but its API has no audio input.
-   */
   supportsAudioReference?: boolean;
-  /**
-   * Longest duration once the request carries a reference, a source video or
-   * an end frame; the API takes longer clips only for plain text or a start
-   * frame. Absent means supportedDurations is not narrowed.
-   */
-  maxConstrainedDuration?: number;
+  supportsVideoReference?: boolean;
+  supportsTransparency?: boolean;
+  supportsThinkingLevel?: boolean;
+  supportsUltraHighRef?: boolean;
 }
 
 export interface GenerationModelConfig {
@@ -76,83 +69,47 @@ export interface GenerationModelConfig {
   capabilities: ModelCapability;
 }
 
-// Canonical set of Gemini Omni video model API values. Keep in sync with the
-// backend GenerationModelEnum Omni members (see base_dto.GenerationModelEnum.is_omni).
-export const OMNI_MODEL_VALUES: readonly string[] = [
-  'gemini-omni-generate-preview',
-  'gemini-omni-flash-preview',
-  'gemini-omni-1.1-flash-preview',
-  'gemini-omni-1.2-flash',
-];
-
-export function isOmniModelValue(value?: string | null): boolean {
-  return !!value && OMNI_MODEL_VALUES.includes(value);
-}
-
-/**
- * The model Edit with Omni opens on. The backend continues the interaction
- * only on the model that made the item, so that model when the picker offers
- * it; otherwise the bare 'gemini-omni' prefix, which resolves to the first
- * Omni entry.
- */
-export function editWithOmniModel(itemModel?: string | null): string {
-  return itemModel &&
-    isOmniModelValue(itemModel) &&
-    MODEL_CONFIGS.some(m => m.value === itemModel)
-    ? itemModel
-    : 'gemini-omni';
-}
-
-/** What a video request carries that can shorten the longest allowed clip. */
-export interface DurationInputs {
-  /** A reference image, video or audio; a start frame alone is not one. */
-  hasReferences?: boolean;
-  hasSourceVideo?: boolean;
-  hasEndFrame?: boolean;
-}
-
-/** The durations `model` offers for a request carrying `inputs`. */
-export function durationsFor(
-  model: GenerationModelConfig | undefined,
-  inputs: DurationInputs = {},
-): number[] {
-  const durations = model?.capabilities?.supportedDurations ?? [];
-  const cap = model?.capabilities?.maxConstrainedDuration;
-  if (
-    cap === undefined ||
-    !(inputs.hasReferences || inputs.hasSourceVideo || inputs.hasEndFrame)
-  ) {
-    return durations;
-  }
-  return durations.filter(d => d <= cap);
-}
-
-/** The backend accepts 1 to 4 outputs per request (number_of_media). */
-export const MAX_OUTPUTS = 4;
-
-/**
- * Takes per prompt until the user picks more. One by product decision: extra
- * takes cost extra tokens, so the user opts in.
- */
-export const DEFAULT_OUTPUTS = 1;
-
-export function maxOutputsFor(
-  model: GenerationModelConfig | undefined,
-): number {
-  return model?.capabilities?.maxOutputs ?? MAX_OUTPUTS;
-}
-
-/** The count a request should carry: the user's choice, within the model's limit. */
-export function clampOutputs(
-  requested: number | null | undefined,
-  model: GenerationModelConfig | undefined,
-): number {
-  const wanted = Math.floor(Number(requested)) || DEFAULT_OUTPUTS;
-  return Math.max(1, Math.min(wanted, maxOutputsFor(model)));
-}
-
 export const MODEL_CONFIGS: GenerationModelConfig[] = [
   // --- Image Models ---
+  {
+    value: NANO_BANANA_3_MODEL_ID,
+    viewValue: 'Nano Banana 3',
+    type: 'IMAGE',
+    imageSrc: 'assets/images/banana-peel.png',
+    isImage: true,
+    capabilities: {
+      supportedModes: ['Text to Image', 'Ingredients to Image'],
+      maxReferenceImages: 14,
+      supportedAspectRatios: [
+        'auto',
+        '1:1',
+        '16:9',
+        '9:16',
+        '3:4',
+        '4:3',
+        '2:3',
+        '3:2',
+        '4:5',
+        '5:4',
+        '21:9',
+        '1:4',
+        '4:1',
+        '1:8',
+        '8:1',
+      ],
+      defaultResolution: '2K',
+      supportedResolutions: ['1K', '2K', '4K', '8K'],
+      supportedDurations: [],
+      supportsGoogleSearch: true,
+      supportsImageSearch: true,
+      // Hidden in the UI until browse grounding is generally available in production.
+      supportsUrlContext: false,
+      supportsVideoReference: true,
+      supportsTransparency: true,
+      supportsThinkingLevel: true,
+      supportsUltraHighRef: true,
+    },
+  },
   {
     value: 'gemini-3.1-flash-image',
     viewValue: 'Nano Banana 2',
@@ -163,6 +120,7 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
       supportedModes: ['Text to Image', 'Ingredients to Image'],
       maxReferenceImages: 14,
       supportedAspectRatios: [
+        'auto',
         '1:1',
         '16:9',
         '9:16',
@@ -180,71 +138,6 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
       ], // All
       supportedResolutions: ['1K', '2K', '4K'],
       supportedDurations: [],
-      supportsTemperature: true,
-      supportsGoogleSearch: true,
-      supportsVideoReference: true,
-    },
-  },
-  {
-    value: 'gemini-nano-banana-2.1',
-    viewValue: 'Nano Banana 2.1',
-    type: 'IMAGE',
-    imageSrc: 'assets/images/banana-peel.png',
-    isImage: true,
-    capabilities: {
-      supportedModes: ['Text to Image', 'Ingredients to Image'],
-      maxReferenceImages: 14,
-      supportedAspectRatios: [
-        '1:1',
-        '16:9',
-        '9:16',
-        '3:4',
-        '4:3',
-        '2:3',
-        '3:2',
-        '4:5',
-        '5:4',
-        '21:9',
-        '1:4',
-        '4:1',
-        '1:8',
-        '8:1',
-      ],
-      supportedResolutions: ['1K', '2K', '4K'],
-      supportedDurations: [],
-      // The API errors on temperature, seed, topK and topP for this model.
-      supportsGoogleSearch: true,
-      supportsVideoReference: true,
-    },
-  },
-  {
-    value: 'gemini-nano-banana-3',
-    viewValue: 'Nano Banana 3',
-    type: 'IMAGE',
-    imageSrc: 'assets/images/banana-peel.png',
-    isImage: true,
-    capabilities: {
-      supportedModes: ['Text to Image', 'Ingredients to Image'],
-      maxReferenceImages: 14,
-      supportedAspectRatios: [
-        '1:1',
-        '16:9',
-        '9:16',
-        '3:4',
-        '4:3',
-        '2:3',
-        '3:2',
-        '4:5',
-        '5:4',
-        '21:9',
-        '1:4',
-        '4:1',
-        '1:8',
-        '8:1',
-      ],
-      supportedResolutions: ['1K', '2K', '4K'],
-      supportedDurations: [],
-      // The API errors on temperature, seed, topK and topP for this model.
       supportsGoogleSearch: true,
       supportsVideoReference: true,
     },
@@ -259,6 +152,7 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
       supportedModes: ['Text to Image', 'Ingredients to Image'],
       maxReferenceImages: 14,
       supportedAspectRatios: [
+        'auto',
         '1:1',
         '16:9',
         '9:16',
@@ -276,7 +170,6 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
       ], // All
       supportedResolutions: ['1K'],
       supportedDurations: [],
-      supportsTemperature: true,
       supportsGoogleSearch: true,
       supportsVideoReference: true,
     },
@@ -291,6 +184,7 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
       supportedModes: ['Text to Image', 'Ingredients to Image'],
       maxReferenceImages: 14,
       supportedAspectRatios: [
+        'auto',
         '1:1',
         '16:9',
         '9:16',
@@ -304,7 +198,6 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
       ], // All
       supportedResolutions: ['1K', '2K', '4K'],
       supportedDurations: [],
-      supportsTemperature: true,
       supportsGoogleSearch: true,
       supportsVideoReference: true,
     },
@@ -319,6 +212,7 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
       supportedModes: ['Text to Image', 'Ingredients to Image'],
       maxReferenceImages: 2,
       supportedAspectRatios: [
+        'auto',
         '1:1',
         '16:9',
         '9:16',
@@ -333,56 +227,27 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
       supportedResolutions: ['1K', '2K', '4K'],
       supportedDurations: [],
       supportsVideoReference: true,
-      supportsTemperature: true,
     },
   },
 
   // --- Text Models ---
   {
-    value: 'gemini-2.5-pro',
-    viewValue: 'Gemini 2.5 Pro',
-    type: 'TEXT',
-    icon: 'gemini-spark-icon',
-    isSvg: true,
-    capabilities: {
-      supportedModes: ['Multimodal to text'],
-      maxReferenceImages: 10,
-      supportedAspectRatios: [],
-      supportedResolutions: [],
-      supportedDurations: [],
-    },
-  },
-  {
-    value: 'gemini-2.5-flash',
-    viewValue: 'Gemini 2.5 Flash',
-    type: 'TEXT',
-    icon: 'gemini-spark-icon',
-    isSvg: true,
-    capabilities: {
-      supportedModes: ['Multimodal to text'],
-      maxReferenceImages: 10,
-      supportedAspectRatios: [],
-      supportedResolutions: [],
-      supportedDurations: [],
-    },
-  },
-  {
-    value: 'gemini-3-pro-preview',
-    viewValue: 'Gemini 3 Pro Preview',
-    type: 'TEXT',
-    icon: 'gemini-spark-icon',
-    isSvg: true,
-    capabilities: {
-      supportedModes: ['Multimodal to text'],
-      maxReferenceImages: 10,
-      supportedAspectRatios: [],
-      supportedResolutions: [],
-      supportedDurations: [],
-    },
-  },
-  {
     value: 'gemini-3-flash-preview',
     viewValue: 'Gemini 3 Flash Preview',
+    type: 'TEXT',
+    icon: 'gemini-spark-icon',
+    isSvg: true,
+    capabilities: {
+      supportedModes: ['Multimodal to text'],
+      maxReferenceImages: 10,
+      supportedAspectRatios: [],
+      supportedResolutions: [],
+      supportedDurations: [],
+    },
+  },
+  {
+    value: 'gemini-3.8-flash',
+    viewValue: 'Gemini 3.8 Flash',
     type: 'TEXT',
     icon: 'gemini-spark-icon',
     isSvg: true,
@@ -409,6 +274,48 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
     },
   },
   {
+    value: 'gemini-3.6-flash',
+    viewValue: 'Gemini 3.6 Flash',
+    type: 'TEXT',
+    icon: 'gemini-spark-icon',
+    isSvg: true,
+    capabilities: {
+      supportedModes: ['Multimodal to text'],
+      maxReferenceImages: 10,
+      supportedAspectRatios: [],
+      supportedResolutions: [],
+      supportedDurations: [],
+    },
+  },
+  {
+    value: 'gemini-3.5-flash',
+    viewValue: 'Gemini 3.5 Flash',
+    type: 'TEXT',
+    icon: 'gemini-spark-icon',
+    isSvg: true,
+    capabilities: {
+      supportedModes: ['Multimodal to text'],
+      maxReferenceImages: 10,
+      supportedAspectRatios: [],
+      supportedResolutions: [],
+      supportedDurations: [],
+    },
+  },
+  {
+    value: 'gemini-3.5-flash-lite',
+    viewValue: 'Gemini 3.5 Flash-Lite',
+    type: 'TEXT',
+    icon: 'gemini-spark-icon',
+    isSvg: true,
+    capabilities: {
+      supportedModes: ['Multimodal to text'],
+      maxReferenceImages: 10,
+      supportedAspectRatios: [],
+      supportedResolutions: [],
+      supportedDurations: [],
+    },
+  },
+  {
     value: 'gemini-3.1-pro-preview',
     viewValue: 'Gemini 3.1 Pro Preview',
     type: 'TEXT',
@@ -423,8 +330,8 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
     },
   },
   {
-    value: 'gemini-3.1-flash-preview',
-    viewValue: 'Gemini 3.1 Flash Preview',
+    value: 'gemini-3.1-flash-lite',
+    viewValue: 'Gemini 3.1 Flash-Lite',
     type: 'TEXT',
     icon: 'gemini-spark-icon',
     isSvg: true,
@@ -437,8 +344,22 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
     },
   },
   {
-    value: 'gemini-3.1-flash-lite-preview',
-    viewValue: 'Gemini 3.1 Flash Lite Preview',
+    value: 'gemini-4-argon',
+    viewValue: 'Gemini 4 Argon',
+    type: 'TEXT',
+    icon: 'gemini-spark-icon',
+    isSvg: true,
+    capabilities: {
+      supportedModes: ['Multimodal to text'],
+      maxReferenceImages: 10,
+      supportedAspectRatios: [],
+      supportedResolutions: [],
+      supportedDurations: [],
+    },
+  },
+  {
+    value: 'gemini-4-hydrogen',
+    viewValue: 'Gemini 4 Hydrogen',
     type: 'TEXT',
     icon: 'gemini-spark-icon',
     isSvg: true,
@@ -452,28 +373,6 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
   },
   // --- Video Models ---
   {
-    value: 'gemini-omni-1.1-flash-preview',
-    viewValue: 'Gemini Omni 1.1 Flash',
-    type: 'VIDEO',
-    icon: 'layers',
-    capabilities: {
-      supportedModes: [
-        'Text to Video',
-        'Ingredients to Video',
-        'Frames to Video',
-      ],
-      maxReferenceImages: 3,
-      supportedAspectRatios: ['16:9', '9:16'],
-      supportedResolutions: [],
-      supportedDurations: [4, 6, 8, 10],
-      supportsAudio: true,
-      supportsReferenceMedia: true,
-      supportsAudioReference: true,
-    },
-  },
-  // After 1.1: remix and Edit with Omni resolve the 'gemini-omni' prefix to the
-  // first match in this list.
-  {
     value: 'gemini-omni-1.2-flash',
     viewValue: 'Gemini Omni 1.2 Flash',
     type: 'VIDEO',
@@ -483,14 +382,37 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
         'Text to Video',
         'Ingredients to Video',
         'Frames to Video',
+        'Extend Video',
       ],
-      maxReferenceImages: 3,
+      maxReferenceImages: 10,
+      maxReferenceVideos: 3,
+      maxConstrainedDuration: 10,
       supportedAspectRatios: ['16:9', '9:16'],
       supportedResolutions: [],
       supportedDurations: [4, 6, 8, 10, 12, 15],
-      maxConstrainedDuration: 10,
       supportsAudio: true,
-      supportsReferenceMedia: true,
+      supportsVideoReference: true,
+    },
+  },
+  {
+    value: 'gemini-omni-1.1-flash-preview',
+    viewValue: 'Gemini Omni 1.1 Flash',
+    type: 'VIDEO',
+    icon: 'layers',
+    capabilities: {
+      supportedModes: [
+        'Text to Video',
+        'Ingredients to Video',
+        'Frames to Video',
+        'Extend Video',
+      ],
+      maxReferenceImages: 5,
+      maxReferenceVideos: 3,
+      supportedAspectRatios: ['16:9', '9:16'],
+      supportedResolutions: [],
+      supportedDurations: [4, 6, 8, 10],
+      supportsAudio: true,
+      supportsVideoReference: true,
     },
   },
   {
@@ -503,8 +425,10 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
         'Text to Video',
         'Ingredients to Video',
         'Frames to Video',
+        'Extend Video',
       ], // Assuming ingredients = image-to-video
       maxReferenceImages: 3,
+      maxReferenceVideos: 0,
       supportedAspectRatios: ['16:9', '9:16'],
       supportedResolutions: ['1K', '2K', '4K'],
       supportedDurations: [4, 6, 8],
@@ -517,11 +441,14 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
     type: 'VIDEO',
     icon: 'volume_up',
     capabilities: {
-      // Vertex lists reference images as not supported on Veo 3.1 Lite, so
-      // the video page moves Ingredients to Video to a model that takes them.
-      // maxReferenceImages stays at 3 so the add slot opens before the switch.
-      supportedModes: ['Text to Video', 'Frames to Video'],
+      supportedModes: [
+        'Text to Video',
+        'Ingredients to Video',
+        'Frames to Video',
+        'Extend Video',
+      ],
       maxReferenceImages: 3,
+      maxReferenceVideos: 0,
       supportedAspectRatios: ['16:9', '9:16'],
       supportedResolutions: ['1K', '2K'],
       supportedDurations: [4, 6, 8],
@@ -534,11 +461,14 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
     type: 'VIDEO',
     icon: 'volume_up',
     capabilities: {
-      // Vertex lists reference images as not supported on Veo 3.1 Lite, so
-      // the video page moves Ingredients to Video to a model that takes them.
-      // maxReferenceImages stays at 3 so the add slot opens before the switch.
-      supportedModes: ['Text to Video', 'Frames to Video'],
+      supportedModes: [
+        'Text to Video',
+        'Ingredients to Video',
+        'Frames to Video',
+        'Extend Video',
+      ],
       maxReferenceImages: 3,
+      maxReferenceVideos: 0,
       supportedAspectRatios: ['16:9', '9:16'],
       supportedResolutions: ['1K', '2K'],
       supportedDurations: [4, 6, 8],
@@ -555,8 +485,10 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
         'Text to Video',
         'Ingredients to Video',
         'Frames to Video',
+        'Extend Video',
       ],
       maxReferenceImages: 3,
+      maxReferenceVideos: 0,
       supportedAspectRatios: ['16:9', '9:16'],
       supportedResolutions: ['1K', '2K', '4K'],
       supportedDurations: [4, 6, 8],
@@ -567,7 +499,7 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
   // --- Audio Models ---
   {
     value: 'lyria-002',
-    viewValue: 'Lyria',
+    viewValue: 'Lyria 2',
     type: 'AUDIO',
     icon: 'music_note',
     capabilities: {
@@ -576,6 +508,7 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
       supportedAspectRatios: [],
       supportedResolutions: [],
       supportedDurations: [],
+      supportsAudioReference: true,
       supportsSeed: true,
       supportsNegativePrompt: true,
       supportsVoice: false,
@@ -589,11 +522,12 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
     icon: 'music_note',
     capabilities: {
       supportedModes: ['Text to Audio'],
-      maxReferenceImages: 0,
+      maxReferenceImages: 10,
       supportedAspectRatios: [],
       supportedResolutions: [],
       supportedDurations: [],
-      supportsSeed: true,
+      supportsAudioReference: true,
+      supportsSeed: false,
       supportsNegativePrompt: true,
       supportsVoice: false,
       supportsLanguage: false,
@@ -606,11 +540,12 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
     icon: 'music_note',
     capabilities: {
       supportedModes: ['Text to Audio'],
-      maxReferenceImages: 0,
+      maxReferenceImages: 10,
       supportedAspectRatios: [],
       supportedResolutions: [],
       supportedDurations: [],
-      supportsSeed: true,
+      supportsAudioReference: true,
+      supportsSeed: false,
       supportsNegativePrompt: true,
       supportsVoice: false,
       supportsLanguage: false,
@@ -669,8 +604,12 @@ export const MODEL_CONFIGS: GenerationModelConfig[] = [
   },
 ];
 
+export const ASPECT_RATIO_AUTO = 'auto';
+export const ASPECT_RATIO_SQUARE = '1:1';
+
 export const ASPECT_RATIO_LABELS: Record<string, string> = {
-  '1:1': '1:1 (Square)',
+  [ASPECT_RATIO_AUTO]: 'Auto (Dynamic)',
+  [ASPECT_RATIO_SQUARE]: '1:1 (Square)',
   '16:9': '16:9 (Landscape)',
   '9:16': '9:16 (Portrait)',
   '4:3': '4:3 (Standard)',
@@ -685,3 +624,92 @@ export const ASPECT_RATIO_LABELS: Record<string, string> = {
   '1:8': '1:8 (Tall Ribbon)',
   '8:1': '8:1 (Wide Ribbon)',
 };
+
+/**
+ * Checks whether a given model identifier or display name corresponds to Gemini Omni.
+ */
+export function isGeminiOmniModel(modelValue?: string | null): boolean {
+  if (!modelValue) return false;
+  const config = MODEL_CONFIGS.find(
+    m => m.value === modelValue || m.viewValue === modelValue,
+  );
+  const val = (config?.value ?? modelValue).toLowerCase();
+  return (
+    val === 'gemini-omni-flash-preview' ||
+    val === 'gemini-omni-1.1-flash-preview' ||
+    val === 'gemini-omni-1.2-flash' ||
+    val === 'gemini-omni-generate-preview' ||
+    val === 'gemini-omni' ||
+    val.includes('gemini-omni') ||
+    val.includes('gemini omni')
+  );
+}
+
+/**
+ * Computes valid clip durations for a video model given the active mode,
+ * resolution, and whether an end frame is populated.
+ */
+export function getSupportedModelDurations(
+  model: GenerationModelConfig | undefined,
+  mode: string,
+  resolution: ResolutionTier = '1K',
+  hasEndFrame = false,
+): number[] {
+  const baseDurations = model?.capabilities?.supportedDurations ?? [];
+  if (baseDurations.length === 0) {
+    return [];
+  }
+
+  const isOmni = isGeminiOmniModel(model?.value);
+  if ((!isOmni && mode !== 'Text to Video') || resolution !== '1K') {
+    const longest = baseDurations.at(-1);
+    return longest ? [longest] : [];
+  }
+
+  const constrainedMax = model?.capabilities?.maxConstrainedDuration;
+  if (
+    constrainedMax !== undefined &&
+    (mode === 'Ingredients to Video' ||
+      mode === 'Extend Video' ||
+      (mode === 'Frames to Video' && hasEndFrame))
+  ) {
+    return baseDurations.filter(d => d <= constrainedMax);
+  }
+
+  return [...baseDurations];
+}
+
+export function isNanoBanana3Model(model?: string | null): boolean {
+  if (!model) {
+    return false;
+  }
+  const normalized = model.trim().toLowerCase();
+  return (
+    NANO_BANANA_3_ALIASES.has(normalized) || normalized === 'nano banana 3'
+  );
+}
+
+export function normalizeImageModelId(model?: string | null): string {
+  const trimmed = (model ?? '').trim();
+  if (!trimmed) {
+    return '';
+  }
+  if (isNanoBanana3Model(trimmed)) {
+    return NANO_BANANA_3_MODEL_ID;
+  }
+  return trimmed;
+}
+
+export const RETIRED_TEXT_MODEL_MAP: Record<string, string> = {
+  'gemini-2.5-pro': 'gemini-4-argon',
+  'gemini-2.5-flash': 'gemini-4-hydrogen',
+};
+
+export function normalizeTextModelId(
+  modelValue?: string | null,
+): string | null | undefined {
+  if (!modelValue) {
+    return modelValue;
+  }
+  return RETIRED_TEXT_MODEL_MAP[modelValue] ?? modelValue;
+}

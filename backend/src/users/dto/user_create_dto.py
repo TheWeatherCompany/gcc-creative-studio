@@ -13,14 +13,28 @@
 # limitations under the License.
 
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
+
+from src.users.user_model import UserRoleEnum
 
 
 class UserCreateDto(BaseModel):
     """Data Transfer Object for creating a new user."""
 
+    model_config = ConfigDict(extra="forbid")
+
     email: EmailStr
     name: str = Field(..., min_length=2)
     picture: str | None = None
-    # Roles are derived from the caller's Okta groups and passed in
-    # separately; there is nothing for an admin to edit here.
+    # The role will be set to 'user' by default in the service
+    # Admins can change it later via the update endpoint
+
+
+class UserUpdateRoleDto(BaseModel):
+    """Data Transfer Object for updating a user's role."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    roles: list[UserRoleEnum] = Field(
+        description="A list of new roles to assign to the user.",
+    )

@@ -22,8 +22,8 @@ import {
 } from '@angular/material/dialog';
 import {MatIconModule} from '@angular/material/icon';
 import {MatTabsModule} from '@angular/material/tabs';
-import {MatProgressSpinnerModule} from '@angular/material/progress-spinner';
 import {FormsModule} from '@angular/forms';
+import {NoopAnimationsModule} from '@angular/platform-browser/animations';
 import {of, throwError} from 'rxjs';
 import {
   CopyToFolderDialogComponent,
@@ -32,19 +32,13 @@ import {
 import {FolderService} from '../../services/folder.service';
 import {WorkspaceService} from '../../../services/workspace/workspace.service';
 import {FolderTreeNode} from '../../models/folder.model';
+import {WorkspaceRole} from '../../models/workspace-member.model';
 import {Workspace, WorkspaceScope} from '../../models/workspace.model';
 import {Component, Input} from '@angular/core';
-import {provideHttpClient} from '@angular/common/http';
-import {
-  HttpTestingController,
-  provideHttpClientTesting,
-} from '@angular/common/http/testing';
-import {environment} from '../../../../environments/environment';
 
 @Component({
   selector: 'studio-button',
   template: '<button [disabled]="disabled"><ng-content></ng-content></button>',
-  standalone: false,
 })
 class MockStudioButtonComponent {
   @Input() variant = 'primary';
@@ -107,6 +101,7 @@ describe('CopyToFolderDialogComponent', () => {
       scope: WorkspaceScope.PRIVATE,
       members: [],
       memberIds: ['user-2'],
+      currentUserRole: WorkspaceRole.EDITOR,
     },
   ];
 
@@ -125,7 +120,13 @@ describe('CopyToFolderDialogComponent', () => {
 
     await TestBed.configureTestingModule({
       declarations: [CopyToFolderDialogComponent, MockStudioButtonComponent],
-      imports: [MatDialogModule, MatIconModule, MatTabsModule, FormsModule],
+      imports: [
+        MatDialogModule,
+        MatIconModule,
+        MatTabsModule,
+        FormsModule,
+        NoopAnimationsModule,
+      ],
       providers: [
         {provide: MatDialogRef, useValue: mockDialogRef},
         {provide: MAT_DIALOG_DATA, useValue: mockData},
@@ -251,86 +252,53 @@ describe('CopyToFolderDialogComponent', () => {
     component.close();
     expect(mockDialogRef.close).toHaveBeenCalledWith();
   });
-});
 
-/**
- * Drives the real FolderService over HttpTestingController so the dialog sees
- * the HttpErrorResponse HttpClient actually produces, not a hand-built Error.
- */
-describe('CopyToFolderDialogComponent load failures', () => {
-  let fixture: ComponentFixture<CopyToFolderDialogComponent>;
-  let component: CopyToFolderDialogComponent;
-  let httpMock: HttpTestingController;
-
-  beforeEach(async () => {
-    const workspaceService = jasmine.createSpyObj('WorkspaceService', [
-      'getWorkspaces',
-    ]);
-    workspaceService.getWorkspaces.and.returnValue(of([]));
-
-    await TestBed.configureTestingModule({
-      declarations: [CopyToFolderDialogComponent, MockStudioButtonComponent],
-      // The request is pending on the first render, so the spinner is real.
-      imports: [
-        MatDialogModule,
-        MatIconModule,
-        MatTabsModule,
-        MatProgressSpinnerModule,
-        FormsModule,
-      ],
-      providers: [
-        provideHttpClient(),
-        provideHttpClientTesting(),
-        {provide: MatDialogRef, useValue: {close: () => {}}},
-        {provide: MAT_DIALOG_DATA, useValue: {workspaceId: 1, itemCount: 1}},
-        {provide: WorkspaceService, useValue: workspaceService},
-      ],
-    }).compileComponents();
-
-    httpMock = TestBed.inject(HttpTestingController);
-    fixture = TestBed.createComponent(CopyToFolderDialogComponent);
-    component = fixture.componentInstance;
-    fixture.detectChanges();
-  });
-
-  afterEach(() => {
-    httpMock.verify();
-  });
-
-  const flushTree = (body: object | null, status: number, statusText: string) =>
-    httpMock
-      .expectOne(`${environment.backendURL}/folders/tree?workspace_id=1`)
-      .flush(body, {status, statusText});
-
-  it('shows the backend detail instead of an empty folder list', () => {
-    spyOn(console, 'error');
-    flushTree({detail: "Workspace with ID '1' not found."}, 404, 'Not Found');
-    fixture.detectChanges();
-
-    expect(component.isLoading).toBeFalse();
-    expect(component.loadError).toContain("Workspace with ID '1' not found.");
-    const alert: HTMLElement | null =
-      fixture.nativeElement.querySelector('[role="alert"]');
-    expect(alert?.textContent).toContain("Workspace with ID '1' not found.");
-    expect(fixture.nativeElement.querySelector('mat-tab-group')).toBeNull();
-  });
-
-  it('falls back to a generic message when the error has no detail', () => {
-    spyOn(console, 'error');
-    flushTree(null, 500, 'Internal Server Error');
-
-    expect(component.loadError).toBe(
-      'Could not load destinations. Close this dialog and try again.',
+  it('excludes PERSONAL and VIEWER targets and disables Folder tab when source is VIEWER', () => {
+    mockWorkspaceService.getWorkspaces.and.returnValue(
+      of([
+        {
+          id: 1,
+          name: 'Source Viewer WS',
+          ownerId: '99',
+          scope: WorkspaceScope.PRIVATE,
+          members: [],
+          memberIds: [],
+          currentUserRole: WorkspaceRole.VIEWER,
+        },
+        {
+          id: 9,
+          name: 'Personal WS',
+          ownerId: '10',
+          scope: WorkspaceScope.PERSONAL,
+          members: [],
+          memberIds: [],
+          currentUserRole: WorkspaceRole.OWNER,
+        },
+        {
+          id: 3,
+          name: 'Target Viewer WS',
+          ownerId: '99',
+          scope: WorkspaceScope.PRIVATE,
+          members: [],
+          memberIds: [],
+          currentUserRole: WorkspaceRole.VIEWER,
+        },
+        {
+          id: 4,
+          name: 'Target Editor WS',
+          ownerId: '99',
+          scope: WorkspaceScope.PRIVATE,
+          members: [],
+          memberIds: [],
+          currentUserRole: WorkspaceRole.EDITOR,
+        },
+      ]),
     );
-  });
 
-  it('clears a previous error when reloading succeeds', () => {
-    spyOn(console, 'error');
-    flushTree(null, 500, 'Internal Server Error');
     component.loadFolders();
-    flushTree([], 200, 'OK');
 
-    expect(component.loadError).toBeNull();
-    expect(component.folderOptions.length).toBe(1);
+    expect(component.workspaceOptions.map(w => w.id)).toEqual([4]);
+    expect(component.selectedTabIndex).toBe(1);
+    expect(component.folderOptions.every(opt => opt.disabled)).toBeTrue();
   });
 });

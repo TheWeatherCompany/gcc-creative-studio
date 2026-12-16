@@ -14,13 +14,12 @@
  * limitations under the License.
  */
 
-import {Component, OnInit, Inject, PLATFORM_ID} from '@angular/core';
+import {Component, OnDestroy, OnInit, Inject, PLATFORM_ID} from '@angular/core';
 import {isPlatformBrowser} from '@angular/common';
 import {MatDialog} from '@angular/material/dialog';
 import {MatSnackBar} from '@angular/material/snack-bar';
 import {ActivatedRoute} from '@angular/router';
-import {filter, map, switchMap, take} from 'rxjs';
-import {AuthService} from '../../services/auth.service';
+import {Subject, map, switchMap, takeUntil} from 'rxjs';
 import {WorkspaceStateService} from '../../../services/workspace/workspace-state.service';
 import {WorkspaceService} from '../../../services/workspace/workspace.service';
 import {
@@ -28,7 +27,7 @@ import {
   handleSuccessSnackbar,
 } from '../../../utils/handleMessageSnackbar';
 import {JobStatus} from '../../models/media-item.model';
-import {UserModel, UserRolesEnum} from '../../models/user.model';
+import {UserModel} from '../../models/user.model';
 import {Workspace, WorkspaceScope} from '../../models/workspace.model';
 import {BrandGuidelineService} from '../../services/brand-guideline/brand-guideline.service';
 import {UserService} from '../../services/user.service';
@@ -42,12 +41,6 @@ import {
   InviteUserData,
   InviteUserModalComponent,
 } from '../invite-user-modal/invite-user-modal.component';
-import {
-  WORKSPACE_PICKER_TITLE_ID,
-  WorkspacePickerDialogComponent,
-  WorkspacePickerDialogData,
-  WorkspacePickerResult,
-} from '../workspace-picker-dialog/workspace-picker-dialog.component';
 
 @Component({
   selector: 'app-workspace-switcher',
@@ -55,7 +48,8 @@ import {
   styleUrls: ['./workspace-switcher.component.scss'],
   standalone: false,
 })
-export class WorkspaceSwitcherComponent implements OnInit {
+export class WorkspaceSwitcherComponent implements OnInit, OnDestroy {
+  private readonly destroy$ = new Subject<void>();
   workspaces: Workspace[] = [];
   activeWorkspaceId: number | null = null;
   activeWorkspace: Workspace | null = null;
@@ -70,7 +64,6 @@ export class WorkspaceSwitcherComponent implements OnInit {
     private workspaceStateService: WorkspaceStateService,
     public brandGuidelineService: BrandGuidelineService,
     private userService: UserService,
-    private authService: AuthService,
     private route: ActivatedRoute,
     public dialog: MatDialog,
     private snackBar: MatSnackBar,
@@ -78,87 +71,89 @@ export class WorkspaceSwitcherComponent implements OnInit {
   ) {
     this.currentUser = this.userService.getUserDetails();
     this.isBrowser = isPlatformBrowser(platformId);
+    this.workspaceStateService.syncUser(this.currentUser);
+    this.brandGuidelineService.syncUser(this.currentUser);
+  }
+
+  private sortWorkspaces(list: Workspace[]): Workspace[] {
+    return [...list].sort((a, b) => {
+      const aPersonal = a.scope === WorkspaceScope.PERSONAL ? 0 : 1;
+      const bPersonal = b.scope === WorkspaceScope.PERSONAL ? 0 : 1;
+      return aPersonal - bPersonal;
+    });
   }
 
   ngOnInit(): void {
-    // Waits for a session rather than fetching immediately. This component
-    // lives in the app shell, so Angular builds it while the Okta callback is
-    // still exchanging the code; fetching here sent the request before any
-    // token existed, drew a 401, and left the switcher empty behind a red
-    // toast. On a plain reload the session is already established and this
-    // emits synchronously, so nothing is deferred that need not be.
-    this.authService.sessionReady$
-      .pipe(
-        filter(ready => ready),
-        take(1),
-      )
-      .subscribe(() => this.loadWorkspaces());
-    this.workspaceStateService.activeWorkspaceId$.subscribe(id => {
-      // Ensure we handle both string (from legacy/url) and number types safely if needed,
-      // but ideally workspaceStateService should also be consistent.
-      // Assuming workspaceStateService might still emit strings if not updated, let's cast or parse if needed.
-      // For now, let's assume strict number typing is propagated.
-      // Actually, workspaceStateService might need checking too.
-      // Let's assume id is number here based on the goal.
-      this.activeWorkspaceId = typeof id === 'string' ? parseInt(id, 10) : id;
-      this.activeWorkspace =
-        this.workspaces.find(w => w.id === this.activeWorkspaceId) || null;
-      if (this.isBrowser && this.activeWorkspaceId) {
-        localStorage.setItem(
-          'activeWorkspaceId',
-          this.activeWorkspaceId.toString(),
-        );
-      }
-    });
-
-    this.brandGuidelineService.activeBrandGuidelineJob$.subscribe(job => {
-      if (job) {
-        if (job.status === JobStatus.COMPLETED) {
-          handleSuccessSnackbar(
-            this.snackBar,
-            'Brand Guidelines processed successfully!',
-          );
-          // Reset the job so the spinner disappears and the button is re-enabled.
-          this.brandGuidelineService.clearActiveJob();
-        } else if (job.status === JobStatus.FAILED) {
-          handleErrorSnackbar(
-            this.snackBar,
-            {
-              message: job.errorMessage || 'Brand Guideline processing failed.',
-            },
-            'Processing Error',
-          );
-          this.brandGuidelineService.clearActiveJob();
+    this.currentUser = this.userService.getUserDetails();
+    this.workspaceStateService.syncUser(this.currentUser);
+    this.brandGuidelineService.syncUser(this.currentUser);
+    this.loadWorkspaces();
+    this.workspaceStateService.workspaces$
+      .pipe(takeUntil(this.destroy$))
+      .subscribe(list => {
+        if (!list.length && !this.workspaces.length) {
+          return;
         }
-      }
-    });
+        this.workspaces = this.sortWorkspaces(list);
+        this.activeWorkspace =
+          this.workspaces.find(w => w.id === this.activeWorkspaceId) || null;
+      });
+
+    this.workspaceStateService.activeWorkspaceId$
+      .pipe(takeUntil(this.destroy$))
+      .subscribe(id => {
+        this.activeWorkspaceId = typeof id === 'string' ? parseInt(id, 10) : id;
+        this.activeWorkspace =
+          this.workspaces.find(w => w.id === this.activeWorkspaceId) || null;
+      });
+
+    this.brandGuidelineService.activeBrandGuidelineJob$
+      .pipe(takeUntil(this.destroy$))
+      .subscribe(job => {
+        if (job) {
+          if (job.status === JobStatus.COMPLETED) {
+            handleSuccessSnackbar(
+              this.snackBar,
+              'Brand Guidelines processed successfully!',
+            );
+            // Reset the job so the spinner disappears and the button is re-enabled.
+            this.brandGuidelineService.clearActiveJob();
+          } else if (job.status === JobStatus.FAILED) {
+            handleErrorSnackbar(
+              this.snackBar,
+              {
+                message:
+                  job.errorMessage || 'Brand Guideline processing failed.',
+              },
+              'Processing Error',
+            );
+            this.brandGuidelineService.clearActiveJob();
+          }
+        }
+      });
+  }
+
+  ngOnDestroy(): void {
+    this.destroy$.next();
+    this.destroy$.complete();
   }
 
   loadWorkspaces(): void {
+    this.currentUser = this.userService.getUserDetails();
+    this.workspaceStateService.syncUser(this.currentUser);
+    this.brandGuidelineService.syncUser(this.currentUser);
     this.workspaceService.getWorkspaces().subscribe({
       next: workspaces => {
-        this.workspaces = workspaces;
+        this.currentUser = this.userService.getUserDetails();
+        this.workspaceStateService.syncUser(this.currentUser);
+        this.brandGuidelineService.syncUser(this.currentUser);
+        this.workspaces = this.sortWorkspaces(workspaces);
+        this.workspaceStateService.setWorkspaces(this.workspaces);
         // Now that we have the workspaces, we can determine the initial active one.
         this.initializeActiveWorkspace();
       },
       error: error => {
-        // 401 and 403 are not workspace failures and this component is the
-        // wrong place to report them. The interceptor re-authenticates on 401
-        // and the route guards own 403, so surfacing them here produced a
-        // "Could not load workspaces" toast carrying an authorization message,
-        // which pointed at the wrong problem entirely.
-        if (error?.status === 401 || error?.status === 403) {
-          console.warn(
-            `Workspaces not loaded: the API returned ${error.status}. ` +
-              'Leaving this to the auth layer.',
-          );
-          return;
-        }
         handleErrorSnackbar(this.snackBar, error, 'Could not load workspaces');
-        // Settle on no workspace so the gallery can end in its empty state.
-        // Not setActiveWorkspace(null): that also forgets the saved workspace,
-        // and this failure may be transient.
-        this.workspaceStateService.setActiveWorkspaceId(null);
       },
     });
   }
@@ -166,22 +161,25 @@ export class WorkspaceSwitcherComponent implements OnInit {
   initializeActiveWorkspace(): void {
     if (!this.isBrowser) return;
 
-    const storedWorkspaceId = localStorage.getItem('activeWorkspaceId');
+    this.currentUser = this.userService.getUserDetails();
+    this.workspaceStateService.syncUser(this.currentUser);
+    this.brandGuidelineService.syncUser(this.currentUser);
     const queryParamId = this.route.snapshot.queryParamMap.get('workspaceId');
-    // Something may already have picked a workspace while the fetch above
-    // waited on the session, e.g. a folder deep link switching to the
-    // folder's own workspace; localStorage must not override it.
     const currentActiveId = this.workspaceStateService.getActiveWorkspaceId();
+    const storedWorkspaceId =
+      this.workspaceStateService.readStoredWorkspaceId();
 
-    // Order of precedence: URL query param > current active > localStorage > default public.
+    // Order of precedence: URL query param > current active > sessionStorage > personal > public > first.
     let preferredWorkspaceId: number | null = null;
+    let fromQueryParam = false;
 
     if (queryParamId) {
       preferredWorkspaceId = parseInt(queryParamId, 10);
+      fromQueryParam = true;
     } else if (currentActiveId) {
       preferredWorkspaceId = currentActiveId;
     } else if (storedWorkspaceId) {
-      preferredWorkspaceId = parseInt(storedWorkspaceId, 10);
+      preferredWorkspaceId = storedWorkspaceId;
     }
 
     if (
@@ -193,66 +191,59 @@ export class WorkspaceSwitcherComponent implements OnInit {
       return;
     }
 
+    if (
+      fromQueryParam &&
+      preferredWorkspaceId &&
+      !isNaN(preferredWorkspaceId)
+    ) {
+      handleErrorSnackbar(
+        this.snackBar,
+        {
+          message:
+            'You do not have permission to access the requested workspace, or it does not exist.',
+        },
+        'Access Denied',
+      );
+    }
+
+    const personalWorkspace = this.workspaces.find(
+      w => w.scope === WorkspaceScope.PERSONAL,
+    );
     const googleWorkspace = this.workspaces.find(
       w => w.scope === WorkspaceScope.PUBLIC,
     );
-    if (googleWorkspace) {
+    if (personalWorkspace) {
+      this.setActiveWorkspace(personalWorkspace.id);
+    } else if (googleWorkspace) {
       // Fallback to public workspace
       this.setActiveWorkspace(googleWorkspace.id);
     } else if (this.workspaces.length > 0) {
       // Fallback to the first workspace
       this.setActiveWorkspace(this.workspaces[0].id);
-    } else {
-      // Nothing to activate: settle on none, as for a failed load.
-      this.workspaceStateService.setActiveWorkspaceId(null);
     }
   }
 
   setActiveWorkspace(workspaceId: number | null): void {
-    // We might need to cast to any if workspaceStateService expects string,
-    // but we should check that service too. For now, let's assume we pass number.
+    this.currentUser = this.userService.getUserDetails();
+    this.workspaceStateService.syncUser(this.currentUser);
+    this.brandGuidelineService.syncUser(this.currentUser);
     this.workspaceStateService.setActiveWorkspaceId(workspaceId);
     this.activeWorkspace =
       this.workspaces.find(w => w.id === workspaceId) || null;
-    this.brandGuidelineService.clearCache();
-
-    if (this.isBrowser) {
-      if (workspaceId) {
-        localStorage.setItem('activeWorkspaceId', workspaceId.toString());
-      } else {
-        localStorage.removeItem('activeWorkspaceId');
-      }
+    if (workspaceId === null) {
+      this.brandGuidelineService.clearCache();
     }
   }
 
-  openWorkspacePicker(): void {
-    const dialogRef = this.dialog.open<
-      WorkspacePickerDialogComponent,
-      WorkspacePickerDialogData,
-      WorkspacePickerResult
-    >(WorkspacePickerDialogComponent, {
-      maxWidth: '92vw',
-      ariaLabelledBy: WORKSPACE_PICKER_TITLE_ID,
-      data: {
-        workspaces: this.workspaces,
-        activeWorkspaceId: this.activeWorkspaceId,
-        canInvite: this.canInvite,
-        canAccessBrandGuidelines: this.canAccessBrandGuidelines,
-        brandGuidelineJob$: this.brandGuidelineService.activeBrandGuidelineJob$,
-      },
-    });
-
-    dialogRef.afterClosed().subscribe(result => {
-      if (result?.action === 'select') {
-        this.setActiveWorkspace(result.workspaceId);
-      } else if (result?.action === 'create') {
-        this.openCreateWorkspaceDialog();
-      } else if (result?.action === 'invite') {
-        this.openInviteDialog();
-      } else if (result?.action === 'brandGuidelines') {
-        this.openBrandGuidelinesDialog();
-      }
-    });
+  getWorkspaceIcon(scope: WorkspaceScope): string {
+    switch (scope) {
+      case WorkspaceScope.PERSONAL:
+        return 'person';
+      case WorkspaceScope.PUBLIC:
+        return 'public';
+      default:
+        return 'lock';
+    }
   }
 
   openCreateWorkspaceDialog(): void {
@@ -271,7 +262,11 @@ export class WorkspaceSwitcherComponent implements OnInit {
     this.workspaceService.createWorkspace(name).subscribe({
       next: newWorkspace => {
         handleSuccessSnackbar(this.snackBar, `Workspace "${name}" created!`);
-        this.workspaces.push(newWorkspace);
+        this.workspaces = this.sortWorkspaces([
+          ...this.workspaces,
+          newWorkspace,
+        ]);
+        this.workspaceStateService.setWorkspaces(this.workspaces);
         this.setActiveWorkspace(newWorkspace.id);
       },
       error: error => {
@@ -284,39 +279,38 @@ export class WorkspaceSwitcherComponent implements OnInit {
     if (
       !this.currentUser ||
       !this.activeWorkspace ||
-      this.activeWorkspace?.scope === WorkspaceScope.PUBLIC
+      this.activeWorkspace.scope !== WorkspaceScope.PRIVATE
     ) {
       return false;
     }
-    const isOwner = this.currentUser.id === this.activeWorkspace.ownerId;
-    const isAdmin = !!this.currentUser.roles?.includes(UserRolesEnum.ADMIN);
-    return isOwner || isAdmin;
+    return this.workspaceStateService.canManageWorkspace(
+      this.activeWorkspace,
+      this.currentUser,
+    );
   }
 
   get canAccessBrandGuidelines(): boolean {
     if (!this.currentUser || !this.activeWorkspace) return false;
-
-    // Anyone can access guidelines on a public workspace.
-    if (this.activeWorkspace.scope === WorkspaceScope.PUBLIC) return true;
-
-    // For private workspaces, only admins or owners can access.
-    const isAdmin = !!this.currentUser.roles?.includes(UserRolesEnum.ADMIN);
-    const isOwnerOfPrivateWorkspace =
-      this.activeWorkspace.scope === WorkspaceScope.PRIVATE &&
-      this.currentUser.id === this.activeWorkspace.ownerId;
-    return isAdmin || isOwnerOfPrivateWorkspace;
+    return this.activeWorkspace.scope !== WorkspaceScope.PERSONAL;
   }
 
   get canPerformEditActionsOnBrandGuidelines(): boolean {
-    if (!this.currentUser || !this.activeWorkspace) return false;
-    const isAdmin = !!this.currentUser.roles?.includes(UserRolesEnum.ADMIN);
-    const isOwner = this.currentUser.id === this.activeWorkspace.ownerId;
-    return isAdmin || isOwner;
+    if (
+      !this.currentUser ||
+      !this.activeWorkspace ||
+      this.activeWorkspace.scope === WorkspaceScope.PERSONAL
+    ) {
+      return false;
+    }
+    return this.workspaceStateService.canManageWorkspace(
+      this.activeWorkspace,
+      this.currentUser,
+    );
   }
 
-  openInviteDialog(event?: MouseEvent): void {
-    event?.stopPropagation();
-    if (!this.activeWorkspace) return;
+  openInviteDialog(event: MouseEvent): void {
+    event.stopPropagation();
+    if (!this.canInvite || !this.activeWorkspace) return;
 
     const dialogRef = this.dialog.open<
       InviteUserModalComponent,
@@ -346,8 +340,8 @@ export class WorkspaceSwitcherComponent implements OnInit {
     });
   }
 
-  openBrandGuidelinesDialog(event?: MouseEvent): void {
-    event?.stopPropagation();
+  openBrandGuidelinesDialog(event: MouseEvent): void {
+    event.stopPropagation();
     if (!this.activeWorkspaceId) return;
     const workspaceId = this.activeWorkspaceId;
 
@@ -380,6 +374,9 @@ export class WorkspaceSwitcherComponent implements OnInit {
 
         // Handle Deletion
         if (result.delete && guideline?.id) {
+          if (!this.canPerformEditActionsOnBrandGuidelines) {
+            return;
+          }
           const confirmationDialogRef = this.dialog.open(
             ConfirmationDialogComponent,
             {
@@ -412,6 +409,9 @@ export class WorkspaceSwitcherComponent implements OnInit {
             }
           });
         } else if (result.name && result.file && workspaceId) {
+          if (!this.canPerformEditActionsOnBrandGuidelines) {
+            return;
+          }
           // 1. Immediately show spinner and show initial snackbar
           this.brandGuidelineService.setProcessingState();
           handleSuccessSnackbar(
@@ -438,5 +438,15 @@ export class WorkspaceSwitcherComponent implements OnInit {
             });
         }
       });
+  }
+
+  openFeedbackForm(event: MouseEvent): void {
+    event.stopPropagation();
+    if (this.isBrowser) {
+      window.open(
+        'https://docs.google.com/forms/d/e/1FAIpQLSceWvu7G354h-dTbOGvNGEraEjcUAgPE300WNY5qr-WJbh3Eg/viewform',
+        '_blank',
+      );
+    }
   }
 }

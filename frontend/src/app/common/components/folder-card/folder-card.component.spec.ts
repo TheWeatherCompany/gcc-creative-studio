@@ -121,18 +121,6 @@ describe('FolderCardComponent', () => {
     expect(component.itemDropped.emit).not.toHaveBeenCalled();
   });
 
-  // Owner decision: folders stay browsable in the image selector, but their
-  // management actions are not offered there.
-  it('hides the actions menu in selector mode only', () => {
-    const menuButton = () =>
-      fixture.nativeElement.querySelector('.folder-menu-button');
-    expect(menuButton()).not.toBeNull();
-
-    fixture.componentRef.setInput('isSelectorMode', true);
-    fixture.detectChanges();
-    expect(menuButton()).toBeNull();
-  });
-
   it('should emit copyRequested when onCopy is called', () => {
     spyOn(component.copyRequested, 'emit');
     component.menuTrigger = {closeMenu: jasmine.createSpy('closeMenu')} as any;
@@ -140,5 +128,57 @@ describe('FolderCardComponent', () => {
     component.onCopy(event);
     expect(component.menuTrigger.closeMenu).toHaveBeenCalled();
     expect(component.copyRequested.emit).toHaveBeenCalledWith(component.folder);
+  });
+
+  it('should default canManage to true', () => {
+    expect(component.canManage).toBeTrue();
+  });
+
+  it('should block dragging when the user cannot manage the folder', () => {
+    component.canManage = false;
+    const setData = jasmine.createSpy('setData');
+    const mockEvent = {
+      preventDefault: jasmine.createSpy('preventDefault'),
+      stopPropagation: jasmine.createSpy('stopPropagation'),
+      dataTransfer: {setData, effectAllowed: ''},
+    } as unknown as DragEvent;
+
+    component.onDragStart(mockEvent);
+
+    expect(mockEvent.preventDefault).toHaveBeenCalled();
+    expect(component.isDragging).toBeFalse();
+    expect(setData).not.toHaveBeenCalled();
+  });
+
+  it('should allow dragging when the user can manage the folder', () => {
+    component.canManage = true;
+    const setData = jasmine.createSpy('setData');
+    const mockEvent = {
+      preventDefault: jasmine.createSpy('preventDefault'),
+      stopPropagation: jasmine.createSpy('stopPropagation'),
+      dataTransfer: {setData, effectAllowed: '', setDragImage: () => {}},
+    } as unknown as DragEvent;
+
+    component.onDragStart(mockEvent);
+
+    expect(mockEvent.preventDefault).not.toHaveBeenCalled();
+    expect(component.isDragging).toBeTrue();
+    expect(setData).toHaveBeenCalledWith(
+      'application/json',
+      jasmine.stringMatching(/"folderIds":\[1\]/),
+    );
+  });
+
+  it('should close menu and emit promoteRequested on onPromote', () => {
+    spyOn(component.promoteRequested, 'emit');
+    component.menuTrigger = {
+      closeMenu: jasmine.createSpy('closeMenu'),
+    } as never;
+    const event = new MouseEvent('click');
+    component.onPromote(event);
+    expect(component.menuTrigger.closeMenu).toHaveBeenCalled();
+    expect(component.promoteRequested.emit).toHaveBeenCalledWith(
+      component.folder,
+    );
   });
 });

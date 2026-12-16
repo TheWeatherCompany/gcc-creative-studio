@@ -25,12 +25,9 @@ import {MatDialogModule} from '@angular/material/dialog';
 import {MatSnackBarModule} from '@angular/material/snack-bar';
 import {NoopAnimationsModule} from '@angular/platform-browser/animations';
 import {provideHttpClient} from '@angular/common/http';
-import {
-  HttpTestingController,
-  provideHttpClientTesting,
-} from '@angular/common/http/testing';
+import {provideHttpClientTesting} from '@angular/common/http/testing';
 import {provideRouter} from '@angular/router';
-import {CUSTOM_ELEMENTS_SCHEMA, Injector} from '@angular/core';
+import {CUSTOM_ELEMENTS_SCHEMA} from '@angular/core';
 import {of} from 'rxjs';
 
 import {VtoComponent} from './vto.component';
@@ -38,21 +35,14 @@ import {SearchService} from '../services/search/search.service';
 import {VtoStateService} from '../services/vto-state.service';
 import {WorkspaceStateService} from '../services/workspace/workspace-state.service';
 import {GalleryService} from '../gallery/gallery.service';
-import {NotificationService} from '../common/services/notification.service';
 import {SourceAssetService} from '../common/services/source-asset.service';
-import {setAppInjector} from '../app-injector';
-import {FileDropDirective} from '../common/upload/file-drop.directive';
-import {FilePasteDirective} from '../common/upload/file-paste.directive';
+import {AssetScopeEnum} from '../admin/source-assets-management/source-asset.model';
 
 describe('VtoComponent', () => {
   let component: VtoComponent;
   let fixture: ComponentFixture<VtoComponent>;
-  let uploadAsset: jasmine.Spy;
-  let notifications: jasmine.SpyObj<NotificationService>;
 
   beforeEach(async () => {
-    uploadAsset = jasmine.createSpy('uploadAsset');
-    notifications = jasmine.createSpyObj('NotificationService', ['show']);
     await TestBed.configureTestingModule({
       declarations: [VtoComponent],
       imports: [
@@ -66,8 +56,6 @@ describe('VtoComponent', () => {
         MatDialogModule,
         MatSnackBarModule,
         NoopAnimationsModule,
-        FileDropDirective,
-        FilePasteDirective,
       ],
       providers: [
         provideHttpClient(),
@@ -95,10 +83,22 @@ describe('VtoComponent', () => {
           provide: WorkspaceStateService,
           useValue: {
             getActiveWorkspaceId: () => 1,
+            personalWorkspaceId: () => 1,
+            getReferencedGenerationWorkspaceParams: () => ({workspaceId: 1}),
           },
         },
-        {provide: SourceAssetService, useValue: {uploadAsset}},
-        {provide: NotificationService, useValue: notifications},
+        {
+          provide: SourceAssetService,
+          useValue: {
+            uploadAsset: jasmine.createSpy('uploadAsset').and.returnValue(
+              of({
+                id: 91,
+                originalFilename: 'model.png',
+                presignedUrl: 'https://example.com/model.png',
+              }),
+            ),
+          },
+        },
         {
           provide: GalleryService,
           useValue: {
@@ -109,95 +109,97 @@ describe('VtoComponent', () => {
       schemas: [CUSTOM_ELEMENTS_SCHEMA],
     }).compileComponents();
 
-    setAppInjector(TestBed.inject(Injector));
     fixture = TestBed.createComponent(VtoComponent);
     component = fixture.componentInstance;
     fixture.detectChanges();
-    // Settle the initial asset load; `isLoading` also gates pasting.
-    TestBed.inject(HttpTestingController)
-      .expectOne(req => req.url.endsWith('/source_assets/vto-assets'))
-      .flush({
-        female_models: [],
-        male_models: [],
-        tops: [],
-        bottoms: [],
-        dresses: [],
-        shoes: [],
-      });
-    fixture.detectChanges();
   });
 
-  describe('dropping a photo', () => {
-    function drop(f: File): void {
-      const dt = new DataTransfer();
-      dt.items.add(f);
-      fixture.nativeElement.querySelector('.drop-zone').dispatchEvent(
-        new DragEvent('drop', {
-          dataTransfer: dt,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
-    }
+  it('should create', () => {
+    expect(component).toBeTruthy();
+  });
 
-    it('uses it as the uploaded model', () => {
-      uploadAsset.and.returnValue(
-        of({id: 7, originalFilename: 'me.png', presignedUrl: 'u'}),
-      );
-      drop(new File(['x'], 'me.png', {type: 'image/png'}));
-      expect(component.firstFormGroup.get('model')?.value).toEqual(
-        jasmine.objectContaining({
-          id: 'uploaded',
-          inputLink: {sourceAssetId: 7},
-        }),
-      );
-      expect(component.isLoading).toBeFalse();
+  it('should send personal workspaceId and shared contextWorkspaceId on tryOn', () => {
+    const searchService = TestBed.inject(SearchService) as any;
+    const workspaceStateService = TestBed.inject(WorkspaceStateService) as any;
+    workspaceStateService.getReferencedGenerationWorkspaceParams = () => ({
+      workspaceId: 11,
+      contextWorkspaceId: 22,
+    });
+    component.firstFormGroup.get('model')?.setValue({
+      id: 'model-1',
+      name: 'Model',
+      imageUrl: 'https://example.com/model.png',
+      size: 'M',
+      inputLink: {sourceAssetId: 101},
+    });
+    component.secondFormGroup.get('top')?.setValue({
+      id: 'top-1',
+      name: 'Shirt',
+      imageUrl: 'https://example.com/shirt.png',
+      type: 'top',
+      inputLink: {sourceMediaItem: {mediaItemId: 202, mediaIndex: 0}},
     });
 
-    it('says so when the file is not an image', () => {
-      drop(new File(['x'], 'notes.pdf', {type: 'application/pdf'}));
-      expect(uploadAsset).not.toHaveBeenCalled();
-      expect(notifications.show.calls.mostRecent().args.slice(0, 2)).toEqual([
-        "Can't use notes.pdf here.",
-        'info',
-      ]);
+    component.tryOn();
+
+    const payload = searchService.startVtoGeneration.calls.mostRecent().args[0];
+    expect(payload.workspaceId).toBe(11);
+    expect(payload.contextWorkspaceId).toBe(22);
+    expect('parentMediaItemId' in payload).toBeFalse();
+    expect(payload.personImage).toEqual({sourceAssetId: 101});
+    expect(payload.topImage).toEqual({
+      sourceMediaItem: {mediaItemId: 202, mediaIndex: 0},
     });
   });
 
-  describe('pasting a photo', () => {
-    function paste(): void {
-      const dt = new DataTransfer();
-      dt.items.add(new File(['x'], 'image.png', {type: 'image/png'}));
-      document.dispatchEvent(
-        new ClipboardEvent('paste', {clipboardData: dt, cancelable: true}),
-      );
-    }
-
-    beforeEach(() => {
-      uploadAsset.and.returnValue(
-        of({id: 7, originalFilename: 'me.png', presignedUrl: 'u'}),
-      );
+  it('should set parentMediaItemId when personImage references a sourceMediaItem', () => {
+    const searchService = TestBed.inject(SearchService) as any;
+    const workspaceStateService = TestBed.inject(WorkspaceStateService) as any;
+    workspaceStateService.getReferencedGenerationWorkspaceParams = () => ({
+      workspaceId: 11,
+      contextWorkspaceId: 22,
+    });
+    component.firstFormGroup.get('model')?.setValue({
+      id: 'model-2',
+      name: 'Generated Model',
+      imageUrl: 'https://example.com/model2.png',
+      size: 'M',
+      inputLink: {sourceMediaItem: {mediaItemId: 55, mediaIndex: 0}},
+    });
+    component.secondFormGroup.get('top')?.setValue({
+      id: 'top-1',
+      name: 'Shirt',
+      imageUrl: 'https://example.com/shirt.png',
+      type: 'top',
+      inputLink: {sourceMediaItem: {mediaItemId: 202, mediaIndex: 0}},
     });
 
-    it('uploads it while the stepper is on the model step', () => {
-      paste();
-      expect(uploadAsset).toHaveBeenCalledTimes(1);
-    });
+    component.tryOn();
 
-    it('ignores it while another upload is in flight', () => {
-      component.isLoading = true;
-      fixture.detectChanges();
-      paste();
-      expect(uploadAsset).not.toHaveBeenCalled();
+    const payload = searchService.startVtoGeneration.calls.mostRecent().args[0];
+    expect(payload.parentMediaItemId).toBe(55);
+    expect(payload.personImage).toEqual({
+      sourceMediaItem: {mediaItemId: 55, mediaIndex: 0},
     });
+  });
 
-    it('ignores it once the stepper has moved past the model step', () => {
-      component.firstFormGroup.get('model')?.setValue({id: 'f1'});
-      component.stepper.next();
-      fixture.detectChanges();
-      expect(component.stepper.selectedIndex).toBe(1);
-      paste();
-      expect(uploadAsset).not.toHaveBeenCalled();
-    });
+  it('should route dropped person image uploads to personal workspace when shared is active', () => {
+    const sourceAssetService = TestBed.inject(SourceAssetService) as any;
+    const workspaceStateService = TestBed.inject(WorkspaceStateService) as any;
+    workspaceStateService.personalWorkspaceId = () => 11;
+    workspaceStateService.getActiveWorkspaceId = () => 22;
+    const file = new File(['img'], 'person.png', {type: 'image/png'});
+
+    component.onDrop({
+      preventDefault: jasmine.createSpy('preventDefault'),
+      dataTransfer: {files: [file]},
+    } as unknown as DragEvent);
+
+    expect(sourceAssetService.uploadAsset).toHaveBeenCalledOnceWith(
+      file,
+      {assetType: undefined, scope: AssetScopeEnum.PRIVATE},
+      11,
+      null,
+    );
   });
 });

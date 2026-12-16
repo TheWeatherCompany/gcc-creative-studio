@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 
-import {Component} from '@angular/core';
+import {Component, OnInit, computed} from '@angular/core';
+import {AdminVersionService} from '../admin-version.service';
 
 @Component({
   selector: 'app-admin-layout',
@@ -22,4 +23,36 @@ import {Component} from '@angular/core';
   styleUrl: './admin-layout.component.scss',
   standalone: false,
 })
-export class AdminLayoutComponent {}
+export class AdminLayoutComponent implements OnInit {
+  readonly showVersionFooter: AdminVersionService['isAdmin'];
+
+  readonly lastCheckedLabel = computed(() => {
+    const checkedAt = this.versionService.versionInfo()?.checkedAt;
+    if (!checkedAt) {
+      return 'Last checked: Not checked yet';
+    }
+    const parsed = Date.parse(checkedAt);
+    if (Number.isNaN(parsed)) {
+      return 'Last checked: Unknown';
+    }
+    const formatted = new Date(parsed).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    return `Last checked: ${formatted}`;
+  });
+
+  constructor(public readonly versionService: AdminVersionService) {
+    this.showVersionFooter = this.versionService.isAdmin;
+  }
+
+  ngOnInit(): void {
+    if (this.versionService.isBrowserAdmin()) {
+      this.versionService.ensureLoaded();
+    }
+  }
+
+  onCheckNow(): void {
+    this.versionService.refresh();
+  }
+}

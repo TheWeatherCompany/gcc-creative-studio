@@ -46,7 +46,9 @@
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 24px 32px;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 20px 32px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.1);
   background: rgba(255, 255, 255, 0.05);
 
@@ -57,15 +59,71 @@
     letter-spacing: 0.25px;
   }
 
-  .title-group {
+  .selector-header-actions {
     display: flex;
-    flex-direction: column;
-    gap: 2px;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
   }
+}
 
-  .paste-hint {
+.upload-target-group,
+.workspace-source-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.workspace-source-bar {
+  margin-bottom: 12px;
+}
+
+.workspace-control-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.65);
+  white-space: nowrap;
+}
+
+.segmented-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  gap: 2px;
+
+  .segment-btn {
+    display: inline-flex;
+    align-items: center;
+    min-height: 40px;
+    gap: 6px;
+    padding: 8px 12px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.72);
     font-size: 12px;
-    color: rgba(255, 255, 255, 0.5);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+
+    mat-icon {
+      font-size: 15px;
+      width: 15px;
+      height: 15px;
+    }
+
+    &:hover {
+      color: #fff;
+      background: rgba(255, 255, 255, 0.08);
+    }
+
+    &.active {
+      background: hsla(217, 89%, 61%, 0.28);
+      color: #fff;
+    }
   }
 }
 
@@ -76,10 +134,7 @@
   position: relative;
   padding: 24px 32px;
 
-  &.file-drop-active {
-    // The overlay is the highlight here, so skip the global outline.
-    outline: none;
-
+  &.dragging {
     .drop-overlay {
       display: flex;
     }
@@ -152,6 +207,42 @@
     color: rgba(255, 255, 255, 0.7);
     font-size: 14px;
     font-weight: 500;
+  }
+}
+
+.folder-footer {
+  .folder-location {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    padding: 6px 14px;
+    border-radius: 999px;
+    background: hsla(217, 89%, 61%, 0.12);
+    border: 1px solid hsla(217, 89%, 61%, 0.3);
+    color: rgba(255, 255, 255, 0.85);
+    font-size: 14px;
+    font-weight: 500;
+    transition: background 0.2s ease, border-color 0.2s ease;
+
+    &:hover {
+      background: hsla(217, 89%, 61%, 0.2);
+      border-color: hsla(217, 89%, 61%, 0.5);
+    }
+  }
+
+  .folder-location-icon {
+    flex-shrink: 0;
+    font-size: 18px;
+    width: 18px;
+    height: 18px;
+    color: hsl(217, 89%, 72%);
+  }
+
+  .folder-location-path {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 }
 

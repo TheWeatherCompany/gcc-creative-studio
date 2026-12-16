@@ -37,12 +37,20 @@ export class FolderCardComponent {
   @Input() folder!: Folder;
   @Input() isSelectorMode = false;
   @Input() isSelected = false;
+  /**
+   * Whether the current user may rename, move or delete this folder.
+   * Mirrors the backend policy (admin / private-workspace owner / creator);
+   * the backend remains the source of truth and answers 403 otherwise.
+   */
+  @Input() canManage = true;
+  @Input() canPromote = false;
 
   @Output() folderClicked = new EventEmitter<Folder>();
   @Output() editRequested = new EventEmitter<Folder>();
   @Output() deleteRequested = new EventEmitter<Folder>();
   @Output() moveRequested = new EventEmitter<Folder>();
   @Output() copyRequested = new EventEmitter<Folder>();
+  @Output() promoteRequested = new EventEmitter<Folder>();
   @Output() itemDropped = new EventEmitter<{
     folder: Folder;
     payload: GalleryDragPayload;
@@ -69,7 +77,7 @@ export class FolderCardComponent {
   }
 
   onDragStart(event: DragEvent): void {
-    if (this.isSelectorMode) {
+    if (this.isSelectorMode || !this.canManage) {
       event.preventDefault();
       return;
     }
@@ -189,6 +197,12 @@ export class FolderCardComponent {
     event.stopPropagation();
     this.menuTrigger.closeMenu();
     this.copyRequested.emit(this.folder);
+  }
+
+  onPromote(event: MouseEvent): void {
+    event.stopPropagation();
+    this.menuTrigger.closeMenu();
+    this.promoteRequested.emit(this.folder);
   }
 
   onMove(event: MouseEvent): void {

@@ -15,7 +15,11 @@
  */
 
 import {TestBed} from '@angular/core/testing';
-import {AudioStateService, AudioState} from './audio-state.service';
+import {
+  AudioStateService,
+  AudioState,
+  DEFAULT_LYRIA_MODEL,
+} from './audio-state.service';
 
 describe('AudioStateService', () => {
   let service: AudioStateService;
@@ -65,6 +69,33 @@ describe('AudioStateService', () => {
     expect(state.sampleCount).toBe(2);
   });
 
+  it('should default lyriaModel to Lyria 3 Clip', () => {
+    expect(service.getState().lyriaModel).toBe(DEFAULT_LYRIA_MODEL);
+    expect(DEFAULT_LYRIA_MODEL).toBe('lyria-3-clip-preview');
+  });
+
+  it('should keep a valid persisted lyriaModel', () => {
+    localStorage.setItem(
+      'audio_generation_state',
+      JSON.stringify({lyriaModel: 'lyria-3-pro-preview'}),
+    );
+    expect(service.getState().lyriaModel).toBe('lyria-3-pro-preview');
+  });
+
+  it('should fall back to the default lyriaModel for unknown or non-Lyria IDs', () => {
+    localStorage.setItem(
+      'audio_generation_state',
+      JSON.stringify({lyriaModel: 'chirp_3'}),
+    );
+    expect(service.getState().lyriaModel).toBe(DEFAULT_LYRIA_MODEL);
+
+    localStorage.setItem(
+      'audio_generation_state',
+      JSON.stringify({lyriaModel: 'lyria-99-does-not-exist'}),
+    );
+    expect(service.getState().lyriaModel).toBe(DEFAULT_LYRIA_MODEL);
+  });
+
   it('should update state and save to localStorage when updateState is called', () => {
     service.updateState({prompt: 'synthwave', sampleCount: 3});
 
@@ -87,5 +118,62 @@ describe('AudioStateService', () => {
 
     service.clearState();
     expect(localStorage.getItem('audio_generation_state')).toBeNull();
+  });
+
+  it('should normalize legacy concrete model IDs in localStorage to UI model families', () => {
+    localStorage.setItem(
+      'audio_generation_state',
+      JSON.stringify({model: 'lyria-002', prompt: 'legacy instrumental'}),
+    );
+    const lyriaState = service.getState();
+    expect(lyriaState.model).toBe('lyria');
+    expect(lyriaState.lyriaModel).toBe('lyria-002');
+
+    localStorage.setItem(
+      'audio_generation_state',
+      JSON.stringify({model: 'chirp_3', prompt: 'legacy chirp'}),
+    );
+    const chirpState = service.getState();
+    expect(chirpState.model).toBe('chirp');
+    expect(chirpState.ttsModel).toBe('chirp_3');
+
+    localStorage.setItem(
+      'audio_generation_state',
+      JSON.stringify({
+        model: 'gemini-3.1-flash-tts-preview',
+        prompt: 'legacy gemini tts',
+      }),
+    );
+    const geminiTtsState = service.getState();
+    expect(geminiTtsState.model).toBe('gemini-tts');
+    expect(geminiTtsState.ttsModel).toBe('gemini-3.1-flash-tts-preview');
+
+    localStorage.setItem(
+      'audio_generation_state',
+      JSON.stringify({model: 'unknown-legacy-id'}),
+    );
+    expect(service.getState().model).toBe('lyria');
+  });
+
+  it('should reset legacy custom-* voice IDs to default Puck voice', () => {
+    localStorage.setItem(
+      'audio_generation_state',
+      JSON.stringify({
+        model: 'gemini-tts',
+        selectedVoice: 'custom-1796336500000',
+      }),
+    );
+
+    const state = service.getState();
+    expect(state.selectedVoice).toBe('Puck');
+    const persisted = JSON.parse(
+      localStorage.getItem('audio_generation_state') || '{}',
+    );
+    expect(persisted.selectedVoice).toBe('Puck');
+
+    service.updateState({
+      selectedVoice: 'custom-999' as unknown as AudioState['selectedVoice'],
+    });
+    expect(service.getState().selectedVoice).toBe('Puck');
   });
 });

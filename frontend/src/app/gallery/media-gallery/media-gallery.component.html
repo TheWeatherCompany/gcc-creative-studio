@@ -120,24 +120,49 @@
               <span>Filters</span>
             </studio-button>
 
-            <!-- New Folder Button -->
-            <studio-button
-              *ngIf="!isSelectorMode"
-              variant="primary"
-              size="small"
-              [disabled]="breadcrumbs.length >= folderMaxDepth"
-              (click)="openCreateFolderDialog()"
-              [title]="breadcrumbs.length >= folderMaxDepth ? 'Maximum folder depth of ' + folderMaxDepth + ' reached' : 'Create a new folder'"
-            >
-              <mat-icon class="mr-1">create_new_folder</mat-icon>
-              <span>New Folder</span>
-            </studio-button>
+            <!-- Upload Media Button & Hidden Input -->
+            <ng-container *ngIf="canEditActiveWorkspace">
+              <input
+                #fileInput
+                type="file"
+                multiple
+                [accept]="acceptedMediaUploadFormats"
+                class="hidden"
+                (change)="onFilesSelected($event)"
+              />
+              <studio-button
+                variant="primary"
+                size="small"
+                [disabled]="uploadService.inProgressCount() > 0"
+                [matMenuTriggerFor]="uploadMenu"
+                title="Upload media files"
+              >
+                <mat-icon class="mr-1">add</mat-icon>
+                <span>Add to Gallery</span>
+              </studio-button>
+              <mat-menu #uploadMenu="matMenu">
+                <button mat-menu-item class="add-to-gallery-option" (click)="fileInput.click()">
+                  <mat-icon>laptop</mat-icon>
+                  <span>From this device</span>
+                </button>
+                <button mat-menu-item class="add-to-gallery-option" (click)="openGoogleDrivePicker()">
+                  <mat-icon svgIcon="drive-icon"></mat-icon>
+                  <span>From Google Drive</span>
+                </button>
+              </mat-menu>
 
-            <!-- Fork: switch to the opt-in generations feed (one row per submission) -->
-            <gallery-view-toggle
-              *ngIf="!isSelectorMode && !isSelectionMode"
-              active="grid"
-            ></gallery-view-toggle>
+              <!-- New Folder Button -->
+              <studio-button
+                variant="primary"
+                size="small"
+                [disabled]="breadcrumbs.length >= folderMaxDepth"
+                (click)="openCreateFolderDialog()"
+                [title]="newFolderTooltip"
+              >
+                <mat-icon class="mr-1">create_new_folder</mat-icon>
+                <span>New Folder</span>
+              </studio-button>
+            </ng-container>
           </div>
 
           <!-- Select All Button -->
@@ -180,23 +205,20 @@
             <!-- Tags Filter -->
             <div class="flex items-center gap-2 w-56">
               <studio-dropdown class="flex-1" size="small" [options]="displayedTagOptions" [(value)]="tagsFilter" [multiple]="true"
-                [searchable]="true" [deletable]="true" [hasMore]="hasMoreTags()" [showCheckbox]="true" [checkboxChecked]="onlyMyTags"
+                [searchable]="true" [deletable]="canEditActiveWorkspace" [hasMore]="hasMoreTags()" [showCheckbox]="true" [checkboxChecked]="onlyMyTags"
                 [checkboxLabel]="'My tags'" (checkboxChange)="toggleOnlyMyTags($event)" (valueChange)="onTagChange($event)"
                 (searchChange)="onTagSearch($event)" (optionDeleted)="onTagDelete($event)" (loadMore)="loadMoreTags()"
                 placeholder="Tags" menuTitle="Tags"></studio-dropdown>
-              <button mat-icon-button (click)="openTagsManagement()" title="Manage Tags" *ngIf="isAdmin" class="settings-btn">
+              <button mat-icon-button id="gallery-manage-tags-btn" (click)="openTagsManagement()" title="Manage Tags" *ngIf="canEditActiveWorkspace && !isSelectorMode" class="settings-btn">
                 <mat-icon>settings</mat-icon>
               </button>
             </div>
             </div>
             
             <!-- Checkbox Row -->
-            <div class="flex items-center gap-4 text-white text-sm">
+            <div class="flex items-center text-white text-sm">
               <mat-checkbox [checked]="onlyMyMedia" (change)="toggleOnlyMyMedia($event.checked)">
                 Select only my media
-              </mat-checkbox>
-              <mat-checkbox [checked]="favoritesOnly" (change)="toggleFavoritesOnly($event.checked)">
-                Favorites only
               </mat-checkbox>
           </div>
         </div>
@@ -208,7 +230,20 @@
         *ngIf="selectedItems.size > 0"
         class="flex justify-end items-center gap-4 px-4 py-2 mt-2 w-full animate-fade-in"
       >
-        <span class="text-white/60 text-sm mr-auto">{{ selectedItems.size }} {{ selectedItems.size === 1 ? 'item' : 'items' }} selected</span>
+        <span class="text-white/60 text-sm mr-auto">{{ selectedItems.size }} items selected</span>
+
+        <studio-button
+          *ngIf="isPersonalEffectiveWorkspace && !isSelectorMode"
+          id="gallery-bulk-promote-btn"
+          variant="primary"
+          size="small"
+          (click)="openBulkPromoteDialog()"
+          title="Promote selected"
+          [disabled]="selectedItems.size === 0 || isCopying || isMoving || isDownloading || isDeleting"
+        >
+          <mat-icon class="mr-1">publish</mat-icon>
+          <span>Promote selected</span>
+        </studio-button>
         
         <studio-button
           variant="primary"
@@ -226,7 +261,8 @@
           ></mat-progress-spinner>
         </studio-button>
         <studio-button
-          *ngIf="!isSelectorMode"
+          *ngIf="canEditActiveWorkspace"
+          id="gallery-bulk-move-btn"
           variant="primary"
           size="small"
           shape="circle"
@@ -242,6 +278,8 @@
           ></mat-progress-spinner>
         </studio-button>
         <studio-button
+          *ngIf="canEditActiveWorkspace"
+          id="gallery-bulk-tag-btn"
           variant="primary"
           size="small"
           shape="circle"
@@ -268,6 +306,8 @@
         </studio-button>
 
         <studio-button
+          *ngIf="canEditActiveWorkspace"
+          id="gallery-bulk-delete-btn"
           variant="primary"
           size="small"
           shape="circle"
@@ -332,10 +372,8 @@
       <p class="pt-5 text-white">Loading media...</p>
     </div>
 
-    <!-- Not gated on isLoading: every scroll page sets it, and hiding the
-         grid then would make it flicker and move the scroll sentinel. -->
-    @if (showFolderGrid) {
-      <div class="flex flex-col mt-4 mb-2 folder-grid">
+    @if (!isLoading && folders.length > 0) {
+      <div class="flex flex-col mt-4 mb-2">
         <div class="flex items-center justify-between mb-3 px-2">
           <h2 class="text-white !text-xl font-semibold">Folders ({{ folders.length }})</h2>
         </div>
@@ -344,11 +382,14 @@
             <app-folder-card
               [folder]="folder"
               [isSelectorMode]="isSelectorMode"
+              [canManage]="canManageFolder(folder)"
+              [canPromote]="isPersonalEffectiveWorkspace && !isSelectorMode"
               (folderClicked)="navigateToFolder($event)"
               (editRequested)="openEditFolderDialog($event)"
               (deleteRequested)="openDeleteFolderDialog($event)"
               (moveRequested)="openMoveFolderDialog($event)"
               (copyRequested)="openCopyFolderDialog($event)"
+              (promoteRequested)="openPromoteFolderDialog($event)"
               (itemDropped)="onItemDroppedOnFolder($event.folder, $event.payload)"
             ></app-folder-card>
           }
@@ -372,21 +413,17 @@
               [anyItemSelected]="selectedItems.size > 0"
               [selectedItems]="selectedItems"
               [filteredTags]="tagsFilter"
+              [firstIndexOnly]="firstIndexOnly"
               (mediaItemSelected)="mediaItemSelected.emit($event)"
               (mediaSelected)="mediaSelected.emit({mediaItem: $any($event), selectedIndex: 0})"
               (selectionToggled)="toggleSelection($event.item, $event.event, $event.selectedIndex)"
+              (promoted)="onCardPromoted()"
             ></app-gallery-card>
           </div>
         </div>
       </div>
     </div>
-        <!-- Infinite-scroll sentinel: observed by an IntersectionObserver that
-             calls loadMore() when it scrolls into view. -->
-        <div #scrollSentinel aria-hidden="true" class="h-px w-full"></div>
-
-        <!-- Load more button: kept as an always-available fallback (works when
-             IntersectionObserver is unavailable, e.g. SSR). Both paths call the
-             same guarded loadMore(). -->
+        <!-- Load more button -->
         <div
           *ngIf="!isLoading && !allImagesLoaded && images.length > 0"
           class="flex justify-center mt-8"
@@ -416,13 +453,60 @@
           <p>You've reached the end of the gallery</p>
         </div>
 
-        <!-- No media items found message -->
+        <!-- Shared workspace empty state -->
         <div
-          *ngIf="!isLoading && allImagesLoaded && images.length === 0 && !showFolderGrid"
-          class="text-center text-white py-10 empty-state"
+          *ngIf="
+            !isLoading &&
+            allImagesLoaded &&
+            images.length === 0 &&
+            folders.length === 0 &&
+            !isSelectorMode &&
+            !isPersonalEffectiveWorkspace &&
+            !hasActiveSearchFilter
+          "
+          id="shared-workspace-empty-state"
+          class="flex flex-col items-center justify-center text-center text-white py-12 px-4 gap-4"
         >
-          <p *ngIf="!filterByType && currentFolderId !== null">No media items found in this folder</p>
-          <p *ngIf="!filterByType && currentFolderId === null">No media items found</p>
+          <mat-icon class="!w-10 !h-10 !text-[40px] text-neutral-400">workspaces</mat-icon>
+          <h3 class="text-xl font-semibold !m-0">This shared workspace is empty</h3>
+          <p class="text-sm text-neutral-400 max-w-md !m-0">
+            Upload team assets directly or promote finished work from My Workspace.
+          </p>
+          <div class="flex flex-wrap items-center justify-center gap-3 mt-2">
+            <studio-button
+              *ngIf="canEditActiveWorkspace"
+              id="empty-upload-team-btn"
+              variant="primary"
+              size="medium"
+              (click)="triggerUploadPicker()"
+            >
+              <mat-icon class="mr-1">upload_file</mat-icon>
+              <span>Upload Team Assets</span>
+            </studio-button>
+            <studio-button
+              *ngIf="canEditActiveWorkspace && personalWorkspaceId !== null"
+              id="empty-promote-personal-btn"
+              variant="primary"
+              size="medium"
+              (click)="promoteFromPersonalWorkspace()"
+            >
+              <mat-icon class="mr-1">publish</mat-icon>
+              <span>Promote from My Workspace</span>
+            </studio-button>
+          </div>
+        </div>
+
+        <!-- Default empty state -->
+        <div
+          *ngIf="
+            !isLoading &&
+            allImagesLoaded &&
+            images.length === 0 &&
+            (isSelectorMode || isPersonalEffectiveWorkspace || hasActiveSearchFilter || folders.length > 0)
+          "
+          class="text-center text-white py-10"
+        >
+          <p *ngIf="!filterByType">No media items found</p>
           <p *ngIf="filterByType">
             No {{ filterByType.split('/')[0] }} media items found in the
             gallery.
