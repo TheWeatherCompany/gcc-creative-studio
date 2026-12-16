@@ -18,6 +18,7 @@ import {Component, OnDestroy, Inject, PLATFORM_ID} from '@angular/core';
 import {NavigationEnd, Router} from '@angular/router';
 import {UserService} from '../common/services/user.service';
 import {AuthService} from '../common/services/auth.service';
+import {FEATURE_FLAGS, FeatureFlags} from '../common/config/feature-flags';
 import {UserModel} from '../common/models/user.model';
 import {animate, style, transition, trigger} from '@angular/animations';
 import {BreakpointObserver, Breakpoints} from '@angular/cdk/layout';
@@ -69,6 +70,7 @@ export class HeaderComponent implements OnDestroy {
     public userService: UserService,
     public authService: AuthService,
     private breakpointObserver: BreakpointObserver,
+    @Inject(FEATURE_FLAGS) public features: FeatureFlags,
     @Inject(PLATFORM_ID) platformId: Object,
   ) {
     this.isBrowser = isPlatformBrowser(platformId);

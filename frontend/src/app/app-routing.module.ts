@@ -18,11 +18,14 @@ import {NgModule} from '@angular/core';
 import {RouterModule, Routes} from '@angular/router';
 import {AdminAuthGuard} from './admin/admin-auth.guard';
 import {AudioComponent} from './audio/audio.component';
+import {featureEnabled} from './common/config/feature-enabled.guard';
 import {AuthGuardService} from './common/services/auth.guard.service';
 import {FunTemplatesComponent} from './fun-templates/fun-templates.component';
 import {MediaDetailComponent} from './gallery/media-detail/media-detail.component';
 import {MediaGalleryComponent} from './gallery/media-gallery/media-gallery.component';
+import {GenerationsFeedComponent} from './gallery/generations-feed/generations-feed.component';
 import {HomeComponent} from './home/home.component';
+import {AuthCallbackComponent} from './login/auth-callback.component';
 import {LoginComponent} from './login/login.component';
 import {VideoComponent} from './video/video.component';
 import {VtoComponent} from './vto/vto.component';
@@ -34,6 +37,7 @@ import {UpscaleComponent} from './upscale/upscale.component';
 
 const routes: Routes = [
   {path: 'login', component: LoginComponent},
+  {path: 'login/callback', component: AuthCallbackComponent},
   {path: '', component: HomeComponent, canActivate: [AuthGuardService]},
   {
     path: 'fun-templates',
@@ -46,7 +50,7 @@ const routes: Routes = [
   {
     path: 'workbench',
     component: WorkbenchComponent,
-    canActivate: [AuthGuardService],
+    canActivate: [AuthGuardService, featureEnabled('agents')],
   },
   {
     path: 'projects',
@@ -63,6 +67,13 @@ const routes: Routes = [
   {
     path: 'folders/:folderId',
     component: MediaGalleryComponent,
+    canActivate: [AuthGuardService],
+  },
+  // The opt-in generations feed. It must stay above 'gallery/:id', which
+  // would otherwise take 'feed' for a media id.
+  {
+    path: 'gallery/feed',
+    component: GenerationsFeedComponent,
     canActivate: [AuthGuardService],
   },
   // When a user goes to '/gallery/some-unique-id', show the detail page.
@@ -90,7 +101,7 @@ const routes: Routes = [
   },
   {
     path: 'workflows',
-    canActivate: [AuthGuardService],
+    canActivate: [AuthGuardService, featureEnabled('workflows')],
     children: [
       {path: '', component: WorkflowListComponent, pathMatch: 'full'},
       {

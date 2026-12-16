@@ -32,7 +32,8 @@ describe('GoogleDriveService', () => {
   let mockPickerAction: string;
 
   beforeEach(() => {
-    environment.GOOGLE_CLIENT_ID = 'test-client-id';
+    (environment as {GOOGLE_CLIENT_ID?: string}).GOOGLE_CLIENT_ID =
+      'test-client-id';
     TestBed.configureTestingModule({
       imports: [
         HttpClientTestingModule,
