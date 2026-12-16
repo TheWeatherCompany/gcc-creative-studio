@@ -117,17 +117,31 @@ def _user(user_id, role=UserRoleEnum.USER):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "viewer, expected",
+    "viewer, expected, hidden",
     [
-        (_user(ALICE), {PUBLIC_WS, ALICE_PERSONAL, SHARED_WS}),
-        (_user(BOB), {PUBLIC_WS, BOB_PERSONAL, SHARED_WS}),
-        # No admin-sees-everything path: an admin lists the same way.
-        (_user(ADMIN, UserRoleEnum.ADMIN), {PUBLIC_WS}),
+        (
+            _user(ALICE),
+            {PUBLIC_WS, ALICE_PERSONAL, SHARED_WS},
+            {BOB_PERSONAL},
+        ),
+        (
+            _user(BOB),
+            {PUBLIC_WS, BOB_PERSONAL, SHARED_WS},
+            {ALICE_PERSONAL},
+        ),
+        # No admin-sees-everything path: an admin lists the same way. Upstream
+        # also creates the listing user's own personal workspace, so the admin
+        # gets a new row that is checked below rather than a fixed id.
+        (
+            _user(ADMIN, UserRoleEnum.ADMIN),
+            {PUBLIC_WS},
+            {ALICE_PERSONAL, BOB_PERSONAL},
+        ),
     ],
     ids=["owner sees own", "other user sees own", "admin"],
 )
 async def test_listing_returns_personal_rows_only_to_their_owner(
-    repo, viewer, expected
+    repo, viewer, expected, hidden
 ):
     """A personal workspace lists for its owner and for nobody else."""
     service = WorkspaceService(
@@ -136,9 +150,11 @@ async def test_listing_returns_personal_rows_only_to_their_owner(
 
     listed = await service.list_workspaces_for_user(viewer)
 
-    assert {w.id for w in listed} == expected
-    personal = [w for w in listed if w.id in (ALICE_PERSONAL, BOB_PERSONAL)]
-    assert all(w.scope == WorkspaceScopeEnum.PERSONAL for w in personal)
+    ids = {w.id for w in listed}
+    assert expected <= ids
+    assert not hidden & ids
+    personal = [w for w in listed if w.scope == WorkspaceScopeEnum.PERSONAL]
+    assert all(w.owner_id == viewer.id for w in personal)
 
 
 @pytest.mark.asyncio
@@ -147,7 +163,8 @@ async def test_listing_returns_personal_rows_only_to_their_owner(
     [
         (_user(ALICE), True),
         (_user(BOB), False),
-        (_user(ADMIN, UserRoleEnum.ADMIN), True),
+        # An admin is not a member of another user's personal workspace.
+        (_user(ADMIN, UserRoleEnum.ADMIN), False),
     ],
     ids=["owner", "other user", "admin"],
 )

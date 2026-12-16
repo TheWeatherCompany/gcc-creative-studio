@@ -607,8 +607,10 @@ def _sanitize_persisted_step(raw_step: Any) -> Any:
 class WorkflowRunStatusEnum(str, Enum):
     """Defines the states for a long-running generation Workflow *run*.
 
-    There is no ``FAILED`` run status: every unrecovered failure parks the
-    run in ``NEEDS_ATTENTION`` with its completed steps preserved.
+    Upstream parks every unrecovered failure in ``NEEDS_ATTENTION`` and has no
+    ``FAILED`` or ``SCHEDULED``. Rows written by this fork before the
+    upgrade still carry those two values, so they stay readable; nothing new
+    sets them.
     """
 
     QUEUED = "queued"
@@ -618,6 +620,9 @@ class WorkflowRunStatusEnum(str, Enum):
     NEEDS_ATTENTION = "needs_attention"
     COMPLETED = "completed"
     CANCELED = "canceled"
+    # Legacy values from rows written before the upstream upgrade.
+    FAILED = "failed"
+    SCHEDULED = "scheduled"
 
 
 class Workflow(Base):

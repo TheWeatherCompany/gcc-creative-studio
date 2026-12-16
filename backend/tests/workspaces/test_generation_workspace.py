@@ -22,6 +22,7 @@ from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.source_assets.schema.source_asset_model import AssetScopeEnum
+from src.config.config_service import config_service
 from src.users.user_model import UserModel, UserRoleEnum
 from src.workspaces.generation_workspace import (
     WorkerReferenceAuthorizer,
@@ -37,6 +38,12 @@ from src.workspaces.schema.workspace_model import (
     WorkspaceRoleEnum,
     WorkspaceScopeEnum,
 )
+
+
+@pytest.fixture(name="private_first")
+def fixture_private_first(monkeypatch):
+    """Turns on private-first routing, which is off by default in the fork."""
+    monkeypatch.setattr(config_service, "GENERATION_PRIVATE_FIRST", True)
 
 
 def _user(user_id: int = 7) -> UserModel:
@@ -91,6 +98,7 @@ async def test_ensure_folder_in_workspace_validates_membership():
         assert exc_missing.value.status_code == 422
 
 
+@pytest.mark.usefixtures("private_first")
 @pytest.mark.anyio
 async def test_resolve_generation_context_personal_and_shared_routing():
     db = AsyncMock(spec=AsyncSession)
@@ -145,6 +153,7 @@ async def test_resolve_generation_context_personal_and_shared_routing():
         agent_resolver.assert_awaited_once_with(db, 42, user)
 
 
+@pytest.mark.usefixtures("private_first")
 @pytest.mark.anyio
 async def test_resolve_generation_context_rejects_foreign_personal_folder():
     db = AsyncMock(spec=AsyncSession)
@@ -396,3 +405,40 @@ async def test_worker_reference_authorizer_caches_user_and_workspace_checks():
         await anon_authorizer.is_allowed(SimpleNamespace(workspace_id=50))
         is False
     )
+
+
+@pytest.mark.anyio
+async def test_shared_workspace_output_stays_shared_unless_private_first(
+    monkeypatch,
+):
+    """With GENERATION_PRIVATE_FIRST off (the default), a generation started in
+    a shared workspace lands there, in the folder asked for, and no personal
+    workspace is created for it."""
+    monkeypatch.setattr(config_service, "GENERATION_PRIVATE_FIRST", False)
+    db = AsyncMock(spec=AsyncSession)
+    user = _user(7)
+    shared_ws = _workspace(10, WorkspaceScopeEnum.PRIVATE, owner_id=99)
+
+    with (
+        patch(
+            "src.workspaces.generation_workspace.WorkspaceRepository"
+        ) as repo_cls,
+        patch("src.workspaces.generation_workspace.WorkspaceAuth") as auth_cls,
+        patch(
+            "src.workspaces.generation_workspace.resolve_output_folder_id",
+            new=AsyncMock(return_value=88),
+        ) as mock_resolve_folder,
+    ):
+        repo = repo_cls.return_value
+        repo.ensure_personal_workspace = AsyncMock()
+        auth_cls.return_value.authorize = AsyncMock(return_value=shared_ws)
+
+        ctx = await resolve_generation_context(
+            db, 10, user, requested_folder_id=88
+        )
+
+    assert ctx.output_workspace_id == 10
+    assert ctx.brand_workspace_id == 10
+    assert ctx.resolved_folder_id == 88
+    mock_resolve_folder.assert_awaited_once_with(db, 10, user, 88)
+    repo.ensure_personal_workspace.assert_not_awaited()

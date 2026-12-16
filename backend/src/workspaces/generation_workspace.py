@@ -24,6 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.common.schema.media_item_model import MediaItem
+from src.config.config_service import config_service
 from src.folders.output_folder import (
     OUTPUT_FOLDER_NOT_FOUND_DETAIL,
     resolve_output_folder_id,
@@ -108,13 +109,20 @@ async def resolve_generation_context(
     ) = None,
     resolve_folder: bool = True,
 ) -> GenerationContext:
-    """Routes AI outputs to the caller's personal workspace while preserving Brand Guidelines context."""
+    """Routes AI outputs to the caller's personal workspace while preserving Brand Guidelines context.
+
+    Private-first routing is off by default (GENERATION_PRIVATE_FIRST): an
+    output then lands in the workspace it was requested in, as before.
+    """
     brand_ws_id = context_workspace_id or requested_workspace_id
     ws_repo = WorkspaceRepository(db)
     ws_auth = WorkspaceAuth(ws_repo)
     workspace = await ws_auth.authorize(requested_workspace_id, user)
 
-    if workspace.scope == WorkspaceScopeEnum.PERSONAL:
+    if (
+        workspace.scope == WorkspaceScopeEnum.PERSONAL
+        or not config_service.GENERATION_PRIVATE_FIRST
+    ):
         output_ws_id, effective_folder_id = (
             requested_workspace_id,
             requested_folder_id,

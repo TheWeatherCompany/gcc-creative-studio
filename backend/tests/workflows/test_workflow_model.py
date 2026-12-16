@@ -955,7 +955,8 @@ def _run_row(**overrides) -> dict:
     return row
 
 
-def test_run_status_enum_has_no_failed_or_scheduled():
+def test_run_status_enum_has_upstream_members_and_legacy_rows():
+    """Upstream's members stay, with this fork's two older values readable."""
     assert {status.value for status in WorkflowRunStatusEnum} == {
         "queued",
         "running",
@@ -963,9 +964,23 @@ def test_run_status_enum_has_no_failed_or_scheduled():
         "needs_attention",
         "completed",
         "canceled",
+        "failed",
+        "scheduled",
     }
-    assert "FAILED" not in WorkflowRunStatusEnum.__members__
-    assert "SCHEDULED" not in WorkflowRunStatusEnum.__members__
+
+
+@pytest.mark.parametrize(
+    "stored, expected",
+    [
+        ("failed", WorkflowRunStatusEnum.FAILED),
+        ("scheduled", WorkflowRunStatusEnum.SCHEDULED),
+    ],
+)
+def test_run_row_written_before_the_upgrade_still_loads(stored, expected):
+    """A prod row with this fork's FAILED or SCHEDULED status reads back."""
+    run = WorkflowRunModel.model_validate(_run_row(status=stored))
+
+    assert run.status == expected
 
 
 def test_duplicate_run_model_is_no_longer_in_workflow_model():

@@ -44,6 +44,7 @@ from src.common.base_dto import (
     GenerationModelEnum,
     normalize_retired_text_model,
 )
+from src.common.log_utils import sanitize_for_log
 from src.common.retry import is_transient_or_quota
 from src.config.config_service import config_service
 from src.audios.dto.create_audio_dto import CreateAudioDto
@@ -214,8 +215,8 @@ class GeminiService:
         except Exception as e:
             logger.error(
                 "Failed to generate structured prompt for '%s': %s",
-                original_prompt,
-                e,
+                sanitize_for_log(original_prompt),
+                sanitize_for_log(e),
             )
             raise
 

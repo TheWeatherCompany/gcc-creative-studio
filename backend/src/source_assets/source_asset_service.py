@@ -20,6 +20,7 @@ import logging
 import mimetypes
 import os
 import shutil
+import tempfile
 import uuid
 
 from fastapi import Depends, HTTPException, UploadFile, status
@@ -492,14 +493,15 @@ class SourceAssetService:
         thumbnail_gcs_uri: str | None = None
         original_gcs_uri: str | None = None
 
-        temp_dir = f"temp/source_assets/{uuid.uuid4()}"
+        # Not under the working directory: /app is read-only in the image.
+        # The finally below removes it.
+        temp_dir = tempfile.mkdtemp(prefix="source_asset_")
         final_aspect_ratio: AspectRatioEnum
 
         try:
             local_path = None
             if is_video:
                 # --- Video Upload Logic ---
-                os.makedirs(temp_dir, exist_ok=True)
                 local_path, safe_video_name = _resolve_safe_temp_path(
                     temp_dir, filename, default="asset"
                 )
@@ -1181,14 +1183,15 @@ class SourceAssetService:
 
         final_gcs_uri: str | None = None
         thumbnail_gcs_uri: str | None = None
-        temp_dir = f"temp/source_assets/{uuid.uuid4()}"
+        # Not under the working directory: /app is read-only in the image.
+        # The finally below removes it.
+        temp_dir = tempfile.mkdtemp(prefix="source_asset_")
         final_aspect_ratio: AspectRatioEnum
 
         try:
             local_path = None
             if is_video:
                 # --- Video Upload Logic ---
-                os.makedirs(temp_dir, exist_ok=True)
                 local_path, filename = _resolve_safe_temp_path(
                     temp_dir, filename, default="asset"
                 )

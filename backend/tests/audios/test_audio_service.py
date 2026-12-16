@@ -36,6 +36,7 @@ from src.common.schema.media_item_model import (
     SourceMediaItemLink,
 )
 from src.source_assets.schema.source_asset_model import AssetScopeEnum
+from src.config.config_service import config_service
 from src.users.user_model import UserModel
 from src.audios.dto.create_audio_dto import CreateAudioDto, LYRIA_MAX_SEED
 from src.audios.audio_service import (
@@ -56,6 +57,12 @@ from src.audios.audio_service import (
     _simplify_lyria3_prompt,
 )
 from src.audios.audio_constants import LanguageEnum, VoiceEnum
+
+
+@pytest.fixture(name="private_first")
+def fixture_private_first(monkeypatch):
+    """Turns on private-first routing, which is off by default in the fork."""
+    monkeypatch.setattr(config_service, "GENERATION_PRIVATE_FIRST", True)
 
 
 @pytest.fixture(name="mock_media_repo")
@@ -273,6 +280,7 @@ class TestAudioServiceMethods:
         assert saved_tts_model.voice_name == VoiceEnum.PUCK
         assert saved_tts_model.language_code == LanguageEnum.EN_US
 
+    @pytest.mark.usefixtures("private_first")
     @pytest.mark.anyio
     async def test_start_audio_generation_job_routes_shared_ws_to_personal(
         self,
