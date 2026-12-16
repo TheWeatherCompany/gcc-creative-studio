@@ -109,7 +109,7 @@ export class GalleryService implements OnDestroy {
         tap(() => this.resetCache()),
         debounceTime(50),
         switchMap(([workspaceId, filters]) => {
-          if (!filters || !workspaceId) {
+          if (!filters) {
             return of(null);
           }
           if (!workspaceId) {

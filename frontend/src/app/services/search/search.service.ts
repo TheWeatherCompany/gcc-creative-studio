@@ -28,6 +28,7 @@ import {
   Subscription,
   switchMap,
   tap,
+  throwError,
   timer,
 } from 'rxjs';
 import {environment} from '../../../environments/environment';
@@ -50,10 +51,6 @@ import {
 } from '../../utils/handleMessageSnackbar';
 import {GenerationJobTracker} from './generation-job-tracker';
 
-export interface RewritePromptRequest {
-  targetType: 'image' | 'video';
-  userPrompt: string;
-}
 export interface ConcatenationInput {
   id: number;
   type: 'media_item' | 'source_asset';
@@ -333,7 +330,7 @@ export class SearchService {
   }
 
   /** Clears all active image jobs and stops every poll. */
-  clearActiveImageJobs(): void {
+  clearActiveImageJob(): void {
     this.batches.clear();
     this.imageJobs.clear();
   }
@@ -512,7 +509,23 @@ export class SearchService {
   private fetchImageJob(mediaId: number): Observable<MediaItem> {
     const batch = this.batches.get(mediaId);
     if (!batch) {
-      return this.getImagenMediaItem(mediaId);
+      return this.getImagenMediaItem(mediaId).pipe(
+        catchError(err => {
+          // A transient failure is retried by the tracker's next tick; one
+          // the server will repeat (a 403, a 404) ends the job now.
+          if (this.isRetryablePollError(err)) {
+            return throwError(() => err);
+          }
+          const message = this.extractPollingErrorMessage(err);
+          return of({
+            ...(this.imageJobs.peek(mediaId) ?? {id: mediaId, gcsUris: []}),
+            id: mediaId,
+            status: JobStatus.FAILED,
+            errorMessage: message,
+            error_message: message,
+          } as MediaItem);
+        }),
+      );
     }
     const childIds = [...batch.latestById.keys()];
     return forkJoin(
@@ -640,7 +653,7 @@ export class SearchService {
   }
 
   /** Clears all active video jobs and stops every poll. */
-  clearActiveVideoJobs() {
+  clearActiveVideoJob() {
     this.videoJobs.clear();
   }
 
@@ -652,13 +665,6 @@ export class SearchService {
   getVeoMediaItem(mediaId: number): Observable<MediaItem> {
     const getURL = `${environment.backendURL}/gallery/item/${mediaId}`;
     return this.http.get<MediaItem>(getURL);
-  }
-
-  rewritePrompt(payload: RewritePromptRequest): Observable<{prompt: string}> {
-    return this.http.post<{prompt: string}>(
-      `${environment.backendURL}/gemini/rewrite-prompt`,
-      payload,
-    );
   }
 
   getRandomPrompt(payload: {

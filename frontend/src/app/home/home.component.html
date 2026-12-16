@@ -127,78 +127,86 @@
             </div>
           </div>
         </div>
-      <ng-container
-        *ngIf="
-          (imagenDocuments?.presignedUrls?.length || 0) === 0 &&
-            jobs.length === 0;
-          else imageGallery
-        "
-      >
-        <div class="video-container">
-          <!-- Text for Tablet and beyond -->
-          <div
-            class="hidden md:flex justify-center items-center w-full h-full absolute"
-          >
-            <mat-icon
-              svgIcon="white-gemini-spark-icon"
-              class="!w-12 !h-12 mr-2 md:mr-[1rem] !z-[50]"
-            ></mat-icon>
-            <h1
-              class="text-center justify-center text-white text-2xl font-bold !m-0 !z-[50]"
-            >
-              Welcome to Creative Studio
-            </h1>
-          </div>
-          <div
-            class="gradient-bg hidden md:block !relative !w-full !h-full !z-[10]"
-          >
-            <svg xmlns="http://www.w3.org/2000/svg">
-              <defs>
-                <filter id="goo">
-                  <feGaussianBlur
-                    in="SourceGraphic"
-                    stdDeviation="10"
-                    result="blur"
-                  />
-                  <feColorMatrix
-                    in="blur"
-                    mode="matrix"
-                    values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 18 -8"
-                    result="goo"
-                  />
-                  <feBlend in="SourceGraphic" in2="goo" />
-                </filter>
-              </defs>
-            </svg>
-            <div class="gradients-container absolute top-0 left-0">
-              <div class="g1"></div>
-              <div class="g2"></div>
-              <div class="g3"></div>
-              <div class="g4"></div>
-              <div class="g5"></div>
-              <div #interactiveBubble class="interactive"></div>
-            </div>
-          </div>
-
-          <!-- Text for mobile -->
-          <div class="flex justify-center items-center w-full h-full md:hidden">
-            <!-- As this svg uses a gradient, it needs to have a different fill id, therefore we have one for mobile and other for larger devices -->
-            <mat-icon
-              svgIcon="mobile-white-gemini-spark-icon"
-              class="!w-6 !h-6 mr-2 md:mr-[1rem]"
-            ></mat-icon>
+        <ng-container
+          *ngIf="
+            (imagenDocuments?.presignedUrls?.length || 0) === 0 &&
+              jobs.length === 0;
+            else imageGallery
+          "
+        >
+          <div class="video-container">
+            <!-- Text for Tablet and beyond -->
             <div
-              class="text-center justify-center text-white title-font font-bold"
+              class="hidden md:flex justify-center items-center w-full h-full absolute"
             >
-              Welcome to Creative Studio
+              <mat-icon
+                svgIcon="white-gemini-spark-icon"
+                class="!w-12 !h-12 mr-2 md:mr-[1rem] !z-[50]"
+              ></mat-icon>
+              <h1
+                class="text-center justify-center text-white text-2xl font-bold !m-0 !z-[50]"
+              >
+                Welcome to Creative Studio
+              </h1>
+            </div>
+            <div
+              class="gradient-bg hidden md:block !relative !w-full !h-full !z-[10]"
+            >
+              <svg xmlns="http://www.w3.org/2000/svg">
+                <defs>
+                  <filter id="goo">
+                    <feGaussianBlur
+                      in="SourceGraphic"
+                      stdDeviation="10"
+                      result="blur"
+                    />
+                    <feColorMatrix
+                      in="blur"
+                      mode="matrix"
+                      values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 18 -8"
+                      result="goo"
+                    />
+                    <feBlend in="SourceGraphic" in2="goo" />
+                  </filter>
+                </defs>
+              </svg>
+              <div class="gradients-container absolute top-0 left-0">
+                <div class="g1"></div>
+                <div class="g2"></div>
+                <div class="g3"></div>
+                <div class="g4"></div>
+                <div class="g5"></div>
+                <div #interactiveBubble class="interactive"></div>
+              </div>
+            </div>
+
+            <!-- Text for mobile -->
+            <div
+              class="flex justify-center items-center w-full h-full md:hidden"
+            >
+              <!-- As this svg uses a gradient, it needs to have a different fill id, therefore we have one for mobile and other for larger devices -->
+              <mat-icon
+                svgIcon="mobile-white-gemini-spark-icon"
+                class="!w-6 !h-6 mr-2 md:mr-[1rem]"
+              ></mat-icon>
+              <div
+                class="text-center justify-center text-white title-font font-bold"
+              >
+                Welcome to Creative Studio
+              </div>
             </div>
           </div>
-        </div>
-      </ng-container>
+        </ng-container>
       </ng-container>
       <!-- Image Gallery -->
       <ng-template #imageGallery>
         <div class="grid grid-cols-1 gap-4">
+          <div *ngIf="imagenDocuments">
+            <button mat-stroked-button (click)="backToResults()">
+              <mat-icon>arrow_back</mat-icon>
+              <span class="ml-1">Back to results</span>
+            </button>
+          </div>
           <app-media-lightbox
             *ngIf="imagenDocuments"
             [mediaItem]="imagenDocuments"
@@ -575,12 +583,23 @@
     <!-- Prompt Generator -->
     <div class="grid grid-cols-1 lg:grid-cols-4 gap-4 my-5">
       <!-- Prompt Section -->
-      <div class="lg:col-span-4 flex flex-col justify-start items-center gap-4 w-full">
-        <app-flow-prompt-box class="w-full max-w-2xl block" [prompt]="searchRequest.prompt"
-          [aspectRatio]="selectedAspectRatio" [outputs]="searchRequest.numberOfMedia || 1" [temperature]="searchRequest.temperature ?? null" [mode]="currentMode"
-          [modes]="modes" [aspectRatioOptions]="visibleAspectRatioOptions" [generationModels]="generationModels"
-          [isLoading]="isSubmittingImage" [selectedGenerationModel]="selectedGenerationModel"
-          [referenceImages]="referenceImages" [resolution]="searchRequest.resolution"
+      <div
+        class="lg:col-span-4 flex flex-col justify-start items-center gap-4 w-full"
+      >
+        <app-flow-prompt-box
+          class="w-full max-w-2xl block"
+          [prompt]="searchRequest.prompt"
+          [aspectRatio]="selectedAspectRatio"
+          [outputs]="searchRequest.numberOfMedia || 1"
+          [temperature]="searchRequest.temperature ?? null"
+          [mode]="currentMode"
+          [modes]="modes"
+          [aspectRatioOptions]="visibleAspectRatioOptions"
+          [generationModels]="generationModels"
+          [isLoading]="isSubmittingImage"
+          [selectedGenerationModel]="selectedGenerationModel"
+          [referenceImages]="referenceImages"
+          [resolution]="searchRequest.resolution"
           [referenceVideo]="referenceVideo"
           [externalUrl]="isNanoBanana3Selected ? null : externalUrl"
           [showColorPicker]="true"
@@ -591,13 +610,20 @@
           (openVideoSelectorForReference)="openVideoSelectorForReference()"
           (openVideoUrlInputForReference)="openVideoUrlInputForReference()"
           (clearExternalUrl)="clearExternalUrl()"
-          (promptChanged)="onPromptChanged($event)" (aspectRatioChanged)="onAspectRatioChanged($event)"
-          (resolutionChanged)="onResolutionChanged($event)" (outputsChanged)="onOutputsChanged($event)"
+          (promptChanged)="onPromptChanged($event)"
+          (aspectRatioChanged)="onAspectRatioChanged($event)"
+          (resolutionChanged)="onResolutionChanged($event)"
+          (outputsChanged)="onOutputsChanged($event)"
           (generateClicked)="onGenerateClicked()"
-          (modelSelected)="onModelSelected($event)" (openImageSelectorForReference)="onOpenImageSelectorForReference()"
-          (onReferenceImageDrop)="onReferenceImageDrop($event)" (referenceFilesAdded)="onReferenceFilesAdded($event)" (temperatureChanged)="onTemperatureChanged($event)" (clearReferenceImage)="onClearReferenceImage($event)"
+          (modelSelected)="onModelSelected($event)"
+          (openImageSelectorForReference)="onOpenImageSelectorForReference()"
+          (onReferenceImageDrop)="onReferenceImageDrop($event)"
+          (referenceFilesAdded)="onReferenceFilesAdded($event)"
+          (temperatureChanged)="onTemperatureChanged($event)"
+          (clearReferenceImage)="onClearReferenceImage($event)"
           (editReferenceImage)="onEditPromptReferenceImage($event)"
-          (modeChanged)="onModeChanged($event)"></app-flow-prompt-box>
+          (modeChanged)="onModeChanged($event)"
+        ></app-flow-prompt-box>
       </div>
     </div>
   </div>

@@ -408,12 +408,7 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
     this.searchRequest.aspectRatio = state.aspectRatio;
     this.searchRequest.resolution = state.resolution || '1K';
     this.searchRequest.generationModel = state.model;
-    this.searchRequest.numberOfMedia =
-      state.model === 'gemini-omni-flash-preview' ||
-      state.model === 'gemini-omni-1.1-flash-preview' ||
-      state.model === 'gemini-omni-1.2-flash'
-        ? 1
-        : state.numberOfMedia;
+    this.searchRequest.numberOfMedia = state.numberOfMedia;
     this.selectedOutputs.set(this.searchRequest.numberOfMedia || 1);
     this.searchRequest.durationSeconds = state.durationSeconds;
     this.searchRequest.generateAudio = state.generateAudio;
@@ -517,15 +512,6 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
         opt => opt.value === '16:9',
       )!;
       this.selectedAspectRatio = landscapeOption.viewValue;
-    }
-
-    if (
-      model.value === 'gemini-omni-flash-preview' ||
-      model.value === 'gemini-omni-1.1-flash-preview' ||
-      model.value === 'gemini-omni-1.2-flash'
-    ) {
-      this.searchRequest.numberOfMedia = 1;
-      this.selectedOutputs.set(1);
     }
 
     this.aspectRatioOptions.forEach(opt => {
@@ -1127,12 +1113,14 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
     const uploadWorkspaceId =
       this.workspaceStateService.personalWorkspaceId() ??
       this.workspaceStateService.getActiveWorkspaceId();
-    this.sourceAssetService
-      .uploadAsset(
-        file,
-        {assetType: AssetTypeEnum.GENERIC_IMAGE},
-        uploadWorkspaceId,
-        null,
+    this.uploads
+      .track(
+        this.sourceAssetService.uploadAsset(
+          file,
+          {assetType: AssetTypeEnum.GENERIC_IMAGE},
+          uploadWorkspaceId,
+          null,
+        ),
       )
       .pipe(finalize(() => (this.isLoading = false)))
       .subscribe({
@@ -1201,8 +1189,10 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
       this.workspaceStateService.personalWorkspaceId() ??
       this.workspaceStateService.getActiveWorkspaceId();
     // No aspectRatio is sent for videos
-    this.sourceAssetService
-      .uploadAsset(file, {}, uploadWorkspaceId, null)
+    this.uploads
+      .track(
+        this.sourceAssetService.uploadAsset(file, {}, uploadWorkspaceId, null),
+      )
       .pipe(finalize(() => (this.isLoading = false)))
       .subscribe({
         next: (asset: SourceAssetResponseDto) => {
@@ -2016,7 +2006,7 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
       files,
       {
         maxReferences: () =>
-          MODEL_CONFIGS.find(
+          this.generationModels.find(
             cfg => cfg.value === this.searchRequest.generationModel,
           )?.capabilities.maxReferenceImages ?? 3,
         referenceCount: () => this.referenceImages.length,

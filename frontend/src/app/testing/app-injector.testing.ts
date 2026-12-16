@@ -40,3 +40,21 @@ export function useTestBedAppInjector(): void {
     spyOn(AppInjector, 'get').and.callFake(resolveFromTestBed);
   }
 }
+
+/**
+ * Makes every `AppInjector.get(...)` resolve to `value`, for specs whose
+ * snackbar helpers only need one service (the notification spy).
+ */
+export function stubAppInjectorGet(value: unknown): void {
+  // Not useTestBedAppInjector: specs call this before configureTestingModule,
+  // and injecting from TestBed that early would instantiate it.
+  if (!AppInjector) {
+    setAppInjector({get: () => undefined} as unknown as Injector);
+  }
+  const spy = AppInjector.get as unknown as jasmine.Spy;
+  if (jasmine.isSpy(spy)) {
+    spy.and.returnValue(value);
+  } else {
+    spyOn(AppInjector, 'get').and.returnValue(value as never);
+  }
+}

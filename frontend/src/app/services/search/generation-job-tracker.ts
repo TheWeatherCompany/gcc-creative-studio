@@ -104,6 +104,11 @@ export class GenerationJobTracker {
     }
   }
 
+  /** The latest state of a tracked job, if it is still tracked. */
+  peek(mediaId: number): MediaItem | undefined {
+    return this.jobs.value.find(job => job.id === mediaId);
+  }
+
   /** Removes a single job from the active list and stops its polling. */
   remove(mediaId: number): void {
     this.stopPolling(mediaId);
@@ -190,8 +195,8 @@ export class GenerationJobTracker {
       if (failedCount > 0) {
         const message =
           `${item.batchItems!.length - failedCount} of ` +
-          `${item.batchItems!.length} ready (${failedCount} failed): ` +
-          `${item.errorMessage}`;
+          `${item.batchItems!.length} ${this.options.mediaLabel.toLowerCase()}s ` +
+          `ready (${failedCount} failed): ${item.errorMessage}`;
         handleErrorSnackbar(this.snackBar, {message}, message);
         return;
       }

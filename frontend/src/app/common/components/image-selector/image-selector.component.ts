@@ -329,7 +329,7 @@ export class ImageSelectorComponent implements OnInit {
 
   /** Entry point for dropped, pasted and picked files. */
   onFilesAdded(files: File[]): void {
-    if (this.isUploading || files.length === 0) return;
+    if (this.isUploading || this.isFolderMode || files.length === 0) return;
 
     const limit = this.data.maxSelection ?? files.length;
     const batch = files.slice(0, limit);
@@ -398,25 +398,24 @@ export class ImageSelectorComponent implements OnInit {
   onUriDropped(url: string): void {
     if (this.isUploading) return;
     this.isUploading = true;
-    fetch(url)
-      .then(res => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.blob();
-      })
-      .then(blob => {
+    // Downloaded through the backend: a browser fetch of another site's image
+    // is blocked by CORS.
+    this.sourceAssetService.downloadExternalAsset(url).subscribe({
+      next: blob => {
         this.isUploading = false;
         this.onFilesAdded([
           new File([blob], 'downloaded_image', {type: blob.type}),
         ]);
-      })
-      .catch(err => {
+      },
+      error: err => {
         this.isUploading = false;
         console.error('Failed to fetch dropped URL', url, err);
         handleInfoSnackbar(
           this.snackBar,
-          "That site doesn't allow its images to be downloaded directly. Save the image to your computer first, then drag or paste it here.",
+          "That image couldn't be downloaded. Save it to your computer first, then drag or paste it here.",
         );
-      });
+      },
+    });
   }
 
   onFileInputChange(event: Event): void {

@@ -40,7 +40,6 @@
     (outputsChanged)="onOutputsChanged($event)"
     (resolutionChanged)="onResolutionChanged($event)"
     (durationChanged)="onDurationChanged($event)"
-    (rewriteClicked)="rewritePrompt()"
     (generateClicked)="generate()"
   ></app-flow-prompt-box>
 } @else {
@@ -67,7 +66,6 @@
     (temperatureChanged)="onTemperatureChanged($event)"
     (openImageSelectorForReference)="openReferencePicker()"
     (clearReferenceImage)="clearReference($event.index)"
-    (rewriteClicked)="rewritePrompt()"
     (generateClicked)="generate()"
   ></app-flow-prompt-box>
 }

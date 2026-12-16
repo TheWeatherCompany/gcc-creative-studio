@@ -828,6 +828,11 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
+  /** Returns from the inline lightbox to the grid of job cards. */
+  backToResults() {
+    this.imagenDocuments = null;
+  }
+
   /** Removes a single job card (e.g. dismissing a failed generation). */
   dismissJob(job: MediaItem) {
     this.service.removeImageJob(job.id);
