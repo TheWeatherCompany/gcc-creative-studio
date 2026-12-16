@@ -62,8 +62,11 @@ Made by Max (2026-12-04 and 2026-12-16), repeated here so Phase 3 does not need 
   they own. The cutover notice says so.
 - **Nano Banana 3:** upstream's path replaces our routing and its model is the default image model, gated
   on Max's adapter smoke test (check 10). If the smoke test fails, cutover ships the prepared
-  `fallback/nb2-default` branch (one commit that sets the backend and the frontend default image model back to Nano Banana 2,
-  built from the Layer 4 and Layer 5 patches; the backend and frontend defaults must agree in both states).
+  `fallback/nb2-default` branch, which the orchestrator builds on the tip of the stack from the Layer 4
+  and Layer 5 patches: one commit that sets the backend default (`create_imagen_dto.py`) and the frontend
+  default (`DEFAULT_IMAGE_MODEL_ID` in `model-config.ts`) to `gemini-3.1-flash-image` (Nano Banana 2; the
+  `-preview` form is a deprecated alias in `base_dto.py`). Both sides must agree in either state;
+  `backend/tests/images/test_default_model_agreement.py` fails if they do not.
   Nano Banana 2.1 stays fork-only.
 - **Omni 1.2** is the default video model, and a saved 1.1 selection is moved once.
 - **Soft-delete admin endpoints keep answering 410.** Okta stays the only access control; the soft-delete
@@ -269,12 +272,12 @@ specific to a few jobs:
 
 An old worker fails each of these at bind time and marks the row `FAILED` with "The job could not be
 started on the worker". The list is Layer 3's (it names all three signature changes; the plan named two)
-and matches my own signature comparison of every registered job on `8c09b52` against Layer 1's head.
+and matches my own signature comparison of every registered job on `8c09b52` against the final tip of the stack.
 
 The second kind covers nearly every job: a job's DTO argument gained fields, and `BaseDto` forbids
 extra fields (`extra="forbid"`). The new job codec dumps the whole model, defaults included, so the
 body always carries the new keys and the old worker's validation rejects it with the same "could not
-be started" failure. Compared field by field, `8c09b52` against Layer 1's head:
+be started" failure. Compared field by field, `8c09b52` against the final tip of the stack (fields compared through `model_fields`, rerun after Layers 4 and 5 finished; the lists did not change):
 
 | Job argument | Fields the new DTO has and the old one lacks |
 | --- | --- |
@@ -287,10 +290,8 @@ be started" failure. Compared field by field, `8c09b52` against Layer 1's head:
 Only the upload-upscale job takes no changed DTO (its arguments are plain values plus `UserModel`, which
 is unchanged), and it fails on an old worker only when `media_index` is non-zero. So the pause covers
 **every job**, not just the six rows above: do not let any task through to an old worker, and do not
-shorten the pause because a job is not in the first table. The field lists above come from the Layer 1
-head comparison; the integration tip can differ by what Layers 4 and 5 add, so rerun the comparison when the
-stack is final (the recorded-payload replay in `backend/tests/jobs/test_recorded_payloads.py` is the
-test that notices a DTO change).
+shorten the pause because a job is not in the first table. Rerun the comparison if a later change touches one of these DTOs; the recorded-payload replay in
+`backend/tests/jobs/test_recorded_payloads.py` is the test that notices a DTO change.
 
 The reverse direction, an old API's task on the new worker, is safe except for one case Layer 4 closed,
 as long as the row is still `PROCESSING` when the task runs (see the sweep below): every new parameter
