@@ -2506,11 +2506,18 @@ describe('GenericStepComponent - Image Node Dynamic Mode Selection', () => {
       const option = findUnlinkOption();
       expect(option).not.toBeNull();
 
-      option?.click();
-      expect(emitted).toEqual([]);
+      // Material 18 held the close back for the exit animation, so nothing
+      // had been emitted yet when the click returned. Material 20 closes the
+      // menu inside the click, so the emit already happened by then. What
+      // matters is the order, so record the menu state at the moment of the
+      // emit instead of how many clicks ago it was.
+      let menuOpenAtEmit: boolean | null = null;
+      component.unlink.subscribe(() => (menuOpenAtEmit = trigger.menuOpen));
 
+      option?.click();
       settle();
-      expect(trigger.menuOpen).toBeFalse();
+
+      expect(menuOpenAtEmit).toBeFalse();
       expect(emitted).toEqual([
         {stepId: 'image_step_1', inputName: 'prompt', ref: linkedRef},
       ]);

@@ -98,7 +98,11 @@
               <span class="default-badge">Default</span>
             }
           </button>
-          <!-- Renames and deletes write: none in a read-only workspace. -->
+          <!-- Renames and deletes write: none in a read-only workspace. These
+               buttons use a native title, not matTooltip: a keyboard focus
+               opens the tooltip's overlay, and the CDK sends every keydown to
+               the topmost overlay that listens, so the menu stopped getting
+               the arrow keys once Rename or Delete had the focus. -->
           @if (!projectState.readOnly()) {
             <div class="row-actions">
               <button
@@ -106,7 +110,7 @@
                 type="button"
                 class="icon-button"
                 [id]="'project-edit-' + project.id"
-                matTooltip="Rename"
+                title="Rename"
                 [attr.aria-label]="'Rename ' + project.name"
                 [disabled]="busy()"
                 (click)="startRename($event, project)"
@@ -121,7 +125,7 @@
                   type="button"
                   class="icon-button danger"
                   [id]="'project-delete-' + project.id"
-                  matTooltip="Delete"
+                  title="Delete"
                   [attr.aria-label]="'Delete ' + project.name"
                   [disabled]="busy()"
                   (click)="confirmDelete($event, project)"
