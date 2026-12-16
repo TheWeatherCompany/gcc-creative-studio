@@ -201,3 +201,106 @@ def test_handoff_prose_names_the_graphs_head_and_counts(graph):
     )
     assert step_counts
     assert set(step_counts) == {str(len(checkpoints))}
+
+
+LOCK_HEADER = re.compile(
+    r"^\|\s*Step\s*\|\s*Locks held until the step commits\s*\|"
+)
+SQL_TABLE_PATTERNS = (
+    r"CREATE\s+(?:UNIQUE\s+)?INDEX\b[^;]*?\bON\s+(\w+)",
+    r"DROP\s+VIEW\s+IF\s+EXISTS\s+(\w+)",
+    r"\bUPDATE\s+(\w+)",
+    r"\bINSERT\s+INTO\s+(\w+)",
+    r"\bALTER\s+TABLE\s+(\w+)",
+    r"\bREFERENCES\s+(\w+)",
+    r"""["'](\w+)\.id["']""",
+)
+# op.<name>(...): which positional arguments are table names.
+OP_TABLE_ARGS = {
+    "add_column": (0,),
+    "alter_column": (0,),
+    "drop_column": (0,),
+    "create_index": (1,),
+    "drop_constraint": (1,),
+    "create_foreign_key": (1, 2),
+}
+
+
+def lock_rows() -> dict[int, tuple[str, str]]:
+    """Step number to (locks held, what the old API waits on), from the doc."""
+    rows: dict[int, tuple[str, str]] = {}
+    in_table = False
+    for line in HANDOFF.read_text(encoding="utf-8").splitlines():
+        if LOCK_HEADER.match(line):
+            in_table = True
+            continue
+        if in_table and not line.startswith("|"):
+            break
+        match = re.match(r"^\|\s*(\d+)\s*\|([^|]+)\|([^|]+)\|", line)
+        if in_table and match:
+            rows[int(match.group(1))] = (
+                match.group(2).strip(),
+                match.group(3).strip(),
+            )
+    return rows
+
+
+def tables_touched(revision: str) -> set[str]:
+    """Tables an upgrade() locks or reads, from its Alembic calls and SQL text.
+
+    Reads the file up to downgrade(), so module constants and helpers that
+    upgrade() uses count and the downgrade's statements do not.
+    """
+    (path,) = VERSIONS.glob(f"{revision}_*.py")
+    source = path.read_text(encoding="utf-8")
+    source = source.split("\ndef downgrade", 1)[0]
+    tables: set[str] = set()
+    for pattern in SQL_TABLE_PATTERNS:
+        tables.update(re.findall(pattern, source))
+    for node in ast.walk(ast.parse(source)):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in OP_TABLE_ARGS
+        ):
+            for index in OP_TABLE_ARGS[node.func.attr]:
+                if index < len(node.args) and isinstance(
+                    node.args[index], ast.Constant
+                ):
+                    tables.add(str(node.args[index].value))
+    return {table for table in tables if table.islower()}
+
+
+def test_every_step_states_its_locks_and_what_waits():
+    """Each step has a lock row: a lock mode, and what the old API waits on."""
+    _, checkpoints = script_checkpoints()
+    rows = lock_rows()
+    assert sorted(rows) == list(range(1, len(checkpoints) + 1))
+    modes = (
+        "ACCESS EXCLUSIVE",
+        "SHARE ROW EXCLUSIVE",
+        "SHARE",
+        "ROW EXCLUSIVE",
+    )
+    for step, (locks, waits) in rows.items():
+        assert any(
+            mode in locks for mode in modes
+        ), f"step {step} names no lock mode"
+        assert waits, f"step {step} does not say what waits"
+
+
+def test_every_table_a_step_touches_appears_in_its_lock_row(graph):
+    """A migration that starts locking a new table must change the lock text.
+
+    The tables come from the revisions' own Alembic calls and SQL, so the
+    row cannot silently go stale when a step gains an ALTER or an index.
+    """
+    start, checkpoints = script_checkpoints()
+    rows = lock_rows()
+    for step, applied in enumerate(
+        applied_per_step(graph, start, checkpoints), 1
+    ):
+        touched = set().union(*(tables_touched(rev) for rev in applied))
+        text = rows[step][0]
+        missing = sorted(table for table in touched if f"`{table}`" not in text)
+        assert not missing, f"step {step} lock row omits {missing}"

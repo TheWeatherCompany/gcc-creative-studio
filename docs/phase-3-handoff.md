@@ -88,16 +88,16 @@ failed step rolls back to the previous checkpoint and nothing half-applies.
 
 | Step | Upgrade to | Applies, in Alembic order | Why it is its own stop |
 | --- | --- | --- | --- |
-| 1 | `e5f6a7b8c9d0` | `26d7faae3788`, `5ec709cf70e9`, `4ab6682d4db9`, `ae0287db1562`, `8493cfe9111e`, `5c8041789c36`, `9c836db56fb1`, `0f876fc3e07a`, `f7df23ff0c1d`, `c3d4e5f6a7b8`, `03595bfbe826`, `2fb2b1601608`, `7ec3aed70c3f`, `582bbd507011`, `7a8b9c0d1e2f`, `d4e5f6a7b8c9`, `e5f6a7b8c9d0` | Upstream's storyboard, timeline, title and description, and view changes, ending with the folders tie-in. It must be one run: upstream's view rebuilds drop `folder_id` from `unified_gallery_view` and only `d4e5f6a7b8c9` puts it back, and the old code selects it. `03595bfbe826` adds columns to `media_items` and `source_assets`, so from there to commit the step holds `ACCESS EXCLUSIVE` on both (reads and writes wait), alongside the view drops and rebuilds. |
+| 1 | `e5f6a7b8c9d0` | `26d7faae3788`, `5ec709cf70e9`, `4ab6682d4db9`, `ae0287db1562`, `8493cfe9111e`, `5c8041789c36`, `9c836db56fb1`, `0f876fc3e07a`, `f7df23ff0c1d`, `c3d4e5f6a7b8`, `03595bfbe826`, `2fb2b1601608`, `7ec3aed70c3f`, `582bbd507011`, `7a8b9c0d1e2f`, `d4e5f6a7b8c9`, `e5f6a7b8c9d0` | Upstream's storyboard, timeline, title and description, and view changes, ending with the folders tie-in. It must be one run: upstream's view rebuilds drop `folder_id` from `unified_gallery_view` and only `d4e5f6a7b8c9` puts it back, and the old code selects it. |
 | 2 | `8fc57c521452` | `e5b7a1c93f20`, `8fc57c521452` | Workflow templates table, then a merge of the two heads. |
 | 3 | `31a0c8217a51` | `31a0c8217a51` | The lossy one. See [The lossy step](#the-lossy-step). |
 | 4 | `b7e2d9c4f1a3` | `a1c2e3f4b5d6`, `b7e2d9c4f1a3` | `scenes.scene_id`, then a merge of the two heads. |
-| 5 | `c8f4a2e91d05` | `c8f4a2e91d05` | Eight `CREATE INDEX` statements, not `CONCURRENTLY`: four on `media_items`, two on `source_assets`, two on tag tables. Each takes a `SHARE` lock on its table while it builds, so writes wait and reads continue. The old API creates a `media_items` row for every generation request, so generations stall for the length of this step. Size from check 3. |
-| 6 | `c8f3a1b2d4e5` | `c8f3a1b2d4e5` | Creates a personal workspace per user, adds five columns with foreign keys to `media_items` (`ADD COLUMN`, `ACCESS EXCLUSIVE`), then builds five indexes on it, adds a column and index to `source_assets`, and rebuilds the view. Because the whole step is one transaction, `media_items` is locked `ACCESS EXCLUSIVE` from the first `ADD COLUMN` to commit: reads and writes both wait through the index builds, so the gallery hangs. |
+| 5 | `c8f4a2e91d05` | `c8f4a2e91d05` | Eight `CREATE INDEX` statements, not `CONCURRENTLY`: four on `media_items`, two on `source_assets`, two on tag tables. Size from check 3. |
+| 6 | `c8f3a1b2d4e5` | `c8f3a1b2d4e5` | Creates a personal workspace per user, adds five columns with foreign keys to `media_items`, builds five indexes on it, adds a column and index to `source_assets`, and rebuilds the view. |
 | 7 | `a9e4c2f18b07` | `b3f1c9d2e8a4`, `d7e3b1a9c5f2`, `a9e4c2f18b07` | Projects and agent sessions tables; re-creates foreign keys on the storyboard, scene, timeline and clip tables with `ON DELETE CASCADE`. Small tables. |
 | 8 | `c8d4e2f1a9b0` | `c8d4e2f1a9b0` | Builds `item_lineage` and backfills it from `media_items` in a block that swallows every error. Run [the invariant](#the-item_lineage-invariant) right after. |
 | 9 | `b3d9f7e2a1c6` | `b3d9f7e2a1c6` | One index on `lower(users.email)`. Last but one, as the plan asks. |
-| 10 | `d4f9a2b7c1e3` | `d4f9a2b7c1e3` | Eight nullable Nano Banana 3 columns on `media_items` (`ACCESS EXCLUSIVE` from the first `ADD COLUMN` to commit, reads and writes), then one index on `batch_id` and the view drop and rebuild. Last. |
+| 10 | `d4f9a2b7c1e3` | `d4f9a2b7c1e3` | Eight nullable Nano Banana 3 columns on `media_items`, then one index on `batch_id` and the view drop and rebuild. Last. |
 
 The order is the plan's (graph order, `31a0c8217a51` alone, `b3d9f7e2a1c6` and `d4f9a2b7c1e3` last)
 with one change: the plan did not say where the first stops go, and stopping at `f7df23ff0c1d`,
@@ -105,16 +105,57 @@ with one change: the plan did not say where the first stops go, and stopping at 
 `e5f6a7b8c9d0`. `scripts/upstream-sync/tests/test_migration_checkpoints.py` keeps this table, the
 list in `old_code_on_new_schema.sh` and the Alembic graph in agreement.
 
+### Locks per step
+
+Taken from each revision's `upgrade()` (its Alembic calls and SQL, up to `downgrade()`) and checked
+against Postgres 16.2 with `pg_locks` for the statement kinds that matter: `ADD COLUMN` takes
+`ACCESS EXCLUSIVE` on the table, and `ADD COLUMN ... IF NOT EXISTS` takes it **even when the column
+exists**; a foreign key (in `CREATE TABLE` or `ADD COLUMN`) takes `SHARE ROW EXCLUSIVE` on the table it
+references; a non-concurrent `CREATE INDEX` takes `SHARE` on its table, again even for
+`CREATE INDEX IF NOT EXISTS` on an index that exists; `DROP VIEW` takes `ACCESS EXCLUSIVE` on the view;
+`UPDATE` and `INSERT` take `ROW EXCLUSIVE` plus row locks; a plain read of a table takes `ACCESS SHARE`.
+`SHARE` and `SHARE ROW EXCLUSIVE` block every write to the table and let reads through; `ACCESS EXCLUSIVE`
+blocks reads and writes. Because each step is one transaction, **every lock is held until the step
+commits**, not only while its own statement runs: the locks of the last statement in a step sit on the
+tables the first statement touched.
+
+"Waits" means old-API traffic that queues behind the lock: a generation request creates a `media_items`
+row, an upload a `source_assets` row, a first sign-in inserts a `users` row, and a sign-in whose role, name
+or picture changed updates it.
+
+| Step | Locks held until the step commits | What the old API waits on |
+| --- | --- | --- |
+| 1 | `media_items`, `source_assets`: ACCESS EXCLUSIVE (`ADD COLUMN` in `03595bfbe826` and `582bbd507011`; `d4e5f6a7b8c9`'s `ADD COLUMN IF NOT EXISTS` takes it again). `unified_gallery_view`: ACCESS EXCLUSIVE (`DROP VIEW`, first in `5ec709cf70e9`, then rebuilt). `users`, `workspaces`: SHARE ROW EXCLUSIVE (foreign keys from `storyboards`). `folders`: SHARE (`CREATE INDEX IF NOT EXISTS` on existing indexes). New or hidden-feature tables the old code never touches: `agent_chat_events`, `storyboards`, `timelines`, `scenes`, `video_clips`, `audio_clips` (ACCESS EXCLUSIVE). | Every read and write of `media_items` and `source_assets`, and every gallery read, from the first of those statements to commit; writes to `users`, `workspaces` and `folders`. |
+| 2 | `users`: SHARE ROW EXCLUSIVE (foreign key from the new `workflow_templates`). | Writes to `users`; reads continue. |
+| 3 | `workflow_runs`: ACCESS EXCLUSIVE (15 `ADD COLUMN`, 4 `CREATE INDEX`, two `UPDATE` backfills whose row locks sit inside it). `users`: SHARE ROW EXCLUSIVE (foreign key from the new `workflow_user_sessions`). | Reads and writes of `workflow_runs` (the workflow feature, almost unused in prod); writes to `users`. |
+| 4 | `scenes`: ACCESS EXCLUSIVE (`ADD COLUMN scene_id`). The merge revision `b7e2d9c4f1a3` takes no lock. | Nothing the old code uses: `scenes` belongs to the Workbench tables step 1 creates. |
+| 5 | `media_items`, `source_assets`, `media_item_tags`, `source_asset_tags`: SHARE (eight non-concurrent `CREATE INDEX`, all held until commit). | Writes to those four tables for the whole step (new generations, uploads, tagging); reads continue. |
+| 6 | `workspaces`: SHARE (the unique partial index), then ROW EXCLUSIVE with `workspace_members` (one personal workspace per user, read from `users`). `media_items`: ACCESS EXCLUSIVE (five `ADD COLUMN` with self-referencing foreign keys, then five indexes). `source_assets`: ACCESS EXCLUSIVE (`ADD COLUMN`, index). `unified_gallery_view`: ACCESS EXCLUSIVE (`DROP VIEW`, rebuilt). `timelines`: ROW EXCLUSIVE (`UPDATE`). | Every read and write of `media_items` and `source_assets`, and every gallery read, from the first `ADD COLUMN` to commit, through the index builds; writes to `workspaces` and `workspace_members` for the whole step. |
+| 7 | `users`, `workspaces`: SHARE ROW EXCLUSIVE (foreign keys from the new `projects` and `agent_sessions`). `storyboards`, `timelines`, `scenes`, `video_clips`, `audio_clips`: ACCESS EXCLUSIVE (`ADD COLUMN`, `SET NOT NULL`, foreign keys dropped and re-created with `ON DELETE CASCADE`; backfill `UPDATE`s lock rows). `projects`: SHARE ROW EXCLUSIVE (foreign keys from `storyboards` and `timelines`). `agent_sessions`: ACCESS EXCLUSIVE (`ADD COLUMN` in `d7e3b1a9c5f2`). | Writes to `users` and `workspaces`; the Workbench tables are not used by the old code. |
+| 8 | `workspaces`: SHARE ROW EXCLUSIVE (foreign key from the new `item_lineage`), held through the whole backfill. `media_items`: ACCESS SHARE only (the backfill reads it). `item_lineage`: new, ROW EXCLUSIVE for the backfill and SHARE for its three index builds. | Writes to `workspaces` for the whole backfill. `media_items` reads and writes continue: the scan is CPU and I/O load, not a lock. |
+| 9 | `users`: SHARE (non-concurrent `CREATE INDEX` on `lower(email)`). | Writes to `users` until commit, so a first sign-in or a role, name or picture change waits; reads continue. |
+| 10 | `media_items`: ACCESS EXCLUSIVE (eight `ADD COLUMN`, then the `batch_id` index). `unified_gallery_view`: ACCESS EXCLUSIVE (`DROP VIEW`, rebuilt). | Every read and write of `media_items` and every gallery read, from the first `ADD COLUMN` to commit. |
+
+`scripts/upstream-sync/tests/test_migration_checkpoints.py` checks that this table has a row for every
+step, that each row names a lock mode, and that every table a step's revisions alter, index, update,
+insert into, drop a view on or reference appears in its row. A migration that starts locking a new table
+fails it until the row is updated. It does not check the modes themselves; the list above is the reading
+the rehearsal should confirm.
+
 What each step is expected to cost is a reading of the SQL, not a measurement: the local run used
 14 media rows, took 5 to 10 seconds per step, and almost all of that is Python and Alembic start-up.
 The rehearsal supplies the real numbers. Steps 1, 5, 6, 8 and 10 are the ones to watch:
 
-- Steps 1, 6 and 10 take `ACCESS EXCLUSIVE` on `media_items` (reads and writes wait) for as long as it
-  takes to reach commit; steps 6 and 10 build indexes inside that lock. The rehearsal must time each
-  of these three steps end to end and note the longest wait a concurrent `SELECT` and `INSERT` on
-  `media_items` sees (run a read and an insert loop against the snapshot during the step).
-- Step 5 takes `SHARE` locks: writes wait, reads continue.
-- Step 8 only reads `media_items` (the backfill) and builds a new table's indexes.
+- Steps 1, 6 and 10 hold `ACCESS EXCLUSIVE` on `media_items`, so reads and writes of it wait for as long
+  as the step takes to reach commit; steps 6 and 10 build indexes inside that lock. The rehearsal must
+  time each of these three steps end to end and note the longest wait a concurrent `SELECT` and `INSERT`
+  on `media_items` sees (run a read and an insert loop against the snapshot during the step).
+- Step 5 holds `SHARE` on `media_items` and `source_assets` to commit: writes wait, reads continue.
+- Steps 2, 3, 7 and 9 take `SHARE ROW EXCLUSIVE` or `SHARE` on `users` (and 7 on `workspaces`): sign-ins
+  that create or change a user wait. These steps are short (small or new tables), but the rehearsal times
+  them too.
+- Step 8 holds `SHARE ROW EXCLUSIVE` on `workspaces` for the whole backfill, so its length is the length
+  of the `workspaces` write stall; it does not block `media_items`.
 
 If the measured lock window is longer than the creative team can tolerate, that is a decision for Max
 before cutover (for example a maintenance banner, or rewriting the index builds as `CONCURRENTLY` in a
@@ -377,8 +418,10 @@ the rehearsal.
    `cs-<env>-sweep-stuck-jobs`, then wait for in-flight jobs to finish. A job gets 2 attempts of 900
    seconds plus backoff, about 31 minutes at most.
 4. Steps 1 to 10, one `alembic upgrade` each. The old API and worker keep serving; the old code is safe
-   at every stop (see above). Another backup marker before step 3 (the lossy one). Expect writes to
-   `media_items` to wait at steps 1, 5, 6 and 10 and reads at steps 1, 6 and 10.
+   at every stop (see above). Another backup marker before step 3 (the lossy one). The locks each
+   step holds, and what waits on them, are in "Locks per step"; sign-ins that create or change a user wait at
+   steps 2, 3, 7 and 9, writes to `workspaces` at steps 1, 6, 7 and 8, and `media_items` writes at steps 1,
+   5, 6 and 10 (reads too at 1, 6 and 10).
 5. Run the invariant after step 8 (with the cutoff, see above), and when step 10 is done confirm the
    database is at the head with `alembic current` (prints `d4f9a2b7c1e3 (head)`) or
    `SELECT version_num FROM alembic_version`, which returns only `d4f9a2b7c1e3`. Do not use
