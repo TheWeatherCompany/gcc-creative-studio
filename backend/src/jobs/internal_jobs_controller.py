@@ -27,7 +27,7 @@ from functools import partial
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.common.storage_service import GcsService
@@ -58,6 +58,11 @@ router = APIRouter(
 
 class RunJobRequest(BaseModel):
     """A single-ID job sends media_item_id; a batch job, media_item_ids."""
+
+    # Fields an API adds to the envelope need a worker that reads them, so
+    # an unknown one is refused rather than ignored. kwargs stays open: job
+    # signature drift is caught when the arguments are bound.
+    model_config = ConfigDict(extra="forbid")
 
     job: str
     media_item_id: int | None = None
