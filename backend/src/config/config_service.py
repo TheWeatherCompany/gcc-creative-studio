@@ -131,6 +131,13 @@ class ConfigService(BaseSettings):
     # to be on a VPC that can reach the instance's private IP.
     DB_IP_TYPE: Literal["PUBLIC", "PRIVATE"] = "PUBLIC"
 
+    # --- Database Migrations ---
+    # Whether each process runs `alembic upgrade head` (under the shared
+    # advisory lock) before serving. Set false when migrations run out of band
+    # in a maintenance window; startup then only checks that the database is
+    # at this image's head, and refuses to serve if it is behind.
+    RUN_MIGRATIONS_ON_STARTUP: bool = True
+
     # --- Veo ---
     VEO_MODEL_ID: str = "veo-3.1-generate-001"
 

@@ -460,10 +460,11 @@ async def seed_vto_assets(db: AsyncSession, admin_user: UserModel | None):
 
 async def main():
     try:
-        # Run Database Migrations before seeding
-        from src.database_migrations import run_pending_migrations
+        # Run Database Migrations before seeding. Always, whatever
+        # RUN_MIGRATIONS_ON_STARTUP says: seeding needs the schema at head.
+        from src.database_migrations import upgrade_database
 
-        await run_pending_migrations()
+        await upgrade_database()
 
         async with async_session_local() as db:
             admin_user = await ensure_admin_user_exists(db)
