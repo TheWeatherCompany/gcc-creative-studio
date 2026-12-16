@@ -22,6 +22,10 @@ user's concurrency slots. Tracking the ids lets shutdown fail them instead.
 
 A hard SIGKILL (e.g. the kernel OOM killer) runs no hook at all, so the
 staleness window remains the fallback for that case.
+
+Callers use upstream's plain executor.submit(fn, ...): a registered job is
+recognised by name and tracked by the ID(s) it binds, so upstream's call
+sites need no changes to be tracked or sent to the worker.
 """
 
 import asyncio
@@ -34,6 +38,7 @@ from sqlalchemy import update
 
 from src.common.schema.media_item_model import JobStatusEnum, MediaItem
 from src.database import async_session_local
+from src.jobs.job_registry import is_registered, tracked_ids
 
 logger = logging.getLogger(__name__)
 
@@ -55,20 +60,48 @@ class GenerationExecutor(ThreadPoolExecutor):
         self._inflight_lock = threading.Lock()
         self._inflight_ids: set[int] = set()
 
+    def submit(self, fn: Callable, /, *args, **kwargs) -> Future:
+        """Runs fn, routing a registered job through submit_job.
+
+        Anything else (brand guidelines) runs on the pool untracked.
+        """
+        if not is_registered(fn):
+            return super().submit(fn, *args, **kwargs)
+        return self.submit_job(
+            tracked_ids(fn, args, kwargs), fn, *args, **kwargs
+        )
+
     def submit_job(
-        self, media_item_id: int, fn: Callable, /, *args, **kwargs
+        self, media_item_id: int | list[int], fn: Callable, /, *args, **kwargs
     ) -> Future:
-        """Submits a job, tracking its media item until the job is done."""
-        future = self.submit(fn, *args, **kwargs)
+        """Submits a job, tracking its media item(s) until the job is done.
+
+        media_item_id is a list for jobs that take media_item_ids.
+        """
+        ids = (
+            media_item_id
+            if isinstance(media_item_id, list)
+            else [media_item_id]
+        )
+        # Not self.submit: that routes registered jobs back here.
+        future = ThreadPoolExecutor.submit(self, fn, *args, **kwargs)
         with self._inflight_lock:
-            self._inflight_ids.add(media_item_id)
+            self._inflight_ids.update(ids)
         # Runs straight away if the job already finished, so nothing leaks.
-        future.add_done_callback(lambda _: self._untrack(media_item_id))
+        future.add_done_callback(lambda _: self._untrack(ids))
         return future
 
-    def _untrack(self, media_item_id: int) -> None:
+    def run_local(self, fn: Callable, /, **kwargs) -> Future:
+        """Runs a job on this pool untracked and never re-dispatched.
+
+        For the worker only: a job it runs must stay PROCESSING when its
+        instance dies, so the Cloud Tasks retry can run it again.
+        """
+        return ThreadPoolExecutor.submit(self, fn, **kwargs)
+
+    def _untrack(self, media_item_ids: list[int]) -> None:
         with self._inflight_lock:
-            self._inflight_ids.discard(media_item_id)
+            self._inflight_ids.difference_update(media_item_ids)
 
     def inflight_job_ids(self) -> list[int]:
         with self._inflight_lock:

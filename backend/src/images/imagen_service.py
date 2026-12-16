@@ -1551,8 +1551,7 @@ class ImagenService:
         media_item_id = created_item.id
 
         # 3. Submit to Executor
-        executor.submit_job(
-            media_item_id,
+        executor.submit(
             _process_upload_upscale_in_background,
             media_item_id=media_item_id,
             workspace_id=workspace_id,
@@ -1626,8 +1625,7 @@ class ImagenService:
         placeholder_item = await self.media_repo.create(placeholder_item)
 
         # Submit the long-running function to the process pool
-        executor.submit_job(
-            placeholder_item.id,
+        executor.submit(
             _process_image_in_background,
             media_item_id=placeholder_item.id,
             request_dto=request_dto,
@@ -1687,8 +1685,7 @@ class ImagenService:
         created_item = await self.media_repo.create(placeholder_item)
 
         # 4. Submit the long-running function to the process pool
-        executor.submit_job(
-            created_item.id,
+        executor.submit(
             _process_vto_in_background,
             media_item_id=created_item.id,
             request_dto=request_dto,

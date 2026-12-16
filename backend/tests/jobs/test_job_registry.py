@@ -14,14 +14,16 @@
 """Guards the allowlist between the API and the worker.
 
 An upstream sync that renames or moves a job function breaks dispatch; the
-first test catches that. The rest keep the worker from importing arbitrary
+first tests catch that. The rest keep the worker from importing arbitrary
 names out of a request body.
 """
 
+import inspect
 import json
 
 import pytest
 
+from src.jobs import job_registry
 from src.jobs.job_registry import (
     ALLOWED_JOBS,
     UnknownJobError,
@@ -30,9 +32,28 @@ from src.jobs.job_registry import (
 )
 
 
+def register_jobs(monkeypatch, *fns):
+    """Adds test-only job functions to ALLOWED_JOBS for one test."""
+    monkeypatch.setattr(
+        job_registry,
+        "ALLOWED_JOBS",
+        job_registry.ALLOWED_JOBS
+        | {f"{fn.__module__}:{fn.__qualname__}" for fn in fns},
+    )
+
+
 @pytest.mark.parametrize("name", sorted(ALLOWED_JOBS))
 def test_every_allowed_job_resolves_to_itself(name):
     assert job_name(resolve_job(name)) == name
+
+
+@pytest.mark.parametrize("name", sorted(ALLOWED_JOBS))
+def test_every_allowed_job_names_the_rows_it_tracks(name):
+    # The executor tracks, fails on shutdown and sends to the worker the ID(s)
+    # a job binds under these names, so a sync that renames one loses them.
+    params = list(inspect.signature(resolve_job(name)).parameters)
+    assert ("media_item_id" in params) != ("media_item_ids" in params)
+    assert params[0] == "media_item_id" or "media_item_ids" in params
 
 
 @pytest.mark.parametrize(

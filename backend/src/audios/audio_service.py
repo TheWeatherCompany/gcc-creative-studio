@@ -410,8 +410,7 @@ class AudioService:
         )
         saved_item = await self.media_repo.create(media_post_to_save)
 
-        executor.submit_job(
-            saved_item.id,
+        executor.submit(
             _process_audio_in_background,
             saved_item.id,
             request_dto,

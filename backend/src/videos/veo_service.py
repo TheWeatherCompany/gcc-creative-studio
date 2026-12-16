@@ -1823,8 +1823,7 @@ class VeoService:
         placeholder_item = await self.media_repo.create(placeholder_item)
 
         # 3. Submit background task
-        executor.submit_job(
-            placeholder_item.id,
+        executor.submit(
             _process_video_in_background,
             media_item_id=placeholder_item.id,
             request_dto=request_dto,
@@ -1920,8 +1919,7 @@ class VeoService:
         placeholder_item = await self.media_repo.create(placeholder_item)
 
         # 3. Submit background task
-        executor.submit_job(
-            placeholder_item.id,
+        executor.submit(
             _process_video_concatenation_in_background,
             media_item_id=placeholder_item.id,
             request_dto=request_dto,
