@@ -31,6 +31,7 @@ from src.common.dto.pagination_response_dto import PaginationResponseDto
 from src.common.schema.media_item_model import JobStatusEnum, MediaItem
 from src.common.schema.unified_gallery_view import UnifiedGalleryView
 from src.database import get_db
+from src.favorites.schema.favorite_model import MediaItemFavorite
 from src.galleries.dto.gallery_search_dto import GallerySearchDto
 from src.galleries.dto.unified_gallery_response import (
     UnifiedGalleryItemResponse,
@@ -158,6 +159,13 @@ class UnifiedGalleryRepository(
             include_source = False
         if search_dto.model:
             include_source = False
+        # Favorites are per user and only media items can be favorited. With
+        # no requesting user the filter is skipped, not widened to everyone's.
+        favorites_only = (
+            search_dto.favorites_only and requesting_user_id is not None
+        )
+        if favorites_only:
+            include_source = False
 
         branches: list[Any] = []
         tags = search_dto.tags or []
@@ -200,6 +208,15 @@ class UnifiedGalleryRepository(
                     media_stmt = media_stmt.where(
                         MediaItem.model == search_dto.model.value
                     )
+            if favorites_only:
+                media_stmt = media_stmt.where(
+                    exists(
+                        select(MediaItemFavorite.id).where(
+                            MediaItemFavorite.media_item_id == MediaItem.id,
+                            MediaItemFavorite.user_id == requesting_user_id,
+                        )
+                    )
+                )
             for tag_name in tags:
                 media_stmt = media_stmt.where(
                     exists(
@@ -220,6 +237,22 @@ class UnifiedGalleryRepository(
                     func.coalesce(MediaItem.prompt, "").ilike(search_pattern)
                     | func.coalesce(MediaItem.comment, "").ilike(search_pattern)
                     | func.coalesce(MediaItem.model, "").ilike(search_pattern)
+                    | func.coalesce(MediaItem.style, "").ilike(search_pattern)
+                    | func.coalesce(MediaItem.lighting, "").ilike(
+                        search_pattern
+                    )
+                    | exists(
+                        select(1)
+                        .select_from(
+                            media_item_tags.join(
+                                Tag, media_item_tags.c.tag_id == Tag.id
+                            )
+                        )
+                        .where(
+                            media_item_tags.c.media_item_id == MediaItem.id,
+                            Tag.name.ilike(search_pattern),
+                        )
+                    )
                 )
             if top_n is not None and include_source:
                 media_stmt = media_stmt.order_by(
@@ -266,6 +299,19 @@ class UnifiedGalleryRepository(
                 source_stmt = source_stmt.where(
                     func.coalesce(SourceAsset.original_filename, "").ilike(
                         search_pattern
+                    )
+                    | exists(
+                        select(1)
+                        .select_from(
+                            source_asset_tags.join(
+                                Tag, source_asset_tags.c.tag_id == Tag.id
+                            )
+                        )
+                        .where(
+                            source_asset_tags.c.source_asset_id
+                            == SourceAsset.id,
+                            Tag.name.ilike(search_pattern),
+                        )
                     )
                 )
             if top_n is not None and include_media:
@@ -388,7 +434,28 @@ class UnifiedGalleryRepository(
         result = await self.db.execute(query)
         rows = result.scalars().all()
 
-        data = [self.schema.model_validate(item) for item in rows]
+        # Resolve the requesting user's favorite state for the media items on
+        # this page in one lookup. Source assets are never favorited.
+        favorite_ids: set[int] = set()
+        if requesting_user_id is not None:
+            media_item_ids = [
+                item.id for item in rows if item.item_type == LOOP_MEDIA_ITEM
+            ]
+            if media_item_ids:
+                favorite_result = await self.db.execute(
+                    select(MediaItemFavorite.media_item_id)
+                    .where(MediaItemFavorite.user_id == requesting_user_id)
+                    .where(MediaItemFavorite.media_item_id.in_(media_item_ids))
+                )
+                favorite_ids = set(favorite_result.scalars().all())
+
+        data = []
+        for item in rows:
+            item_data = self.schema.model_validate(item)
+            item_data.is_favorite = (
+                item.item_type == LOOP_MEDIA_ITEM and item.id in favorite_ids
+            )
+            data.append(item_data)
 
         return PaginationResponseDto[UnifiedGalleryItemResponse](
             count=total_count,

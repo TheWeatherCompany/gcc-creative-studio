@@ -20,7 +20,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.common.schema.media_item_model import JobStatusEnum, MediaItem
 from src.folders.repository.folder_repository import (
+    FOLDER_WALK_DEPTH_CEILING,
     FolderRepository,
+    _raise_if_walk_truncated,
     generate_disambiguated_name,
 )
 from src.folders.schema.folder_model import Folder
@@ -305,6 +307,7 @@ class PromotionRepository:
                 JOIN descendants d ON f.parent_id = d.id
                 WHERE f.deleted_at IS NULL
                   AND f.workspace_id = :source_workspace_id
+                  AND d.depth < :depth_ceiling
             )
             SELECT id, name, color, parent_id, depth
             FROM descendants ORDER BY depth ASC, id ASC
@@ -315,11 +318,14 @@ class PromotionRepository:
             {
                 "folder_id": folder_id,
                 "source_workspace_id": source_workspace_id,
+                "depth_ceiling": FOLDER_WALK_DEPTH_CEILING,
             },
         )
         folder_rows = cte_res.fetchall()
         if not folder_rows:
             return {}, [], []
+        # depth is 0-based in this walk, so the level count is depth + 1.
+        _raise_if_walk_truncated(folder_rows[-1].depth + 1, folder_id)
 
         depth_map: dict[int, list[Any]] = {}
         for row in folder_rows:

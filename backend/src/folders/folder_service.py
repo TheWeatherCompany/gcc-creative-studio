@@ -18,6 +18,7 @@ import logging
 from fastapi import Depends, HTTPException, status
 from sqlalchemy.exc import IntegrityError
 
+from src.common.db_errors import constraint_name_of
 from src.folders.dto.folder_dto import (
     ConflictStrategyEnum,
     FolderBreadcrumbDto,
@@ -49,6 +50,16 @@ FOLDER_SUBTREE_NOT_OWNED_DETAIL = (
     "workspace owner or an administrator can move or delete it."
 )
 ITEMS_NOT_OWNED_DETAIL = "You can only move items you own."
+
+# The partial unique indexes that guard folder names (created by the
+# e5f6a7b8c9d0_enforce_unique_folder_names migration). Only these two mean
+# "name already taken"; any other integrity failure is a genuine fault.
+FOLDER_NAME_CONSTRAINTS = frozenset(
+    {
+        "uq_folders_workspace_parent_name_active",
+        "uq_folders_workspace_root_name_active",
+    }
+)
 
 
 class FolderService:
@@ -133,9 +144,11 @@ class FolderService:
     ) -> None:
         """Inspects an IntegrityError and raises an appropriate HTTPException.
 
-        Differentiates between unique constraint violations (e.g. name collisions),
-        foreign key constraint violations (e.g. non-existent workspace, user, parent),
-        and other database integrity errors.
+        Only a foreign key violation (SQLSTATE 23503) maps to a 404, and only
+        a clash on one of the FOLDER_NAME_CONSTRAINTS maps to a 409. Anything
+        else (a NOT NULL or CHECK violation, an unknown index) is re-raised so
+        it surfaces as a server error rather than as a client mistake, and a
+        client is never told to rename and retry a write that cannot succeed.
         """
         await self.folder_repo.db.rollback()
         logger.warning(
@@ -150,41 +163,21 @@ class FolderService:
             or getattr(orig, "sqlstate", None)
             or getattr(e, "pgcode", None)
         )
-
-        error_parts = [
-            str(e),
-            str(orig) if orig is not None else "",
-            str(getattr(orig, "detail", "") or ""),
-            str(getattr(orig, "constraint_name", "") or ""),
-        ]
-        diag = getattr(orig, "diag", None)
-        if diag is not None:
-            error_parts.append(str(getattr(diag, "constraint_name", "") or ""))
-            error_parts.append(str(getattr(diag, "message_detail", "") or ""))
-
-        combined_msg = " ".join(error_parts).lower()
-
-        is_fk = (
-            pgcode == "23503"
-            or "foreign key" in combined_msg
-            or "foreignkey" in combined_msg
-            or "is not present in table" in combined_msg
-            or "violates foreign key constraint" in combined_msg
-        )
-        is_unique = (
-            pgcode == "23505"
-            or "unique" in combined_msg
-            or "duplicate key" in combined_msg
-            or "uq_" in combined_msg
-        )
+        # Read from the driver error, not from str(e): str(e) also carries the
+        # SQL statement, and an INSERT's column list names workspace_id and
+        # parent_id whichever constraint actually failed.
+        constraint = constraint_name_of(e)
 
         # 1. Foreign Key Constraint Violation
-        if pgcode == "23503" or (is_fk and not is_unique):
-            if "workspace" in combined_msg:
+        if pgcode == "23503":
+            # The constraint name only picks the wording; the SQLSTATE above
+            # is what classifies the error.
+            fk_name = (constraint or "").lower()
+            if "workspace" in fk_name:
                 detail = "The specified workspace does not exist."
-            elif "user" in combined_msg:
+            elif "user" in fk_name:
                 detail = "The specified user does not exist."
-            elif "parent" in combined_msg:
+            elif "parent" in fk_name:
                 detail = "The specified parent folder does not exist."
             else:
                 detail = "Referenced entity (workspace, user, or parent folder) does not exist."
@@ -194,17 +187,31 @@ class FolderService:
             ) from e
 
         # 2. Unique Constraint Violation
-        if pgcode == "23505" or is_unique:
+        if constraint in FOLDER_NAME_CONSTRAINTS:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"A folder named '{folder_name}' already exists in this location.",
             ) from e
 
-        # 3. Other Database Integrity Errors (e.g. check constraints, not-null constraints)
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Database integrity constraint violation.",
-        ) from e
+        # 3. Anything else is a real fault, not a client error.
+        raise e
+
+    async def _lock_and_reload(self, folder: Folder) -> None:
+        """Locks the folder's workspace structure, then re-reads the folder.
+
+        The caller authorized against the workspace the folder was in when
+        first read. If a move took it elsewhere while this request waited for
+        the lock, it is no longer in a workspace this request locked or
+        authorized, so it reads as not found.
+        """
+        workspace_id = folder.workspace_id
+        await self.folder_repo.lock_workspace_structure(workspace_id)
+        await self.folder_repo.db.refresh(folder)
+        if folder.deleted_at is not None or folder.workspace_id != workspace_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Folder with ID {folder.id} not found in this workspace.",
+            )
 
     async def create_folder(
         self, dto: FolderCreateDto, user: UserModel
@@ -217,8 +224,10 @@ class FolderService:
                 detail="Folder name cannot be empty.",
             )
 
+        await self.folder_repo.lock_workspace_structure(dto.workspace_id)
         if dto.parent_id is not None:
-            parent = await self.folder_repo.get_folder_by_id(dto.parent_id)
+            # Locked read: see move_items.
+            parent = await self.folder_repo.get_folder_for_update(dto.parent_id)
             if not parent or parent.workspace_id != dto.workspace_id:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
@@ -377,6 +386,7 @@ class FolderService:
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Folder with ID {folder_id} not found.",
                 )
+        await self._lock_and_reload(folder)
 
         is_moving = False
         new_parent_id = folder.parent_id
@@ -391,7 +401,10 @@ class FolderService:
                 )
 
             if new_parent_id is not None:
-                parent = await self.folder_repo.get_folder_by_id(new_parent_id)
+                # Locked read: see move_items.
+                parent = await self.folder_repo.get_folder_for_update(
+                    new_parent_id
+                )
                 if not parent or parent.workspace_id != folder.workspace_id:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND,
@@ -496,6 +509,7 @@ class FolderService:
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Folder with ID {folder_id} not found.",
                 )
+        await self._lock_and_reload(folder)
 
         success = await self.folder_repo.soft_delete(
             folder_id=folder.id, user_id=user.id
@@ -506,10 +520,17 @@ class FolderService:
         self, dto: MoveItemsDto, user: UserModel
     ) -> dict[str, int]:
         """Batch moves media items, source assets, and folders to a destination folder."""
+        # Every check below, including the cycle check, reads the tree after
+        # this lock, so it sees whatever a request it waited behind committed.
+        await self.folder_repo.lock_workspace_structure(dto.workspace_id)
         dest_folder_id = dto.destination_folder_id
         dest_depth = 0
         if dest_folder_id is not None:
-            dest_folder = await self.folder_repo.get_folder_by_id(
+            # Validate the destination from a row locked until the commit
+            # below. After an unlocked read, a concurrent move or delete of
+            # the destination could land between these checks and the write,
+            # leaving items in a deleted folder or in another workspace.
+            dest_folder = await self.folder_repo.get_folder_for_update(
                 dest_folder_id
             )
             if not dest_folder or dest_folder.workspace_id != dto.workspace_id:
@@ -622,6 +643,10 @@ class FolderService:
             await self.folder_repo.db.commit()
         except IntegrityError as e:
             await self.folder_repo.db.rollback()
+            # As in _handle_integrity_error, only a folder name clash is a
+            # conflict; any other integrity failure is re-raised.
+            if constraint_name_of(e) not in FOLDER_NAME_CONSTRAINTS:
+                raise
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="A database conflict occurred while moving items.",
@@ -641,10 +666,13 @@ class FolderService:
         self, dto: CopyItemsDto, user: UserModel
     ) -> dict[str, int]:
         """Batch copies media items, source assets, and folders to a destination folder."""
+        await self.folder_repo.lock_workspace_structure(dto.workspace_id)
         dest_folder_id = dto.destination_folder_id
         dest_depth = 0
         if dest_folder_id is not None:
-            dest_folder = await self.folder_repo.get_folder_by_id(
+            # Locked read: see move_items. The lock holds until
+            # folder_repo.copy_items commits on this same session.
+            dest_folder = await self.folder_repo.get_folder_for_update(
                 dest_folder_id
             )
             if not dest_folder or dest_folder.workspace_id != dto.workspace_id:

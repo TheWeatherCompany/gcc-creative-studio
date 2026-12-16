@@ -29,6 +29,8 @@ from src.audios.lyria3_text import normalize_audio_analysis
 from src.auth.iam_signer_credentials_service import IamSignerCredentials
 from src.database import get_db
 from src.common.dto.pagination_response_dto import PaginationResponseDto
+from src.favorites.dto.favorite_response_dto import FavoriteResponseDto
+from src.favorites.repository.favorites_repository import FavoritesRepository
 from src.common.schema.media_item_model import (
     JobStatusEnum,
     MediaItem,
@@ -40,7 +42,13 @@ from src.common.storage_service import GcsService
 from src.galleries.dto.bulk_copy_dto import BulkCopyDto
 from src.galleries.dto.bulk_delete_dto import BulkDeleteDto
 from src.galleries.dto.bulk_download_dto import BulkDownloadDto
-from src.galleries.dto.bulk_move_dto import BulkMoveDto
+from src.galleries.dto.bulk_move_dto import (
+    BulkMoveDto,
+    BulkMoveFailureDto,
+    BulkMoveFailureReason,
+    BulkMoveItemDto,
+    BulkMoveResultDto,
+)
 from src.galleries.dto.gallery_response_dto import (
     MediaItemResponse,
     SourceAssetLinkResponse,
@@ -93,6 +101,12 @@ from src.folders.repository.folder_repository import FolderRepository
 logger = logging.getLogger(__name__)
 
 
+def _move_failure(
+    item: BulkMoveItemDto, reason: BulkMoveFailureReason
+) -> BulkMoveFailureDto:
+    return BulkMoveFailureDto(id=item.id, type=item.type, reason=reason)
+
+
 class GalleryService:
     """Provides business logic for querying media items and preparing them for the gallery."""
 
@@ -109,6 +123,7 @@ class GalleryService:
         gcs_service: GcsService = Depends(),
         tags_repo: TagsRepository = Depends(),
         folder_repo: FolderRepository = Depends(),
+        favorites_repo: FavoritesRepository = Depends(),
         db: AsyncSession = Depends(get_db),
     ):
         """Initializes the service with its dependencies."""
@@ -123,6 +138,7 @@ class GalleryService:
         self.gcs_service = gcs_service
         self.tags_repo = tags_repo
         self.folder_repo = folder_repo
+        self.favorites_repo = favorites_repo
         self.db = db
 
     async def _sign_uri(self, uri: str | None) -> str:
@@ -556,11 +572,59 @@ class GalleryService:
             response.tags = await self.tags_repo.get_tags_for_media_item(
                 item.id
             )
+            response.is_favorite = await self.favorites_repo.is_favorite(
+                user_id=current_user.id,
+                media_item_id=item.id,
+            )
         if item.user_id:
             user = await self.user_repo.get_by_id(item.user_id)
             if user:
                 response.user_picture = user.picture
         return response
+
+    async def favorite_item(
+        self,
+        item_id: int,
+        current_user: UserModel,
+    ) -> FavoriteResponseDto:
+        """Favorites a media item for the current user (idempotent).
+
+        Authorizes the user against the item's workspace before recording the
+        favorite, so a user cannot star an item they could not otherwise see.
+        """
+        item = await self.media_repo.get_by_id(item_id)
+        if not item:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Media item not found",
+            )
+
+        await self.workspace_auth.authorize(
+            workspace_id=item.workspace_id,
+            user=current_user,
+        )
+
+        await self.favorites_repo.add_favorite(
+            user_id=current_user.id,
+            media_item_id=item_id,
+        )
+        return FavoriteResponseDto(is_favorite=True)
+
+    async def unfavorite_item(
+        self,
+        item_id: int,
+        current_user: UserModel,
+    ) -> FavoriteResponseDto:
+        """Removes the current user's favorite on a media item (idempotent).
+
+        Unfavoriting only ever affects the current user's own row, so it does
+        not require a workspace check: at worst it is a no-op.
+        """
+        await self.favorites_repo.remove_favorite(
+            user_id=current_user.id,
+            media_item_id=item_id,
+        )
+        return FavoriteResponseDto(is_favorite=False)
 
     async def hydrate_media_items(
         self,
@@ -595,6 +659,10 @@ class GalleryService:
             for uid, pic in user_res.all():
                 pictures_by_uid[uid] = pic
 
+        favorite_ids = await self.favorites_repo.favorite_media_item_ids(
+            current_user.id, item_ids
+        )
+
         responses = list(
             await asyncio.gather(
                 *(self._create_gallery_response(m, current_user) for m in items)
@@ -603,6 +671,7 @@ class GalleryService:
         for item, response in zip(items, responses, strict=True):
             if item.id is not None:
                 response.tags = tags_by_id.get(item.id, [])
+                response.is_favorite = item.id in favorite_ids
             if item.user_id:
                 response.user_picture = pictures_by_uid.get(item.user_id)
         return responses
@@ -893,6 +962,79 @@ class GalleryService:
         if entity.user_id != user.id:
             raise HTTPException(403, detail=ITEMS_NOT_OWNED_DETAIL)
 
+    async def _lock_folder_workspaces(
+        self,
+        folder_ids: list[int],
+        target_workspace_id: int,
+        current_user: UserModel,
+    ) -> dict:
+        """Locks the structure of every workspace a bulk folder request spans.
+
+        The source workspaces are only known from a first, unlocked read, so
+        this authorizes the caller for each of them, then locks them and the
+        target (in ascending order, before any row lock) and reads the
+        folders again. The caller has already authorized the target. The
+        lock is held to the single commit at the end of bulk_copy and
+        bulk_move. A folder that a concurrent request moved to a workspace
+        outside that set is left out of the map, so the caller treats it as
+        not found.
+
+        Authorizing first matters because the lock blocks every folder
+        change in the workspace until this request commits: naming one
+        foreign folder after a long list of padding items would otherwise
+        freeze a workspace the caller cannot even read. An HTTPException
+        from WorkspaceAuth propagates, refusing the request as before.
+        """
+        if not folder_ids:
+            return {}
+        folders = await self.folder_repo.get_folders_by_ids(folder_ids)
+        sources = {f.workspace_id for f in folders} - {target_workspace_id}
+        for workspace_id in sorted(sources):
+            await self.workspace_auth.authorize(
+                workspace_id=workspace_id,
+                user=current_user,
+            )
+        locked = {target_workspace_id} | sources
+        await self.folder_repo.lock_workspace_structure(*locked)
+        folders = await self.folder_repo.get_folders_by_ids(
+            folder_ids, populate_existing=True
+        )
+        return {f.id: f for f in folders if f.workspace_id in locked}
+
+    async def _carried_folders(self, folders: list) -> dict[int, int]:
+        """Maps each requested folder that sits inside another requested
+        folder's subtree to the top-most requested folder above it.
+
+        Moving or copying that ancestor takes the whole subtree, so handling
+        the inner folder on its own as well would copy it twice or, for a
+        move, detach it to the target root first and flatten the tree. A
+        folder is inside another's subtree exactly when its parent is in the
+        union of the requested subtrees. Call after the structure lock.
+        """
+        if len(folders) < 2:
+            return {}
+        requested = {f.id for f in folders}
+        covered = set(
+            await self.folder_repo.get_descendant_ids_batch(sorted(requested))
+        )
+        carried = {}
+        for folder in folders:
+            if folder.parent_id not in covered:
+                continue
+            # Root first, so the first requested id is the top-most one.
+            crumbs = await self.folder_repo.get_breadcrumbs(folder.id)
+            carrier = next(
+                (
+                    c.id
+                    for c in crumbs
+                    if c.id in requested and c.id != folder.id
+                ),
+                None,
+            )
+            if carrier is not None:
+                carried[folder.id] = carrier
+        return carried
+
     async def bulk_copy(
         self,
         bulk_copy_dto: BulkCopyDto,
@@ -908,10 +1050,11 @@ class GalleryService:
         folder_ids = [
             it.id for it in bulk_copy_dto.items if it.type == "folder"
         ]
-        folder_map = {}
-        if folder_ids:
-            folders = await self.folder_repo.get_folders_by_ids(folder_ids)
-            folder_map = {f.id: f for f in folders}
+        folder_map = await self._lock_folder_workspaces(
+            folder_ids, bulk_copy_dto.target_workspace_id, current_user
+        )
+        # Copied with the requested folder above them, not on their own.
+        carried = await self._carried_folders(list(folder_map.values()))
 
         if folder_ids and bulk_copy_dto.conflict_strategy is None:
             existing_map = await self.folder_repo.get_existing_folders_map(
@@ -921,7 +1064,7 @@ class GalleryService:
             conflicts = []
             for f_id in folder_ids:
                 f = folder_map.get(f_id)
-                if f:
+                if f and f.id not in carried:
                     key = f.name.strip().lower()
                     if key in existing_map:
                         conflicts.append(
@@ -943,6 +1086,7 @@ class GalleryService:
         copied_count = 0
         for item in bulk_copy_dto.items:
             try:
+                item_copied = 0
                 async with self.db.begin_nested():
                     if item.type == "media_item":
                         media_item = await self.media_repo.get_by_id(item.id)
@@ -978,7 +1122,9 @@ class GalleryService:
                                 bulk_copy_dto.target_workspace_id,
                             )
 
-                        new_item = await self.media_repo.create(new_item_data)
+                        new_item = await self.media_repo.create(
+                            new_item_data, commit=False
+                        )
                         if (
                             media_item.workspace_id
                             == bulk_copy_dto.target_workspace_id
@@ -992,9 +1138,9 @@ class GalleryService:
                             )
                             for t in existing_tags:
                                 await self.tags_repo.assign_tag_to_media_item(
-                                    new_item.id, t.id
+                                    new_item.id, t.id, commit=False
                                 )
-                        copied_count += 1
+                        item_copied = 1
 
                     elif item.type == "source_asset":
                         asset = await self.source_asset_repo.get_by_id(item.id)
@@ -1020,7 +1166,7 @@ class GalleryService:
                         new_asset_data["user_id"] = current_user.id
 
                         new_asset = await self.source_asset_repo.create(
-                            new_asset_data
+                            new_asset_data, commit=False
                         )
                         if (
                             asset.workspace_id
@@ -1035,13 +1181,13 @@ class GalleryService:
                             )
                             for t in existing_tags:
                                 await self.tags_repo.assign_tag_to_source_asset(
-                                    new_asset.id, t.id
+                                    new_asset.id, t.id, commit=False
                                 )
-                        copied_count += 1
+                        item_copied = 1
 
                     elif item.type == "folder":
                         folder = folder_map.get(item.id)
-                        if not folder:
+                        if not folder or folder.id in carried:
                             continue
 
                         # Authorize source workspace access
@@ -1059,11 +1205,15 @@ class GalleryService:
                             or ConflictStrategyEnum.KEEP_BOTH,
                             commit=False,
                         )
-                        copied_count += (
+                        item_copied = (
                             copy_results.get("folders_copied", 0)
                             + copy_results.get("media_copied", 0)
                             + copy_results.get("assets_copied", 0)
                         )
+
+                # Counted only once the savepoint has released, as in
+                # bulk_move.
+                copied_count += item_copied
 
             except HTTPException:
                 raise
@@ -1078,7 +1228,12 @@ class GalleryService:
         bulk_move_dto: BulkMoveDto,
         current_user: UserModel,
     ) -> dict:
-        """Moves multiple gallery items to a target workspace."""
+        """Moves multiple gallery items to a target workspace.
+
+        Returns upstream's moved_count plus moved and failed, so a partial
+        failure says which items did not move and why (see
+        BulkMoveResponseDto). An HTTPException still aborts the request.
+        """
         # 1. Authorize target workspace write access
         await self.workspace_auth.authorize_write(
             workspace_id=bulk_move_dto.target_workspace_id,
@@ -1088,11 +1243,8 @@ class GalleryService:
         folder_ids = [
             it.id for it in bulk_move_dto.items if it.type == "folder"
         ]
-        folder_map = {}
         if folder_ids:
-            folders = await self.folder_repo.get_folders_by_ids(folder_ids)
-            folder_map = {f.id: f for f in folders}
-            for f in folders:
+            for f in await self.folder_repo.get_folders_by_ids(folder_ids):
                 await self._authorize_move_source(
                     f.workspace_id,
                     bulk_move_dto.target_workspace_id,
@@ -1100,6 +1252,12 @@ class GalleryService:
                     "folder",
                     current_user,
                 )
+        folder_map = await self._lock_folder_workspaces(
+            folder_ids, bulk_move_dto.target_workspace_id, current_user
+        )
+        # Moved with the requested folder above them, not on their own, and
+        # reported after the loop.
+        carried = await self._carried_folders(list(folder_map.values()))
 
         if folder_ids and bulk_move_dto.conflict_strategy is None:
             existing_map = await self.folder_repo.get_existing_folders_map(
@@ -1109,7 +1267,11 @@ class GalleryService:
             conflicts = []
             for f_id in folder_ids:
                 f = folder_map.get(f_id)
-                if f and f.workspace_id != bulk_move_dto.target_workspace_id:
+                if (
+                    f
+                    and f.workspace_id != bulk_move_dto.target_workspace_id
+                    and f.id not in carried
+                ):
                     key = f.name.strip().lower()
                     if key in existing_map:
                         conflicts.append(
@@ -1129,12 +1291,24 @@ class GalleryService:
                 )
 
         moved_count = 0
+        moved: list[BulkMoveResultDto] = []
+        failed: list[BulkMoveFailureDto] = []
+        carried_items = []
         for item in bulk_move_dto.items:
+            if item.type == "folder" and item.id in carried:
+                carried_items.append(item)
+                continue
             try:
+                item_moved = 0
                 async with self.db.begin_nested():
                     if item.type == "media_item":
                         media_item = await self.media_repo.get_by_id(item.id)
                         if not media_item:
+                            failed.append(
+                                _move_failure(
+                                    item, BulkMoveFailureReason.NOT_FOUND
+                                )
+                            )
                             continue
 
                         await self._authorize_move_source(
@@ -1150,7 +1324,7 @@ class GalleryService:
                             != bulk_move_dto.target_workspace_id
                         ):
                             await self.tags_repo.clear_tags_for_media_item(
-                                item.id
+                                item.id, commit=False
                             )
 
                         root_id = media_item.revision_root_id or media_item.id
@@ -1181,11 +1355,16 @@ class GalleryService:
                         )
                         await self.db.execute(stmt)
                         await self.db.flush()
-                        moved_count += 1
+                        item_moved = 1
 
                     elif item.type == "source_asset":
                         asset = await self.source_asset_repo.get_by_id(item.id)
                         if not asset:
+                            failed.append(
+                                _move_failure(
+                                    item, BulkMoveFailureReason.NOT_FOUND
+                                )
+                            )
                             continue
 
                         await self._authorize_move_source(
@@ -1201,7 +1380,7 @@ class GalleryService:
                             != bulk_move_dto.target_workspace_id
                         ):
                             await self.tags_repo.clear_tags_for_source_asset(
-                                item.id
+                                item.id, commit=False
                             )
 
                         stmt = (
@@ -1214,11 +1393,16 @@ class GalleryService:
                         )
                         await self.db.execute(stmt)
                         await self.db.flush()
-                        moved_count += 1
+                        item_moved = 1
 
                     elif item.type == "folder":
                         folder = folder_map.get(item.id)
                         if not folder:
+                            failed.append(
+                                _move_failure(
+                                    item, BulkMoveFailureReason.NOT_FOUND
+                                )
+                            )
                             continue
 
                         await self._authorize_move_source(
@@ -1233,6 +1417,12 @@ class GalleryService:
                             folder.workspace_id
                             == bulk_move_dto.target_workspace_id
                         ):
+                            failed.append(
+                                _move_failure(
+                                    item,
+                                    BulkMoveFailureReason.ALREADY_IN_TARGET,
+                                )
+                            )
                             continue
 
                         move_results = await self.folder_repo.move_folder_to_workspace(
@@ -1243,18 +1433,52 @@ class GalleryService:
                             or ConflictStrategyEnum.KEEP_BOTH,
                             commit=False,
                         )
-                        moved_count += (
+                        item_moved = (
                             move_results.get("folders_moved", 0)
                             + move_results.get("media_moved", 0)
                             + move_results.get("assets_moved", 0)
                         )
 
+                    else:
+                        failed.append(
+                            _move_failure(
+                                item, BulkMoveFailureReason.UNSUPPORTED_TYPE
+                            )
+                        )
+                        continue
+
+                # Recorded only once the savepoint has released, since its
+                # flush can still fail. A folder appears once, however many
+                # rows it added to moved_count.
+                moved_count += item_moved
+                moved.append(BulkMoveResultDto(id=item.id, type=item.type))
+
             except HTTPException:
                 raise
             except Exception as e:
                 logger.error(f"Error moving {item.type} {item.id}: {e}")
+                failed.append(
+                    _move_failure(item, BulkMoveFailureReason.MOVE_FAILED)
+                )
+
+        # A carried folder shares its carrier's outcome, which includes
+        # ALREADY_IN_TARGET when the whole subtree is there already. Its rows
+        # are already in the carrier's share of moved_count.
+        moved_folders = {m.id for m in moved if m.type == "folder"}
+        reasons = {f.id: f.reason for f in failed if f.type == "folder"}
+        for item in carried_items:
+            carrier = carried[item.id]
+            if carrier in moved_folders:
+                moved.append(BulkMoveResultDto(id=item.id, type=item.type))
+            else:
+                failed.append(
+                    _move_failure(
+                        item,
+                        reasons.get(carrier, BulkMoveFailureReason.MOVE_FAILED),
+                    )
+                )
 
         await self.db.commit()
-        return {"moved_count": moved_count}
+        return {"moved_count": moved_count, "moved": moved, "failed": failed}
 
     bulk_move_items = bulk_move

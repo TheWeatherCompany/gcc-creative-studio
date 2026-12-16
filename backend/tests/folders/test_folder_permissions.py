@@ -338,7 +338,7 @@ def _count_result(value: int) -> MagicMock:
 
 def _descendants(*ids: int) -> MagicMock:
     result = MagicMock()
-    result.fetchall.return_value = [MagicMock(id=i) for i in ids]
+    result.fetchall.return_value = [MagicMock(id=i, depth=1) for i in ids]
     return result
 
 
