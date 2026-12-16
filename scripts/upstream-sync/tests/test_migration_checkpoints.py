@@ -304,3 +304,40 @@ def test_every_table_a_step_touches_appears_in_its_lock_row(graph):
         text = rows[step][0]
         missing = sorted(table for table in touched if f"`{table}`" not in text)
         assert not missing, f"step {step} lock row omits {missing}"
+
+
+def steps_locking(table: str) -> list[int]:
+    """Steps whose lock cell gives `table` a SHARE-or-stronger lock (writes wait)."""
+    pattern = re.compile(
+        r"((?:`\w+`(?:, )?)+): (ACCESS EXCLUSIVE|SHARE ROW EXCLUSIVE|SHARE)\b"
+    )
+    return [
+        step
+        for step, (locks, _) in sorted(lock_rows().items())
+        if any(f"`{table}`" in names for names, _ in pattern.findall(locks))
+    ]
+
+
+def numbers(text: str) -> list[int]:
+    """The step numbers in a phrase such as '1, 2, 3, 7 and 9'."""
+    return [int(n) for n in re.findall(r"\d+", text)]
+
+
+def test_prose_lists_of_blocking_steps_follow_the_lock_table():
+    """The sentences summarising who waits must agree with the table.
+
+    They once left out step 1, which the table itself showed locking `users`.
+    """
+    text = re.sub(r"\s+", " ", HANDOFF.read_text(encoding="utf-8"))
+    users = re.search(
+        r"- Steps ([\d, and]+) take `SHARE ROW EXCLUSIVE` or `SHARE` on `users`",
+        text,
+    )
+    cutover = re.search(
+        r"a user wait at steps ([\d, and]+), writes to `workspaces` at steps ([\d, and]+),",
+        text,
+    )
+    assert users and cutover
+    assert numbers(users.group(1)) == steps_locking("users")
+    assert numbers(cutover.group(1)) == steps_locking("users")
+    assert numbers(cutover.group(2)) == steps_locking("workspaces")

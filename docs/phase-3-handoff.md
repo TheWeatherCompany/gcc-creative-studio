@@ -130,7 +130,7 @@ or picture changed updates it.
 | 3 | `workflow_runs`: ACCESS EXCLUSIVE (15 `ADD COLUMN`, 4 `CREATE INDEX`, two `UPDATE` backfills whose row locks sit inside it). `users`: SHARE ROW EXCLUSIVE (foreign key from the new `workflow_user_sessions`). | Reads and writes of `workflow_runs` (the workflow feature, almost unused in prod); writes to `users`. |
 | 4 | `scenes`: ACCESS EXCLUSIVE (`ADD COLUMN scene_id`). The merge revision `b7e2d9c4f1a3` takes no lock. | Nothing the old code uses: `scenes` belongs to the Workbench tables step 1 creates. |
 | 5 | `media_items`, `source_assets`, `media_item_tags`, `source_asset_tags`: SHARE (eight non-concurrent `CREATE INDEX`, all held until commit). | Writes to those four tables for the whole step (new generations, uploads, tagging); reads continue. |
-| 6 | `workspaces`: SHARE (the unique partial index), then ROW EXCLUSIVE with `workspace_members` (one personal workspace per user, read from `users`). `media_items`: ACCESS EXCLUSIVE (five `ADD COLUMN` with self-referencing foreign keys, then five indexes). `source_assets`: ACCESS EXCLUSIVE (`ADD COLUMN`, index). `unified_gallery_view`: ACCESS EXCLUSIVE (`DROP VIEW`, rebuilt). `timelines`: ROW EXCLUSIVE (`UPDATE`). | Every read and write of `media_items` and `source_assets`, and every gallery read, from the first `ADD COLUMN` to commit, through the index builds; writes to `workspaces` and `workspace_members` for the whole step. |
+| 6 | `workspaces`: SHARE (the unique partial index), then ROW EXCLUSIVE (one personal workspace per user, read from `users`; the matching `workspace_members` rows are inserted, which takes ROW EXCLUSIVE and does not conflict with other inserts). `media_items`: ACCESS EXCLUSIVE (five `ADD COLUMN` with self-referencing foreign keys, then five indexes). `source_assets`: ACCESS EXCLUSIVE (`ADD COLUMN`, index). `unified_gallery_view`: ACCESS EXCLUSIVE (`DROP VIEW`, rebuilt). `timelines`: ROW EXCLUSIVE (`UPDATE`). | Every read and write of `media_items` and `source_assets`, and every gallery read, from the first `ADD COLUMN` to commit, through the index builds; writes to `workspaces` for the whole step. Writes to `workspace_members` do not wait. |
 | 7 | `users`, `workspaces`: SHARE ROW EXCLUSIVE (foreign keys from the new `projects` and `agent_sessions`). `storyboards`, `timelines`, `scenes`, `video_clips`, `audio_clips`: ACCESS EXCLUSIVE (`ADD COLUMN`, `SET NOT NULL`, foreign keys dropped and re-created with `ON DELETE CASCADE`; backfill `UPDATE`s lock rows). `projects`: SHARE ROW EXCLUSIVE (foreign keys from `storyboards` and `timelines`). `agent_sessions`: ACCESS EXCLUSIVE (`ADD COLUMN` in `d7e3b1a9c5f2`). | Writes to `users` and `workspaces`; the Workbench tables are not used by the old code. |
 | 8 | `workspaces`: SHARE ROW EXCLUSIVE (foreign key from the new `item_lineage`), held through the whole backfill. `media_items`: ACCESS SHARE only (the backfill reads it). `item_lineage`: new, ROW EXCLUSIVE for the backfill and SHARE for its three index builds. | Writes to `workspaces` for the whole backfill. `media_items` reads and writes continue: the scan is CPU and I/O load, not a lock. |
 | 9 | `users`: SHARE (non-concurrent `CREATE INDEX` on `lower(email)`). | Writes to `users` until commit, so a first sign-in or a role, name or picture change waits; reads continue. |
@@ -151,9 +151,9 @@ The rehearsal supplies the real numbers. Steps 1, 5, 6, 8 and 10 are the ones to
   time each of these three steps end to end and note the longest wait a concurrent `SELECT` and `INSERT`
   on `media_items` sees (run a read and an insert loop against the snapshot during the step).
 - Step 5 holds `SHARE` on `media_items` and `source_assets` to commit: writes wait, reads continue.
-- Steps 2, 3, 7 and 9 take `SHARE ROW EXCLUSIVE` or `SHARE` on `users` (and 7 on `workspaces`): sign-ins
-  that create or change a user wait. These steps are short (small or new tables), but the rehearsal times
-  them too.
+- Steps 1, 2, 3, 7 and 9 take `SHARE ROW EXCLUSIVE` or `SHARE` on `users` (and 1 and 7 on `workspaces`):
+  sign-ins that create or change a user wait. Step 1 is covered above; the others are short (small or
+  new tables), but the rehearsal times them too.
 - Step 8 holds `SHARE ROW EXCLUSIVE` on `workspaces` for the whole backfill, so its length is the length
   of the `workspaces` write stall; it does not block `media_items`.
 
@@ -420,7 +420,7 @@ the rehearsal.
 4. Steps 1 to 10, one `alembic upgrade` each. The old API and worker keep serving; the old code is safe
    at every stop (see above). Another backup marker before step 3 (the lossy one). The locks each
    step holds, and what waits on them, are in "Locks per step"; sign-ins that create or change a user wait at
-   steps 2, 3, 7 and 9, writes to `workspaces` at steps 1, 6, 7 and 8, and `media_items` writes at steps 1,
+   steps 1, 2, 3, 7 and 9, writes to `workspaces` at steps 1, 6, 7 and 8, and `media_items` writes at steps 1,
    5, 6 and 10 (reads too at 1, 6 and 10).
 5. Run the invariant after step 8 (with the cutoff, see above), and when step 10 is done confirm the
    database is at the head with `alembic current` (prints `d4f9a2b7c1e3 (head)`) or
