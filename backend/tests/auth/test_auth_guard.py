@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import time
 from unittest.mock import AsyncMock
 
@@ -179,7 +180,29 @@ class TestGetCurrentUser:
             await get_current_user(token=token, user_service=mock_user_service)
 
         assert exc_info.value.status_code == 401
-        assert "expired" in exc_info.value.detail
+        assert exc_info.value.detail == "Authentication token has expired."
+
+    @pytest.mark.anyio
+    async def test_unreachable_key_set_returns_503_not_401(
+        self, jwks_endpoint, mint_token, mock_user_service
+    ):
+        """The frontend answers a 401 by signing in again.
+
+        A JWKS outage answered with a 401 sends every user round the login
+        loop for as long as it lasts. The response must not carry the JWKS
+        URL either: this path is reachable without credentials.
+        """
+        jwks_endpoint.behave("status_503")
+
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(
+                token=mint_token(),
+                user_service=mock_user_service,
+            )
+
+        assert exc_info.value.status_code == 503
+        assert "127.0.0.1" not in exc_info.value.detail
+        mock_user_service.create_or_sync_user.assert_not_called()
 
     @pytest.mark.anyio
     async def test_wrong_audience_returns_401(
@@ -327,6 +350,28 @@ class TestUnexpectedFailures:
             )
 
         assert exc_info.value.status_code == 500
+
+    @pytest.mark.anyio
+    async def test_an_unknown_role_name_never_reaches_provisioning(
+        self, mint_token, mock_user_service
+    ):
+        """A misspelt role in the group map must not grant the rest.
+
+        The user is in a correctly mapped group too, so a lookup that
+        skipped the bad name would provision them with "user".
+        """
+        config_service.OKTA_GROUP_ROLE_MAP_STR = json.dumps(
+            {GROUP_USER: "user", GROUP_ADMIN: "admn"}
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(
+                token=mint_token(groups=[GROUP_USER, GROUP_ADMIN]),
+                user_service=mock_user_service,
+            )
+
+        assert exc_info.value.status_code == 500
+        mock_user_service.create_or_sync_user.assert_not_called()
 
     @pytest.mark.anyio
     async def test_missing_okta_config_does_not_leak_the_setting_names(

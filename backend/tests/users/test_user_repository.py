@@ -28,7 +28,11 @@ from src.users.repository.user_repository import UserRepository
 from src.users.user_model import User
 
 
-def _row(user_id: int, email: str) -> User:
+def _row(
+    user_id: int,
+    email: str,
+    deleted_at: datetime.datetime | None = None,
+) -> User:
     """An unattached ORM instance, enough for model_validate.
 
     created_at/updated_at are set explicitly: their defaults are server-side,
@@ -43,6 +47,7 @@ def _row(user_id: int, email: str) -> User:
         roles=["user"],
         created_at=now,
         updated_at=now,
+        deleted_at=deleted_at,
     )
 
 
@@ -124,3 +129,55 @@ class TestGetByEmail:
         assert user is not None
         assert user.id == 3
         assert "need merging" in caplog.text
+
+
+class TestGetByEmailIncludingDeleted:
+    """Provisioning looks deleted rows up too, so it can refuse them."""
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("kwargs", "expected"),
+        [({}, False), ({"include_deleted": True}, True)],
+    )
+    async def test_include_deleted_reaches_the_soft_delete_filter(
+        self, repo, fake_db, kwargs, expected
+    ):
+        """The listener in src/common/events.py reads this option.
+
+        Off by default, so workspace invites and the bootstrap admin lookup
+        keep ignoring deleted rows.
+        """
+        await repo.get_by_email("test.user@example.com", **kwargs)
+
+        options = fake_db.last_statement.get_execution_options()
+        assert options.get("include_deleted") is expected
+
+    @pytest.mark.anyio
+    async def test_live_rows_sort_before_deleted_ones(self, repo, fake_db):
+        """A deleted spelling must never shadow the active account."""
+        await repo.get_by_email("test.user@example.com", include_deleted=True)
+
+        sql = str(fake_db.last_statement).lower()
+        assert "order by users.deleted_at is null desc, users.id" in sql
+
+    @pytest.mark.anyio
+    async def test_a_deleted_spelling_beside_a_live_row_is_not_a_duplicate(
+        self, repo, fake_db, caplog
+    ):
+        """Only live duplicates need merging; this lookup runs per request."""
+        fake_db.rows = [
+            _row(3, "test.user@example.com"),
+            _row(
+                9,
+                "Test.User@example.com",
+                deleted_at=datetime.datetime.now(datetime.UTC),
+            ),
+        ]
+
+        with caplog.at_level("WARNING"):
+            user = await repo.get_by_email(
+                "test.user@example.com", include_deleted=True
+            )
+
+        assert user.id == 3
+        assert "need merging" not in caplog.text
