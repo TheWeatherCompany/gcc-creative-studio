@@ -94,29 +94,21 @@ describe('LoginComponent', () => {
       expect(authService.login).toHaveBeenCalledWith('/workflows/edit/7');
     });
 
-    it('rejects an absolute returnUrl and falls back home', () => {
-      queryParams = {returnUrl: 'https://evil.example.com/phish'};
+    for (const [label, returnUrl] of [
+      ['an absolute', 'https://evil.example.com/phish'],
+      ['a protocol-relative', '//evil.example.com'],
+      ['a backslash-smuggled', '/\\evil.example.com'],
+      ['a login-route', '/login?returnUrl=%2Flogin'],
+      ['a control-character', '/gallery\n/x'],
+    ]) {
+      it(`rejects ${label} returnUrl and falls back home`, () => {
+        queryParams = {returnUrl};
 
-      component.login();
+        component.login();
 
-      expect(authService.login).toHaveBeenCalledWith('/');
-    });
-
-    it('rejects a protocol-relative returnUrl', () => {
-      queryParams = {returnUrl: '//evil.example.com'};
-
-      component.login();
-
-      expect(authService.login).toHaveBeenCalledWith('/');
-    });
-
-    it('rejects a backslash-smuggled returnUrl', () => {
-      queryParams = {returnUrl: '/\\evil.example.com'};
-
-      component.login();
-
-      expect(authService.login).toHaveBeenCalledWith('/');
-    });
+        expect(authService.login).toHaveBeenCalledWith('/');
+      });
+    }
 
     it('keeps the query string on an in-app returnUrl', () => {
       queryParams = {returnUrl: '/galleries?page=2'};
