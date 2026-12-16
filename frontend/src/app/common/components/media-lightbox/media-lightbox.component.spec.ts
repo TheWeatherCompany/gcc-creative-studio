@@ -128,6 +128,56 @@ describe('MediaLightboxComponent', () => {
     expect(component).toBeTruthy();
   });
 
+  describe('favorite toggle', () => {
+    let gallery: {favorite: jasmine.Spy; unfavorite: jasmine.Spy};
+
+    beforeEach(() => {
+      gallery = TestBed.inject(GalleryService) as unknown as typeof gallery;
+      gallery.favorite = jasmine.createSpy('favorite');
+      gallery.unfavorite = jasmine.createSpy('unfavorite');
+      component.mediaItem = {id: 42, isFavorite: false} as any;
+    });
+
+    // The shipped bug: the optimistic flip lit the heart, then the response
+    // overwrote isFavorite with undefined and it went dark until a reload.
+    it('leaves the heart lit after a successful favorite', () => {
+      gallery.favorite.and.returnValue(of(true));
+
+      component.toggleFavorite();
+
+      expect(gallery.favorite).toHaveBeenCalledWith(42);
+      expect(component.isFavorite).toBeTrue();
+      expect(component.isFavoriteUpdating).toBeFalse();
+    });
+
+    it('unfavorites an item that is already a favorite', () => {
+      component.mediaItem!.isFavorite = true;
+      gallery.unfavorite.and.returnValue(of(false));
+
+      component.toggleFavorite();
+
+      expect(gallery.unfavorite).toHaveBeenCalledWith(42);
+      expect(component.isFavorite).toBeFalse();
+    });
+
+    it('reverts the optimistic flip when the request fails', () => {
+      gallery.favorite.and.returnValue(throwError(() => new Error('boom')));
+
+      component.toggleFavorite();
+
+      expect(component.isFavorite).toBeFalse();
+      expect(component.isFavoriteUpdating).toBeFalse();
+    });
+
+    it('ignores a second toggle while one is in flight', () => {
+      component.isFavoriteUpdating = true;
+
+      component.toggleFavorite();
+
+      expect(gallery.favorite).not.toHaveBeenCalled();
+    });
+  });
+
   describe('move to folder', () => {
     beforeEach(() => {
       component.mediaItem = {

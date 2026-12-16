@@ -90,6 +90,12 @@ describe('HeaderComponent', () => {
   });
 
   describe('hidden features', () => {
+    beforeEach(() => {
+      // The nav is only rendered while hovered or pinned on desktop.
+      component.menuFixed = true;
+      fixture.detectChanges();
+    });
+
     const navLabels = (): (string | null)[] =>
       Array.from<HTMLElement>(
         fixture.nativeElement.querySelectorAll('button[aria-label]'),

@@ -19,7 +19,6 @@ import {
   CUSTOM_ELEMENTS_SCHEMA,
   ElementRef,
   EventEmitter,
-  Injector,
   Output,
   inject,
 } from '@angular/core';
@@ -43,7 +42,7 @@ import {By} from '@angular/platform-browser';
 import {Router, provideRouter} from '@angular/router';
 import {of} from 'rxjs';
 import {environment} from '../../../environments/environment';
-import {AppInjector, setAppInjector} from '../../app-injector';
+import {stubAppInjectorGet} from '../../testing/app-injector.testing';
 import {MediaItem} from '../../common/models/media-item.model';
 import {GallerySearchDto} from '../../common/models/search.model';
 import {NotificationService} from '../../common/services/notification.service';
@@ -168,7 +167,6 @@ describe('GenerationsFeedComponent', () => {
   let workspaceState: WorkspaceStateService;
   let router: Router;
   let notifications: jasmine.SpyObj<NotificationService>;
-  let previousInjector: Injector;
   let originalIntersectionObserver: typeof IntersectionObserver;
   let visibility: DocumentVisibilityState;
 
@@ -182,8 +180,7 @@ describe('GenerationsFeedComponent', () => {
       FakeIntersectionObserver as unknown as typeof IntersectionObserver;
 
     notifications = jasmine.createSpyObj('NotificationService', ['show']);
-    previousInjector = AppInjector;
-    setAppInjector({get: () => notifications} as unknown as Injector);
+    stubAppInjectorGet(notifications);
 
     TestBed.configureTestingModule({
       imports: [MatMenuModule, FeedComposerStub],
@@ -209,7 +206,6 @@ describe('GenerationsFeedComponent', () => {
 
   afterEach(() => {
     window.IntersectionObserver = originalIntersectionObserver;
-    setAppInjector(previousInjector);
     httpMock.verify();
   });
 

@@ -53,6 +53,9 @@ import {Workspace, WorkspaceScope} from '../../models/workspace.model';
  * MatDialog and the real WorkspaceStateService, so a broken hand-off between
  * the picker and the switcher fails here rather than in production.
  */
+/** Where WorkspaceStateService keeps the chosen workspace for user '1'. */
+const ACTIVE_KEY = 'cs_active_workspace_id:1';
+
 describe('Workspace picker', () => {
   let fixture: ComponentFixture<WorkspaceSwitcherComponent>;
   let overlay: HTMLElement;
@@ -90,7 +93,7 @@ describe('Workspace picker', () => {
   beforeEach(async () => {
     workspaces = fewWorkspaces();
     guidelineJob$ = new BehaviorSubject<BrandGuidelineModel | null>(null);
-    localStorage.removeItem('activeWorkspaceId');
+    sessionStorage.removeItem(ACTIVE_KEY);
 
     await TestBed.configureTestingModule({
       declarations: [
@@ -127,6 +130,7 @@ describe('Workspace picker', () => {
             activeBrandGuidelineJob$: guidelineJob$,
             clearActiveJob: () => {},
             clearCache: () => {},
+            syncUser: () => {},
             getBrandGuidelineForWorkspace: () => of(null),
           },
         },
@@ -143,7 +147,7 @@ describe('Workspace picker', () => {
 
   afterEach(() => {
     TestBed.inject(MatDialog).closeAll();
-    localStorage.removeItem('activeWorkspaceId');
+    sessionStorage.removeItem(ACTIVE_KEY);
   });
 
   /**
@@ -194,7 +198,7 @@ describe('Workspace picker', () => {
   }));
 
   it('marks only the active workspace as current', fakeAsync(() => {
-    localStorage.setItem('activeWorkspaceId', '4');
+    sessionStorage.setItem(ACTIVE_KEY, '4');
 
     openPicker();
 
@@ -270,7 +274,7 @@ describe('Workspace picker', () => {
   // Invite and Brand guidelines used to sit in the dropdown; the picker's
   // current-workspace bar is now the only way to reach them.
   it('opens the invite modal for the current workspace from the picker', fakeAsync(() => {
-    localStorage.setItem('activeWorkspaceId', '4');
+    sessionStorage.setItem(ACTIVE_KEY, '4');
     openPicker();
 
     clickIn('.invite-action');
@@ -282,7 +286,7 @@ describe('Workspace picker', () => {
   }));
 
   it('does not offer invites on the public workspace', fakeAsync(() => {
-    localStorage.setItem('activeWorkspaceId', '1');
+    sessionStorage.setItem(ACTIVE_KEY, '1');
     openPicker();
 
     const invite = overlay.querySelector('.invite-action') as HTMLButtonElement;
@@ -290,7 +294,7 @@ describe('Workspace picker', () => {
   }));
 
   it('opens brand guidelines for the current workspace from the picker', fakeAsync(() => {
-    localStorage.setItem('activeWorkspaceId', '4');
+    sessionStorage.setItem(ACTIVE_KEY, '4');
     openPicker();
 
     clickIn('.guidelines-action');
@@ -300,7 +304,7 @@ describe('Workspace picker', () => {
   }));
 
   it('shows a processing guideline upload and blocks a second one', fakeAsync(() => {
-    localStorage.setItem('activeWorkspaceId', '4');
+    sessionStorage.setItem(ACTIVE_KEY, '4');
     guidelineJob$.next({status: JobStatus.PROCESSING} as BrandGuidelineModel);
     openPicker();
 

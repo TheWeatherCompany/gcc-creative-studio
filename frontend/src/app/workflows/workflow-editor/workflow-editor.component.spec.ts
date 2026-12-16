@@ -76,7 +76,11 @@ import {WorkflowFolderTreeStore} from './workflow-folder-tree.store';
 import {FolderService} from '../../common/services/folder.service';
 
 /** Captures the folder paths the editor forwards to the history sidebar. */
-@Component({selector: 'app-step-history-sidebar', template: ''})
+@Component({
+  selector: 'app-step-history-sidebar',
+  template: '',
+  standalone: false,
+})
 class StepHistorySidebarStubComponent {
   @Input() folderPaths: FolderPathMap | null = null;
 }

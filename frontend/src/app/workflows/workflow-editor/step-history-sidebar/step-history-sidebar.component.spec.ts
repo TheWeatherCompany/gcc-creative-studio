@@ -42,7 +42,11 @@ function iteration(id: number): StepHistoryEntry {
 }
 
 /** Captures the inputs the sidebar forwards to each details section. */
-@Component({selector: 'app-step-execution-details', template: ''})
+@Component({
+  selector: 'app-step-execution-details',
+  template: '',
+  standalone: false,
+})
 class StepExecutionDetailsStubComponent {
   @Input() showInputs = true;
   @Input() showOutputs = true;

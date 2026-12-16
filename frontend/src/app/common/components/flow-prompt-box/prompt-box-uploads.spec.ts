@@ -14,11 +14,10 @@
  * limitations under the License.
  */
 
-import {Injector} from '@angular/core';
 import {TestBed} from '@angular/core/testing';
 import {MatSnackBar} from '@angular/material/snack-bar';
 import {Subject, of, throwError} from 'rxjs';
-import {setAppInjector} from '../../../app-injector';
+import {useTestBedAppInjector} from '../../../testing/app-injector.testing';
 import {NotificationService} from '../../services/notification.service';
 import {SourceAssetResponseDto} from '../../services/source-asset.service';
 import {
@@ -62,7 +61,7 @@ describe('uploadReferenceFiles', () => {
   }
 
   beforeEach(() => {
-    setAppInjector(TestBed.inject(Injector));
+    useTestBedAppInjector();
     notices = spyOn(TestBed.inject(NotificationService), 'show');
   });
 
