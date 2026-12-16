@@ -20,7 +20,9 @@ import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 
-from src.database_migrations import MIGRATION_LOCK_ID, run_pending_migrations
+# Our run_pending_migrations adds a schema head check after the upgrade, so
+# these lock tests target upgrade_database, which owns the advisory lock.
+from src.database_migrations import MIGRATION_LOCK_ID, upgrade_database
 
 
 @pytest.mark.anyio
@@ -43,7 +45,7 @@ async def test_migration_runner_lock_acquisition_and_release():
             AsyncMock(return_value=mock_process),
         ),
     ):
-        await run_pending_migrations()
+        await upgrade_database()
 
         # Check advisory lock was acquired
         mock_conn.execute.assert_any_call(
@@ -78,7 +80,7 @@ async def test_migration_runner_release_lock_on_failure():
         ),
     ):
         with pytest.raises(RuntimeError) as exc_info:
-            await run_pending_migrations()
+            await upgrade_database()
 
         assert "Database migrations failed." in str(exc_info.value)
 
@@ -103,7 +105,7 @@ async def test_migration_runner_exception_in_lock_acquisition():
         patch("asyncio.create_subprocess_exec") as mock_exec,
     ):
         with pytest.raises(Exception) as exc_info:
-            await run_pending_migrations()
+            await upgrade_database()
 
         assert "Database is unreachable" in str(exc_info.value)
 
@@ -144,7 +146,7 @@ async def test_migration_runner_exception_in_lock_release():
             AsyncMock(return_value=mock_process),
         ),
     ):
-        await run_pending_migrations()
+        await upgrade_database()
 
         # Check lock unlock was attempted
         mock_conn.execute.assert_any_call(
