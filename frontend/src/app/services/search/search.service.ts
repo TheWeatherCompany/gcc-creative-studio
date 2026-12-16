@@ -301,8 +301,36 @@ export class SearchService {
     const url = `${environment.backendURL}/images/active`;
     this.http.get<MediaItem[]>(url).subscribe({
       next: items => {
+        // The endpoint lists a batch as one row per take. Tracked per row they
+        // would each get a card and a toast, so a batch comes back as the one
+        // job it was submitted as.
+        const batches = new Map<string, MediaItem[]>();
+        const singles: MediaItem[] = [];
         for (const item of items ?? []) {
+          if (item.batchId) {
+            batches.set(item.batchId, [
+              ...(batches.get(item.batchId) ?? []),
+              item,
+            ]);
+          } else {
+            singles.push(item);
+          }
+        }
+        for (const item of singles) {
           this.imageJobs.track(item);
+        }
+        for (const rows of batches.values()) {
+          if (rows.length === 1) {
+            this.imageJobs.track(rows[0]);
+            continue;
+          }
+          // Already tracked, from this tab or an earlier restore.
+          if (rows.some(row => this.isTrackedImageJob(row.id))) {
+            continue;
+          }
+          const lead = {...rows[0], batchItems: rows};
+          this.registerBatch(lead);
+          this.imageJobs.track(lead);
         }
       },
       error: err => {
@@ -504,6 +532,19 @@ export class SearchService {
         errorsById: new Map(),
       });
     }
+  }
+
+  /** Whether this id is a tracked job, or one take of a tracked batch. */
+  private isTrackedImageJob(mediaId: number): boolean {
+    if (this.imageJobs.peek(mediaId)) {
+      return true;
+    }
+    for (const batch of this.batches.values()) {
+      if (batch.latestById.has(mediaId)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private fetchImageJob(mediaId: number): Observable<MediaItem> {

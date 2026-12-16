@@ -488,7 +488,13 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
       map(jobs =>
         jobs.map(
           job =>
-            this.galleryService.mapUnifiedItem(job) as unknown as MediaItem,
+            ({
+              ...this.galleryService.mapUnifiedItem(job),
+              // The mapping keeps no batch rows. A multi-take card needs them:
+              // delete, edit, Generate video and Send to VTO pick the take by
+              // its row.
+              batchItems: job.batchItems,
+            }) as unknown as MediaItem,
         ),
       ),
     );

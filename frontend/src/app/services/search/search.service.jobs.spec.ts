@@ -244,6 +244,44 @@ describe('SearchService job tracking', () => {
       expect(jobs.map(job => job.id)).toEqual([3, 4]);
     });
 
+    describe('restoring a multi-take batch', () => {
+      const takes = (...ids: number[]) =>
+        ids.map(id => ({...processingItem(id), batchId: 'batch-a'}));
+
+      it('brings a batch back as one card, not one per take', () => {
+        let jobs: MediaItem[] = [];
+        service.activeImageJobs$.subscribe(next => (jobs = next));
+
+        service.restoreActiveImageJobs();
+        httpMock
+          .expectOne(`${environment.backendURL}/images/active`)
+          .flush([...takes(10, 11, 12, 13), processingItem(20)]);
+
+        expect(jobs.map(job => job.id)).toEqual([20, 10]);
+        expect(jobs[1].batchItems?.map(take => take.id)).toEqual([
+          10, 11, 12, 13,
+        ]);
+      });
+
+      it('adds nothing for a batch this tab is already tracking', () => {
+        let jobs: MediaItem[] = [];
+        service.activeImageJobs$.subscribe(next => (jobs = next));
+        service.startImagenGeneration({} as never).subscribe();
+        httpMock.expectOne(imageGenerateUrl).flush({
+          ...processingItem(10),
+          batchId: 'batch-a',
+          batchItems: takes(10, 11, 12, 13),
+        });
+
+        service.restoreActiveImageJobs();
+        httpMock
+          .expectOne(`${environment.backendURL}/images/active`)
+          .flush(takes(10, 11, 12, 13));
+
+        expect(jobs.map(job => job.id)).toEqual([10]);
+      });
+    });
+
     it('stops polling when image jobs are cleared', fakeAsync(() => {
       service.startImagenGeneration({} as never).subscribe();
       httpMock.expectOne(imageGenerateUrl).flush(processingItem(1));

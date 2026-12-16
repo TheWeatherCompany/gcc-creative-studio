@@ -24,6 +24,7 @@ import {FormsModule} from '@angular/forms';
 import {By} from '@angular/platform-browser';
 
 import {HomeComponent} from './home.component';
+import {GalleryService} from '../gallery/gallery.service';
 import {SearchService} from '../services/search/search.service';
 import {ImageStateService} from '../services/image-state.service';
 import {WorkspaceStateService} from '../services/workspace/workspace-state.service';
@@ -1194,6 +1195,47 @@ describe('HomeComponent', () => {
         mediaIndex: 0,
         role: 'start_frame',
       });
+    });
+
+    it('keeps every take of a batch card, so delete and edit reach the right rows', () => {
+      const take = (id: number) => ({
+        id,
+        status: JobStatus.COMPLETED,
+        presignedUrls: [`https://cdn.example.com/${id}.png`],
+        gcsUris: [`gs://bucket/${id}.png`],
+      });
+      const batchJob: MediaItem = {
+        id: 301,
+        status: JobStatus.COMPLETED,
+        model: NANO_BANANA_3_MODEL_ID,
+        mimeType: 'image/png',
+        workspaceId: 1,
+        presignedUrls: [301, 302, 303, 304].map(
+          id => `https://cdn.example.com/${id}.png`,
+        ),
+        gcsUris: [301, 302, 303, 304].map(id => `gs://bucket/${id}.png`),
+        batchId: 'batch-4',
+        batchItems: [301, 302, 303, 304].map(take),
+      };
+      // The card the user sees is what the page maps the tracked job to.
+      let card: MediaItem | undefined;
+      component.activeImageJobs$.subscribe(jobs => (card = jobs[0]));
+      activeImageJobSubject.next([batchJob]);
+
+      component.openJob(card!);
+
+      component.editResultImage(2);
+      expect(component.parentMediaItemId).toBe(303);
+
+      const gallery = TestBed.inject(GalleryService);
+      const bulkDelete = spyOn(gallery, 'bulkDelete').and.returnValue(
+        of({deleted_count: 4}),
+      );
+      spyOn(window, 'confirm').and.returnValue(true);
+      component.deleteGeneratedMedia();
+      expect(bulkDelete.calls.mostRecent().args[0]).toEqual(
+        [301, 302, 303, 304].map(id => ({id, type: 'media_item'})),
+      );
     });
 
     it('displays completed batch results and stops loading on STOPPED/FAILED', () => {
