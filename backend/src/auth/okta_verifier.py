@@ -42,6 +42,11 @@ LEEWAY_SECONDS = 30
 # intervention here.
 _JWKS_CACHE_KEYS = 16
 
+# Bounds each socket operation of a JWKS fetch. PyJWT's default is 30 seconds,
+# long enough for a stalled tenant to pin every request thread behind it.
+# An outage past this answers 503 (identity_provider.IdentityUnavailable).
+JWKS_FETCH_TIMEOUT_SECONDS = 5
+
 
 class _VerifierState:
     """Holds the lazily-built JWKS client, keyed by the URI it was built for.
@@ -62,6 +67,7 @@ class _VerifierState:
                 jwks_uri,
                 cache_keys=True,
                 max_cached_keys=_JWKS_CACHE_KEYS,
+                timeout=JWKS_FETCH_TIMEOUT_SECONDS,
             )
             self.jwks_uri = jwks_uri
         return self.client

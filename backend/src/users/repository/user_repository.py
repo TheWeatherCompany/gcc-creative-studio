@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 
 from fastapi import Depends
 from sqlalchemy import func, select
@@ -22,6 +23,8 @@ from src.common.dto.pagination_response_dto import PaginationResponseDto
 from src.database import get_db
 from src.users.dto.user_search_dto import UserSearchDto
 from src.users.user_model import User, UserModel
+
+logger = logging.getLogger(__name__)
 
 
 class UserRepository(BaseRepository[User, UserModel]):
@@ -35,7 +38,13 @@ class UserRepository(BaseRepository[User, UserModel]):
         email: str,
         include_deleted: bool = False,
     ) -> UserModel | None:
-        """Finds a single user by their email address (case-insensitive)."""
+        """Finds a single user by their email address (case-insensitive).
+
+        Live rows sort first, so a deleted spelling never shadows an active
+        account, then the oldest. A second live spelling of the same address
+        is logged rather than raised on: failing a sign-in over it would read
+        as an outage, when the fix is to merge the rows out of hours.
+        """
         normalized_email = email.strip().lower()
         result = await self.db.execute(
             select(self.model)
@@ -43,13 +52,20 @@ class UserRepository(BaseRepository[User, UserModel]):
             .order_by(
                 self.model.deleted_at.is_(None).desc(), self.model.id.asc()
             )
-            .limit(1)
             .execution_options(include_deleted=include_deleted),
         )
-        user = result.scalars().first()
-        if not user:
+        users = result.scalars().all()
+        if not users:
             return None
-        return self.schema.model_validate(user)
+        if len(users) > 1 and users[1].deleted_at is None:
+            logger.warning(
+                "%d rows share the address %s under different spellings. "
+                "Using the oldest, id=%s; the duplicates need merging.",
+                len(users),
+                email,
+                users[0].id,
+            )
+        return self.schema.model_validate(users[0])
 
     async def query(
         self,

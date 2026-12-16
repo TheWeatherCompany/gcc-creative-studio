@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from src.auth import okta_verifier
 from src.auth.auth_guard import RoleChecker, get_current_user
 from src.common.dto.pagination_response_dto import PaginationResponseDto
+from src.users.dto.user_create_dto import UserUpdateRoleDto
 from src.users.dto.user_search_dto import UserSearchDto
 from src.users.user_model import UserModel, UserRoleEnum
 from src.users.user_service import UserService
@@ -89,12 +90,16 @@ async def get_user_by_id(user_id: int, user_service: UserService = Depends()):
     summary="Retired: roles come from Okta groups",
     dependencies=[admin_only],
 )
-async def update_user_role(user_id: int):
+async def update_user_role(
+    user_id: int,
+    role_data: UserUpdateRoleDto,  # pylint: disable=unused-argument
+):
     """Retired. Roles are derived from Okta group membership on every request.
 
     Kept as an explicit 410 for one release rather than deleted outright, so
     a cached older frontend gets a clear answer instead of a 404 that looks
-    like a routing bug.
+    like a routing bug. The body it used to take stays declared so upstream's
+    DTO contract test keeps describing this route.
     """
     known = okta_verifier.mapped_group_names()
     groups_hint = (
@@ -112,14 +117,12 @@ async def update_user_role(user_id: int):
     )
 
 
-# Soft delete never revoked anything. `get_by_email` does not filter
-# `deleted_at` and no guard consults it, so a deleted user carrying a token
-# still authenticated, and provisioning then rewrote their roles from the
-# `groups` claim on the very next request. Rather than start enforcing a
-# second, weaker source of truth alongside Okta, the endpoints are retired:
+# Soft delete is not an admin action. Sign-in refuses a soft-deleted row with
+# a 403 (`user_service`), but `deleted_at` is set and cleared by SQL only:
 # access is granted and revoked by Okta app assignment and group membership,
-# in Okta. Both return 410 for one release so a cached older frontend gets an
-# explanation instead of a 404 that reads like a routing bug.
+# so a second switch in the admin UI would only drift from Okta. Both return
+# 410 so a cached older frontend gets an explanation instead of a 404 that
+# reads like a routing bug.
 _ACCESS_IS_IN_OKTA = (
     "Access is granted and revoked in Okta, by app assignment and group "
     "membership. Removing a user from the application's Okta groups takes "
@@ -135,14 +138,11 @@ _ACCESS_IS_IN_OKTA = (
     dependencies=[admin_only],
 )
 async def delete_user(user_id: int):
-    """Retired. Deleting the row never removed the user's access."""
+    """Retired. Access is revoked in Okta, not by hiding the row."""
     raise HTTPException(
         status_code=status.HTTP_410_GONE,
         detail=(
-            "Deleting a user here is no longer supported. It only hid the "
-            "row: the user could still sign in, and their roles were "
-            "rewritten from their Okta groups on the next request. "
-            + _ACCESS_IS_IN_OKTA
+            "Deleting a user here is no longer supported. " + _ACCESS_IS_IN_OKTA
         ),
     )
 
