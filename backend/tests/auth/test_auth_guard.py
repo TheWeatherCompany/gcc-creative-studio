@@ -12,35 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ast
 import json
 import logging
+import pathlib
 import time
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import Depends, FastAPI, HTTPException
-from fastapi.testclient import TestClient
-from firebase_admin import auth
-from firebase_admin.exceptions import FirebaseError
-from google.auth import crypt as google_auth_crypt
-from google.auth import exceptions as google_auth_exceptions
-from google.auth import jwt as google_auth_jwt
 import pytest
 import requests
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.testclient import TestClient
 
-from src.auth.auth_guard import (
-    RoleChecker,
-    clear_post_auth_hooks,
-    get_current_user,
-    get_post_auth_hooks,
-    is_agent_request,
-    register_post_auth_hook,
-)
+from src.auth import identity_provider, okta_verifier
+from src.auth.auth_guard import RoleChecker, get_current_user
 from src.config.config_service import config_service
 from src.users.user_model import UserModel, UserRoleEnum
 from src.users.user_service import UserService
+from tests.auth.conftest import (
+    GROUP_ADMIN,
+    GROUP_UNMAPPED,
+    GROUP_USER,
+    OMIT,
+)
+
+GOOGLE_ACCESS_TOKEN = "ya29" + ".fake_access_token_secret"
 
 
 @pytest.fixture(name="mock_user_service")
@@ -57,326 +54,140 @@ def fixture_mock_user_service():
 
 @pytest.fixture(name="mock_request")
 def fixture_mock_request():
-    class MockRequest:
-        def __init__(self, headers=None):
-            self.headers = headers or {}
+    """A request with no agent header, as the browser sends."""
+    request = MagicMock(spec=Request)
+    request.headers = {}
+    return request
 
-    return MockRequest()
+
+@pytest.fixture(name="agents_disabled", autouse=True)
+def fixture_agents_disabled(monkeypatch):
+    """The shipped default; tests that need agents on say so."""
+    monkeypatch.setattr(config_service, "ENABLE_AGENTS", False)
 
 
-def _make_rsa_cert_and_tokens() -> tuple[str, str, str]:
-    """Generates an ephemeral RSA keypair and signed valid/expired OIDC JWTs."""
-    private_key = rsa.generate_private_key(
-        public_exponent=65537,
-        key_size=2048,
-    )
-    private_pem = private_key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
-    public_pem = (
-        private_key.public_key()
-        .public_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PublicFormat.SubjectPublicKeyInfo,
-        )
-        .decode("ascii")
-    )
-    signer = google_auth_crypt.RSASigner.from_string(
-        private_pem, key_id="test-kid"
-    )
-    now = int(time.time())
-    base_claims = {
-        "iss": "https://accounts.google.com",
-        "aud": "test-client-id",
-        "email": "user@example.com",
-        "name": "RSA User",
-        "hd": "example.com",
-    }
-    valid_jwt = google_auth_jwt.encode(
-        signer, {**base_claims, "iat": now - 60, "exp": now + 3600}
-    ).decode("ascii")
-    expired_jwt = google_auth_jwt.encode(
-        signer, {**base_claims, "iat": now - 7200, "exp": now - 3600}
-    ).decode("ascii")
-    return public_pem, valid_jwt, expired_jwt
+@pytest.fixture(name="protected_client")
+def fixture_protected_client(mock_user_service):
+    """A route behind the real guard, so headers are parsed as in prod."""
+    app = FastAPI()
+    app.dependency_overrides[UserService] = lambda: mock_user_service
+
+    @app.get("/protected")
+    async def protected(user: UserModel = Depends(get_current_user)):
+        return {"email": user.email}
+
+    return TestClient(app)
 
 
 class TestGetCurrentUser:
-    """Tests for get_current_user dependency."""
+    """Tests for get_current_user.
 
-    @pytest.fixture(autouse=True)
-    def reset_auth_config(self, monkeypatch):
-        monkeypatch.setattr(config_service, "ENVIRONMENT", "local")
-        monkeypatch.setattr(config_service, "ALLOWED_ORGS_STR", "")
-        monkeypatch.setattr(config_service, "ALLOWED_EMAILS_STR", "")
-        monkeypatch.setattr(
-            config_service, "GOOGLE_TOKEN_AUDIENCE", "test-client-id"
-        )
-        saved_hooks = get_post_auth_hooks()
-        clear_post_auth_hooks()
-        token_reset = is_agent_request.set(False)
-        try:
-            yield
-        finally:
-            is_agent_request.reset(token_reset)
-            clear_post_auth_hooks()
-            for hook in saved_hooks:
-                register_post_auth_hook(hook)
+    These drive real signed tokens through the real verifier; only the JWKS
+    fetch and the user service are stubbed.
+    """
 
     @pytest.mark.anyio
-    @patch("src.auth.auth_guard.auth.verify_id_token")
-    async def test_get_current_user_local_success(
-        self, mock_verify, mock_user_service, mock_request
+    async def test_valid_token_provisions_user(
+        self, mint_token, mock_user_service, mock_request
     ):
-        config_service.ENVIRONMENT = "local"
-        config_service.ALLOWED_ORGS_STR = ""
-        mock_verify.return_value = {
-            "email": "test@example.com",
-            "name": "Test User",
-            "picture": "http://example.com/pic.jpg",
-            "hd": "example.com",
-        }
-
         user = await get_current_user(
             request=mock_request,
-            token="valid_token",
+            token=mint_token(),
             user_service=mock_user_service,
         )
 
         assert user.email == "test@example.com"
-        assert user.name == "Test User"
         mock_user_service.create_user_if_not_exists.assert_called_once_with(
             email="test@example.com",
             name="Test User",
             picture="http://example.com/pic.jpg",
+            roles=["user"],
         )
 
     @pytest.mark.anyio
-    @patch("src.auth.auth_guard.auth.verify_id_token")
-    async def test_get_current_user_no_email(
-        self, mock_verify, mock_user_service, mock_request
+    @pytest.mark.parametrize(
+        ("groups", "expected_roles"),
+        [
+            ([GROUP_ADMIN, GROUP_USER], ["admin", "user"]),
+            ([GROUP_USER, GROUP_UNMAPPED], ["user"]),
+            ([GROUP_ADMIN], ["admin"]),
+        ],
+    )
+    async def test_roles_come_from_the_groups_claim(
+        self,
+        mint_token,
+        mock_user_service,
+        mock_request,
+        groups,
+        expected_roles,
     ):
-        config_service.ENVIRONMENT = "local"
-        mock_verify.return_value = {"name": "Test User"}
+        """The token decides the roles; unmapped groups are ignored."""
+        await get_current_user(
+            request=mock_request,
+            token=mint_token(groups=groups),
+            user_service=mock_user_service,
+        )
 
+        _, kwargs = mock_user_service.create_user_if_not_exists.call_args
+        assert kwargs["roles"] == expected_roles
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("groups", [[GROUP_UNMAPPED], [], OMIT])
+    async def test_no_role_conferring_group_returns_403(
+        self, mint_token, mock_user_service, mock_request, groups
+    ):
+        """The backstop that replaces upstream's ALLOWED_* allowlist.
+
+        Reachable by assigning the Okta app to an individual rather than to a
+        group. It must not fall through to a default 'user' role.
+        """
         with pytest.raises(HTTPException) as exc_info:
             await get_current_user(
                 request=mock_request,
-                token="valid_token",
+                token=mint_token(groups=groups),
                 user_service=mock_user_service,
             )
 
         assert exc_info.value.status_code == 403
-        assert "User identity could not be confirmed" in exc_info.value.detail
+        assert "Ask an administrator" in exc_info.value.detail
+        assert GROUP_USER in exc_info.value.detail
+        mock_user_service.create_user_if_not_exists.assert_not_called()
 
     @pytest.mark.anyio
-    @patch("src.auth.auth_guard.auth.verify_id_token")
-    async def test_get_current_user_allowed_orgs_fail(
-        self, mock_verify, mock_user_service, mock_request
+    async def test_allowlist_settings_and_hd_are_not_consulted(
+        self, mint_token, mock_user_service, mock_request, monkeypatch
     ):
-        config_service.ENVIRONMENT = "local"
-        config_service.ALLOWED_ORGS_STR = "allowed.com"
-        mock_verify.return_value = {
-            "email": "test@example.com",
-            "name": "Test User",
-            "hd": "forbidden.com",
-        }
+        """Okta assignment is the allowlist, so a set ALLOWED_* changes nothing.
 
-        with pytest.raises(HTTPException) as exc_info:
-            await get_current_user(
-                request=mock_request,
-                token="valid_token",
-                user_service=mock_user_service,
-            )
-
-        assert exc_info.value.status_code == 401
-        assert (
-            exc_info.value.detail
-            == "User is not authorized to access this application."
+        Okta tokens carry no `hd`, so honouring ALLOWED_ORGS would lock out
+        every user the moment someone set it.
+        """
+        monkeypatch.setattr(
+            config_service, "ALLOWED_ORGS_STR", "other-company.com"
         )
-
-    @pytest.mark.anyio
-    @patch("src.auth.auth_guard.auth.verify_id_token")
-    async def test_mixed_case_allowed_email_admits_lowercase_token_email(
-        self, mock_verify, mock_user_service, mock_request
-    ):
-        config_service.ALLOWED_EMAILS_STR = "Test@Example.COM"
-        mock_verify.return_value = {
-            "email": "test@example.com",
-            "name": "Test User",
-        }
+        monkeypatch.setattr(
+            config_service, "ALLOWED_EMAILS_STR", "someone@else.com"
+        )
 
         user = await get_current_user(
             request=mock_request,
-            token="valid_token",
-            user_service=mock_user_service,
-        )
-
-        assert user is not None
-
-    @pytest.mark.anyio
-    @patch("src.auth.auth_guard.auth.verify_id_token")
-    async def test_allowed_org_matches_hd_claim_case_insensitively(
-        self, mock_verify, mock_user_service, mock_request
-    ):
-        config_service.ALLOWED_ORGS_STR = "Example.com"
-        mock_verify.return_value = {
-            "email": "test@example.com",
-            "name": "Test User",
-            "hd": "EXAMPLE.COM",
-        }
-
-        user = await get_current_user(
-            request=mock_request,
-            token="valid_token",
-            user_service=mock_user_service,
-        )
-
-        assert user is not None
-
-    @pytest.mark.anyio
-    @patch("src.auth.auth_guard.auth.verify_id_token")
-    async def test_allowed_orgs_rejects_token_without_hd_claim(
-        self, mock_verify, mock_user_service, mock_request
-    ):
-        config_service.ALLOWED_ORGS_STR = "example.com"
-        mock_verify.return_value = {
-            "email": "test@example.com",
-            "name": "Test User",
-        }
-
-        with pytest.raises(HTTPException) as exc_info:
-            await get_current_user(
-                request=mock_request,
-                token="valid_token",
-                user_service=mock_user_service,
-            )
-
-        assert exc_info.value.status_code == 401
-
-    def test_allowlist_properties_are_lowercased_and_trimmed(self):
-        config_service.ALLOWED_EMAILS_STR = " Bob@X.com , ,alice@y.org"
-        config_service.ALLOWED_ORGS_STR = "Example.COM, other.org ,"
-
-        assert config_service.ALLOWED_EMAILS == {"bob@x.com", "alice@y.org"}
-        assert config_service.ALLOWED_ORGS == {"example.com", "other.org"}
-
-    @pytest.mark.anyio
-    @patch("src.auth.auth_guard.auth.verify_id_token")
-    async def test_get_current_user_allowed_emails_fail(
-        self, mock_verify, mock_user_service, mock_request, caplog
-    ):
-        config_service.ENVIRONMENT = "local"
-        config_service.ALLOWED_EMAILS_STR = "allowed@example.com"
-        mock_verify.return_value = {
-            "email": "denied@example.com",
-            "name": "Denied User",
-            "hd": "example.com",
-        }
-
-        with (
-            caplog.at_level(logging.WARNING, logger="src.auth.auth_guard"),
-            pytest.raises(HTTPException) as exc_info,
-        ):
-            await get_current_user(
-                request=mock_request,
-                token="valid_token",
-                user_service=mock_user_service,
-            )
-
-        assert exc_info.value.status_code == 401
-        assert (
-            exc_info.value.detail
-            == "User is not authorized to access this application."
-        )
-        assert "denied@example.com" in caplog.text
-        assert [
-            r.levelno
-            for r in caplog.records
-            if r.name == "src.auth.auth_guard" and r.levelno == logging.WARNING
-        ] == [logging.WARNING]
-
-    @pytest.mark.anyio
-    @patch("src.auth.auth_guard.auth.verify_id_token")
-    async def test_get_current_user_allowed_emails_and_orgs_case_insensitive(
-        self, mock_verify, mock_user_service, mock_request, mock_user
-    ):
-        config_service.ENVIRONMENT = "local"
-        config_service.ALLOWED_EMAILS_STR = "Partner@External.ORG"
-        config_service.ALLOWED_ORGS_STR = "Allowed.COM"
-        mock_user_service.create_user_if_not_exists.return_value = mock_user
-
-        mock_verify.return_value = {
-            "email": "partner@external.org",
-            "name": "Partner User",
-            "hd": "external.org",
-        }
-        result_email = await get_current_user(
-            request=mock_request,
-            token="valid_token",
-            user_service=mock_user_service,
-        )
-        assert result_email == mock_user
-
-        mock_verify.return_value = {
-            "email": "Teammate@Allowed.com",
-            "name": "Teammate User",
-            "hd": "ALLOWED.com",
-        }
-        result_org = await get_current_user(
-            request=mock_request,
-            token="valid_token",
-            user_service=mock_user_service,
-        )
-        assert result_org == mock_user
-
-    @pytest.mark.anyio
-    @patch("src.auth.auth_guard.id_token.verify_oauth2_token")
-    @patch("src.auth.auth_guard.auth.verify_id_token")
-    async def test_local_expired_firebase_falls_back_to_oidc_success(
-        self, mock_verify_fb, mock_verify_oidc, mock_user_service, mock_request
-    ):
-        config_service.ENVIRONMENT = "local"
-        mock_verify_fb.side_effect = auth.ExpiredIdTokenError(
-            "Firebase token expired", cause=None
-        )
-        mock_verify_oidc.return_value = {
-            "email": "user@example.com",
-            "name": "Example User",
-            "picture": "http://example.com/pic.jpg",
-            "hd": "example.com",
-        }
-
-        user = await get_current_user(
-            request=mock_request,
-            token="oidc_token",
+            token=mint_token(hd="some-other-company.com"),
             user_service=mock_user_service,
         )
 
         assert user.email == "test@example.com"
-        mock_verify_oidc.assert_called_once()
-        assert mock_verify_oidc.call_args.kwargs["audience"] == "test-client-id"
 
     @pytest.mark.anyio
-    @patch("src.auth.auth_guard.id_token.verify_oauth2_token")
-    @patch("src.auth.auth_guard.auth.verify_id_token")
-    async def test_local_expired_firebase_wins_over_oidc_invalid_401(
-        self, mock_verify_fb, mock_verify_oidc, mock_user_service, mock_request
+    async def test_expired_token_returns_401(
+        self, mint_token, mock_user_service, mock_request
     ):
-        config_service.ENVIRONMENT = "local"
-        mock_verify_fb.side_effect = auth.ExpiredIdTokenError(
-            "Firebase token expired", cause=None
-        )
-        mock_verify_oidc.side_effect = google_auth_exceptions.InvalidValue(
-            "Wrong audience"
-        )
+        now = int(time.time())
+        token = mint_token(iat=now - 7200, exp=now - 3600)
 
         with pytest.raises(HTTPException) as exc_info:
             await get_current_user(
                 request=mock_request,
-                token="expired_token",
+                token=token,
                 user_service=mock_user_service,
             )
 
@@ -384,392 +195,239 @@ class TestGetCurrentUser:
         assert exc_info.value.detail == "Authentication token has expired."
 
     @pytest.mark.anyio
-    @patch("src.auth.auth_guard.id_token.verify_oauth2_token")
-    @patch("src.auth.auth_guard.auth.verify_id_token")
-    async def test_local_firebase_cert_fetch_error_returns_503(
-        self, mock_verify_fb, mock_verify_oidc, mock_user_service, mock_request
+    async def test_unreachable_key_set_returns_503_not_401(
+        self, jwks_endpoint, mint_token, mock_user_service, mock_request
     ):
-        config_service.ENVIRONMENT = "local"
-        mock_verify_fb.side_effect = auth.CertificateFetchError(
-            "cert fetch failed", cause=None
-        )
-        mock_verify_oidc.side_effect = google_auth_exceptions.MalformedError(
-            "Wrong number of segments"
-        )
+        """The frontend answers a 401 by signing in again.
+
+        A JWKS outage answered with a 401 sends every user round the login
+        loop for as long as it lasts. The response must not carry the JWKS
+        URL either: this path is reachable without credentials.
+        """
+        jwks_endpoint.behave("status_503")
 
         with pytest.raises(HTTPException) as exc_info:
             await get_current_user(
                 request=mock_request,
-                token="firebase-jwt",
+                token=mint_token(),
                 user_service=mock_user_service,
             )
 
         assert exc_info.value.status_code == 503
-        assert (
-            exc_info.value.detail
-            == "Failed to contact Google authentication server."
-        )
+        assert "127.0.0.1" not in exc_info.value.detail
+        mock_user_service.create_user_if_not_exists.assert_not_called()
 
     @pytest.mark.anyio
-    @patch("src.auth.auth_guard.id_token.verify_oauth2_token")
-    @patch("src.auth.auth_guard.auth.verify_id_token")
-    async def test_local_firebase_error_surfaces_oidc_transport_503(
-        self, mock_verify_fb, mock_verify_oidc, mock_user_service, mock_request
+    async def test_hanging_key_set_returns_503_within_the_bound(
+        self,
+        jwks_endpoint,
+        mint_token,
+        mock_user_service,
+        mock_request,
+        monkeypatch,
     ):
-        config_service.ENVIRONMENT = "local"
-        mock_verify_fb.side_effect = auth.InvalidIdTokenError(
-            "Not a Firebase token"
-        )
-        mock_verify_oidc.side_effect = google_auth_exceptions.TransportError(
-            "Connection timed out to oauth2.googleapis.com"
-        )
+        """A JWKS endpoint that accepts and never answers must not pin the
+        request for PyJWT's 30-second default.
+
+        The server holds the connection for 5 seconds, so a fetch without
+        the bound takes at least that long; with it, well under.
+        """
+        monkeypatch.setattr(okta_verifier, "JWKS_FETCH_TIMEOUT_SECONDS", 0.5)
+        okta_verifier.reset_jwks_client()
+        token = mint_token()
+        jwks_endpoint.behave("hang")
+        started = time.monotonic()
 
         with pytest.raises(HTTPException) as exc_info:
             await get_current_user(
                 request=mock_request,
-                token="oidc_token",
+                token=token,
                 user_service=mock_user_service,
             )
 
         assert exc_info.value.status_code == 503
-        assert (
-            exc_info.value.detail
-            == "Failed to contact Google authentication server."
-        )
+        assert time.monotonic() - started < 3
 
     @pytest.mark.anyio
     @pytest.mark.parametrize(
-        ("oidc_exc", "expected_detail"),
+        "claims",
         [
-            (
-                google_auth_exceptions.InvalidValue(
-                    "Token expired, 1700000000 < 1700000500"
-                ),
-                "Authentication token has expired.",
-            ),
-            (
-                ValueError("EXPIRED signature window"),
-                "Authentication token has expired.",
-            ),
-            (
-                google_auth_exceptions.MalformedError(
-                    "Wrong number of segments in token: raw_secret"
-                ),
-                "Invalid authentication token.",
-            ),
-            (
-                ValueError("Wrong recipient, expected test-client-id"),
-                "Invalid authentication token.",
-            ),
-            (
-                google_auth_exceptions.GoogleAuthError("Wrong issuer"),
-                "Invalid authentication token.",
-            ),
+            {"aud": "0oaSomeOtherApp"},
+            {"iss": "https://attacker.okta.com"},
         ],
     )
-    @patch("src.auth.auth_guard.id_token.verify_oauth2_token")
-    @patch("src.auth.auth_guard.auth.verify_id_token")
-    async def test_non_local_oidc_errors_map_to_401_and_log_once(
-        self,
-        mock_verify_fb,
-        mock_verify_oidc,
-        mock_user_service,
-        mock_request,
-        caplog,
-        oidc_exc,
-        expected_detail,
+    async def test_token_for_another_audience_or_issuer_returns_401(
+        self, mint_token, mock_user_service, mock_request, claims
     ):
-        config_service.ENVIRONMENT = "prod"
-        mock_verify_oidc.side_effect = oidc_exc
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(
+                request=mock_request,
+                token=mint_token(**claims),
+                user_service=mock_user_service,
+            )
 
-        with caplog.at_level(logging.INFO, logger="src.auth.auth_guard"):
-            with pytest.raises(HTTPException) as exc_info:
-                await get_current_user(
-                    request=mock_request,
-                    token="bad_oidc_token",
-                    user_service=mock_user_service,
-                )
-
-        mock_verify_fb.assert_not_called()
-        mock_verify_oidc.assert_called_once()
-        assert mock_verify_oidc.call_args.kwargs["audience"] == "test-client-id"
         assert exc_info.value.status_code == 401
-        assert exc_info.value.detail == expected_detail
-        auth_levels = [
-            r.levelno for r in caplog.records if r.name == "src.auth.auth_guard"
-        ]
-        assert auth_levels == [logging.WARNING]
+        assert exc_info.value.detail == "Invalid authentication token."
 
     @pytest.mark.anyio
-    @patch("src.auth.auth_guard.id_token.verify_oauth2_token")
-    async def test_non_local_oidc_transport_error_returns_503(
-        self, mock_verify_oidc, mock_user_service, mock_request, caplog
+    async def test_bad_signature_returns_401(
+        self, mint_token, mock_user_service, mock_request
     ):
-        config_service.ENVIRONMENT = "prod"
-        mock_verify_oidc.side_effect = google_auth_exceptions.TransportError(
-            "Metadata server 169.254.169.254 unreachable"
+        attacker_key = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048
         )
 
-        with caplog.at_level(logging.INFO, logger="src.auth.auth_guard"):
-            with pytest.raises(HTTPException) as exc_info:
-                await get_current_user(
-                    request=mock_request,
-                    token="valid_oidc_token",
-                    user_service=mock_user_service,
-                )
-
-        assert exc_info.value.status_code == 503
-        assert (
-            exc_info.value.detail
-            == "Failed to contact Google authentication server."
-        )
-        auth_levels = [
-            r.levelno for r in caplog.records if r.name == "src.auth.auth_guard"
-        ]
-        assert auth_levels == [logging.WARNING]
-
-    @pytest.mark.anyio
-    async def test_real_google_auth_library_valid_expired_malformed_and_503(
-        self, mock_user_service, mock_request, caplog
-    ):
-        config_service.ENVIRONMENT = "prod"
-        public_pem, valid_jwt, expired_jwt = _make_rsa_cert_and_tokens()
-        certs_payload = json.dumps({"test-kid": public_pem}).encode("utf-8")
-
-        def ok_transport():
-            return lambda _url, method="GET": SimpleNamespace(
-                status=200, data=certs_payload
-            )
-
-        with patch(
-            "src.auth.auth_guard.google_auth_requests.Request",
-            side_effect=ok_transport,
-        ):
-            user = await get_current_user(
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(
                 request=mock_request,
-                token=valid_jwt,
+                token=mint_token(key=attacker_key),
                 user_service=mock_user_service,
             )
-            assert user.email == "test@example.com"
 
-            caplog.clear()
-            with caplog.at_level(logging.INFO, logger="src.auth.auth_guard"):
-                with pytest.raises(HTTPException) as expired_exc:
-                    await get_current_user(
-                        request=mock_request,
-                        token=expired_jwt,
-                        user_service=mock_user_service,
-                    )
-            assert expired_exc.value.status_code == 401
-            assert (
-                expired_exc.value.detail == "Authentication token has expired."
-            )
-            assert [
-                r.levelno
-                for r in caplog.records
-                if r.name == "src.auth.auth_guard"
-            ] == [logging.WARNING]
+        assert exc_info.value.status_code == 401
 
-            # Single-segment / bad-header tokens trigger google-auth's segment
-            # messages without echoing the full token; logs must redact them.
-            for bad_token, leaked_fragment, expected_reason in (
-                (
-                    "opaque-secret-token",
-                    "opaque-secret-token",
-                    "Wrong number of segments",
-                ),
-                (
-                    "bm90LWpzb24.e30.c2ln",
-                    "bm90LWpzb24",
-                    "Can't parse segment",
-                ),
-            ):
-                caplog.clear()
-                with caplog.at_level(
-                    logging.INFO, logger="src.auth.auth_guard"
-                ):
-                    with pytest.raises(HTTPException) as bad_exc:
-                        await get_current_user(
-                            request=mock_request,
-                            token=bad_token,
-                            user_service=mock_user_service,
-                        )
-                assert bad_exc.value.status_code == 401
-                assert bad_exc.value.detail == "Invalid authentication token."
-                assert leaked_fragment not in caplog.text
-                assert "[REDACTED]" in caplog.text
-                assert expected_reason in caplog.text
-                assert [
-                    r.levelno
-                    for r in caplog.records
-                    if r.name == "src.auth.auth_guard"
-                ] == [logging.WARNING]
-
-        def failing_transport():
-            return lambda _url, method="GET": SimpleNamespace(
-                status=503, data=b"upstream down"
+    @pytest.mark.anyio
+    async def test_missing_email_returns_403(
+        self, mint_token, mock_user_service, mock_request
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(
+                request=mock_request,
+                token=mint_token(email=OMIT),
+                user_service=mock_user_service,
             )
 
-        with patch(
-            "src.auth.auth_guard.google_auth_requests.Request",
-            side_effect=failing_transport,
-        ):
-            with pytest.raises(HTTPException) as outage_exc:
-                await get_current_user(
-                    request=mock_request,
-                    token=valid_jwt,
-                    user_service=mock_user_service,
-                )
-        assert outage_exc.value.status_code == 503
-        assert (
-            outage_exc.value.detail
-            == "Failed to contact Google authentication server."
-        )
+        assert exc_info.value.status_code == 403
+        assert "User identity could not be confirmed" in exc_info.value.detail
 
     @pytest.mark.anyio
     @pytest.mark.parametrize(
-        "downstream_exc",
+        ("secret_reason", "kept"),
         [
-            ValueError("DB duplicate key constraint leaked_row_id"),
-            RuntimeError("DB connection refused on 10.0.0.5"),
+            (
+                "Token has wrong signature: "
+                "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+                "Token has wrong signature",
+            ),
+            (
+                "Wrong number of segments in AbCdEfGhIjKlMnOpQrStUvWxYz123456",
+                "Wrong number of segments",
+            ),
         ],
     )
-    @patch("src.auth.auth_guard.id_token.verify_oauth2_token")
-    async def test_downstream_user_service_errors_still_return_500(
-        self,
-        mock_verify_oidc,
-        mock_user_service,
-        mock_request,
-        downstream_exc,
+    async def test_rejection_log_keeps_the_reason_and_redacts_secrets(
+        self, mock_user_service, mock_request, caplog, secret_reason, kept
     ):
-        config_service.ENVIRONMENT = "prod"
-        mock_verify_oidc.return_value = {
-            "email": "user@example.com",
-            "name": "Example User",
-            "hd": "example.com",
-        }
-        mock_user_service.create_user_if_not_exists.side_effect = downstream_exc
-
-        with pytest.raises(HTTPException) as exc_info:
+        with (
+            patch(
+                "src.auth.auth_guard.identity_provider.verify",
+                side_effect=identity_provider.InvalidIdentity(secret_reason),
+            ),
+            caplog.at_level(logging.WARNING, logger="src.auth.auth_guard"),
+            pytest.raises(HTTPException) as exc_info,
+        ):
             await get_current_user(
                 request=mock_request,
-                token="valid_oidc_token",
+                token="bad-token",
                 user_service=mock_user_service,
             )
 
-        assert exc_info.value.status_code == 500
-        assert (
-            exc_info.value.detail
-            == "An unexpected error occurred during authentication."
-        )
+        assert exc_info.value.status_code == 401
+        assert kept in caplog.text
+        assert "eyJhbGciOiJSUzI1NiJ9" not in caplog.text
+        assert "AbCdEfGhIjKlMnOpQrStUvWxYz123456" not in caplog.text
 
-    @patch("src.auth.auth_guard.id_token.verify_oauth2_token")
-    def test_fastapi_route_oidc_headers_and_agent_flag(
-        self, mock_verify_oidc, mock_user_service
+
+class TestAgentCredentialsRefused:
+    """With ENABLE_AGENTS off, upstream's agent paths authenticate nobody.
+
+    Upstream sends any `ya29.` bearer to Google's tokeninfo and takes the
+    token in `X-User-Authorization` in place of the bearer, then
+    JIT-provisions whoever it names. Neither has an Okta assignment behind
+    it. Both must be refused before anything is verified, so tokeninfo is
+    patched and must never be called.
+    """
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"Authorization": f"Bearer {GOOGLE_ACCESS_TOKEN}"},
+            {"Authorization": f"bearer {GOOGLE_ACCESS_TOKEN}"},
+            {"X-User-Authorization": f"Bearer {GOOGLE_ACCESS_TOKEN}"},
+            {"X-User-Authorization": "Bearer {okta}"},
+            {
+                "Authorization": "Bearer {okta}",
+                "X-User-Authorization": "Bearer {okta}",
+            },
+        ],
+        ids=[
+            "ya29-bearer",
+            "ya29-lowercase-scheme",
+            "agent-header-google-token",
+            "agent-header-valid-okta-token",
+            "agent-header-beside-valid-bearer",
+        ],
+    )
+    def test_agent_credentials_get_401_without_tokeninfo(
+        self, protected_client, mock_user_service, mint_token, headers
     ):
-        config_service.ENVIRONMENT = "prod"
-        mini_app = FastAPI()
-        mini_app.dependency_overrides[UserService] = lambda: mock_user_service
+        okta_token = mint_token()
+        headers = {k: v.format(okta=okta_token) for k, v in headers.items()}
 
-        @mini_app.get("/protected")
-        async def protected(user: UserModel = Depends(get_current_user)):
-            return {
-                "email": user.email,
-                "is_agent": is_agent_request.get(),
-            }
+        with patch("requests.get") as tokeninfo:
+            response = protected_client.get("/protected", headers=headers)
 
-        client = TestClient(mini_app)
-
-        missing_resp = client.get("/protected")
-        assert missing_resp.status_code == 401
-        assert missing_resp.json() == {
-            "detail": "Missing authentication token."
+        assert response.status_code == 401
+        assert response.json() == {
+            "detail": "Agent authentication is not enabled."
         }
+        tokeninfo.assert_not_called()
+        mock_user_service.create_user_if_not_exists.assert_not_called()
 
-        mock_verify_oidc.side_effect = google_auth_exceptions.InvalidValue(
-            "Token expired, 1700000000 < 1700000100"
-        )
-        auth_expired = client.get(
-            "/protected", headers={"Authorization": "Bearer expired-jwt"}
-        )
-        assert auth_expired.status_code == 401
-        assert auth_expired.json() == {
-            "detail": "Authentication token has expired."
-        }
-
-        mock_verify_oidc.side_effect = None
-        mock_verify_oidc.return_value = {
-            "email": "test@example.com",
-            "name": "Test User",
-            "hd": "example.com",
-        }
-        agent_ok = client.get(
-            "/protected",
-            headers={"X-User-Authorization": "Bearer valid-user-jwt"},
-        )
-        assert agent_ok.status_code == 200
-        assert agent_ok.json() == {
-            "email": "test@example.com",
-            "is_agent": True,
-        }
-
-        user_ok = client.get(
-            "/protected",
-            headers={"Authorization": "Bearer valid-jwt"},
-        )
-        assert user_ok.status_code == 200
-        assert user_ok.json() == {
-            "email": "test@example.com",
-            "is_agent": False,
-        }
-
-    @pytest.mark.anyio
-    @patch("src.auth.auth_guard.id_token.verify_oauth2_token")
-    async def test_unexpected_verifier_runtime_error_reraises_to_500(
-        self, mock_verify_oidc, mock_user_service, mock_request
+    def test_enabled_agents_reach_tokeninfo_and_still_fail_closed(
+        self, protected_client, mock_user_service, monkeypatch
     ):
-        config_service.ENVIRONMENT = "prod"
-        mock_verify_oidc.side_effect = RuntimeError(
-            "Unexpected internal verifier panic"
-        )
+        """Turning agents on is not enough to let a Google token in.
 
-        with pytest.raises(HTTPException) as exc_info:
-            await get_current_user(
-                request=mock_request,
-                token="valid_jwt",
-                user_service=mock_user_service,
+        tokeninfo answers without Okta groups, so the role check refuses
+        it. This also shows the patch above sits on the call tokeninfo
+        really makes.
+        """
+        monkeypatch.setattr(config_service, "ENABLE_AGENTS", True)
+        tokeninfo_response = MagicMock(status_code=200)
+        tokeninfo_response.json.return_value = {"email": "agent@example.com"}
+
+        with patch(
+            "requests.get", return_value=tokeninfo_response
+        ) as tokeninfo:
+            response = protected_client.get(
+                "/protected",
+                headers={"Authorization": f"Bearer {GOOGLE_ACCESS_TOKEN}"},
             )
 
-        assert exc_info.value.status_code == 500
-        assert (
-            exc_info.value.detail
-            == "An unexpected error occurred during authentication."
-        )
+        tokeninfo.assert_called_once()
+        assert response.status_code == 403
+        mock_user_service.create_user_if_not_exists.assert_not_called()
+
+
+class TestAgentTokenInfoPathWhenEnabled:
+    """Upstream's tokeninfo handling, which still ships behind ENABLE_AGENTS."""
+
+    @pytest.fixture(autouse=True)
+    def _agents_enabled(self, monkeypatch):
+        monkeypatch.setattr(config_service, "ENABLE_AGENTS", True)
 
     @pytest.mark.anyio
     @pytest.mark.parametrize(
-        ("response_kwargs", "expected_detail"),
+        "response_kwargs",
         [
-            (
-                {"status_code": 400, "text": "leaked_token_body"},
-                "Invalid Google access token.",
-            ),
-            (
-                {"status_code": 200, "json_data": {"scope": "openid"}},
-                "Invalid Google access token.",
-            ),
+            {"status_code": 400, "text": "invalid_token"},
+            {"status_code": 200, "json_data": {"scope": "openid"}},
         ],
     )
     async def test_ya29_invalid_token_returns_sanitized_401(
-        self,
-        mock_user_service,
-        mock_request,
-        caplog,
-        response_kwargs,
-        expected_detail,
+        self, mock_user_service, mock_request, caplog, response_kwargs
     ):
-        config_service.ENVIRONMENT = "prod"
-        access_token = "ya29" + ".fake_access_token_secret"
         mock_resp = MagicMock(
             status_code=response_kwargs["status_code"],
             text=response_kwargs.get("text", ""),
@@ -784,25 +442,19 @@ class TestGetCurrentUser:
         ):
             await get_current_user(
                 request=mock_request,
-                token=access_token,
+                token=GOOGLE_ACCESS_TOKEN,
                 user_service=mock_user_service,
             )
 
         assert exc_info.value.status_code == 401
-        assert exc_info.value.detail == expected_detail
+        assert exc_info.value.detail == "Invalid Google access token."
         assert "fake_access_token_secret" not in caplog.text
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("status_code", [429, 503])
     async def test_ya29_tokeninfo_unavailable_returns_503(
-        self,
-        mock_user_service,
-        mock_request,
-        caplog,
-        status_code,
+        self, mock_user_service, mock_request, caplog, status_code
     ):
-        config_service.ENVIRONMENT = "prod"
-        access_token = "ya29" + ".fake_access_token_secret"
         mock_resp = MagicMock(status_code=status_code, text="rate limited")
 
         with (
@@ -812,117 +464,22 @@ class TestGetCurrentUser:
         ):
             await get_current_user(
                 request=mock_request,
-                token=access_token,
+                token=GOOGLE_ACCESS_TOKEN,
                 user_service=mock_user_service,
             )
 
         assert exc_info.value.status_code == 503
-        assert (
-            exc_info.value.detail
-            == "Failed to contact Google authentication server."
-        )
-        assert access_token not in caplog.text
+        assert GOOGLE_ACCESS_TOKEN not in caplog.text
 
     @pytest.mark.anyio
-    @patch("src.auth.auth_guard.id_token.verify_oauth2_token")
-    @patch("src.auth.auth_guard.auth.verify_id_token")
-    async def test_wrapped_malformed_error_redacts_base64_payload_in_logs(
-        self,
-        mock_verify,
-        mock_verify_oidc,
-        mock_user_service,
-        mock_request,
-        caplog,
-    ):
-        config_service.ENVIRONMENT = "local"
-        wrapped = auth.InvalidIdTokenError(
-            "Invalid token",
-            cause=google_auth_exceptions.MalformedError(
-                "Extra payload segment: eyJzdWIiOiJzZWNyZXQifQ"
-            ),
-        )
-        mock_verify.side_effect = wrapped
-        mock_verify_oidc.side_effect = google_auth_exceptions.MalformedError(
-            "Wrong number of segments in token eyJbad.eyJzdWIiOiJzZWNyZXQifQ.sig"
-        )
-
-        with (
-            caplog.at_level(logging.INFO, logger="src.auth.auth_guard"),
-            pytest.raises(HTTPException) as exc_info,
-        ):
-            await get_current_user(
-                request=mock_request,
-                token="eyJbad.eyJzdWIiOiJzZWNyZXQifQ.sig",
-                user_service=mock_user_service,
-            )
-
-        assert exc_info.value.status_code == 401
-        assert exc_info.value.detail == "Invalid authentication token."
-        assert "eyJzdWIiOiJzZWNyZXQifQ" not in caplog.text
-        assert "[REDACTED]" in caplog.text
-        assert "Extra payload segment" in caplog.text
-        assert "Wrong number of segments" in caplog.text
-
-    @pytest.mark.anyio
-    @pytest.mark.parametrize(
-        ("err_msg", "expected_reason"),
-        [
-            (
-                "Token has wrong signature: eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
-                "Token has wrong signature",
-            ),
-            (
-                "Certificate for key id 0123456789abcdef0123456789abcdef01234567 not found",
-                "Certificate for key id 0123456789abcdef0123456789abcdef01234567 not found",
-            ),
-            (
-                "Wrong number of segments in AbCdEfGhIjKlMnOpQrStUvWxYz123456",
-                "Wrong number of segments",
-            ),
-        ],
-    )
-    @patch("src.auth.auth_guard.id_token.verify_oauth2_token")
-    async def test_sanitize_auth_error_keeps_diagnostic_reason_and_redacts_secrets(
-        self,
-        mock_verify_oidc,
-        mock_user_service,
-        mock_request,
-        caplog,
-        err_msg,
-        expected_reason,
-    ):
-        config_service.ENVIRONMENT = "prod"
-        mock_verify_oidc.side_effect = google_auth_exceptions.MalformedError(
-            err_msg
-        )
-
-        with (
-            caplog.at_level(logging.WARNING, logger="src.auth.auth_guard"),
-            pytest.raises(HTTPException) as exc_info,
-        ):
-            await get_current_user(
-                request=mock_request,
-                token="bad-token",
-                user_service=mock_user_service,
-            )
-
-        assert exc_info.value.status_code == 401
-        assert expected_reason in caplog.text
-        assert "eyJhbGciOiJSUzI1NiJ9" not in caplog.text
-        assert "AbCdEfGhIjKlMnOpQrStUvWxYz123456" not in caplog.text
-
-    @pytest.mark.anyio
-    async def test_ya29_transport_and_json_errors_return_503_and_redact(
+    async def test_ya29_transport_error_returns_503_and_redacts(
         self, mock_user_service, mock_request, caplog
     ):
-        config_service.ENVIRONMENT = "prod"
-        access_token = "ya29" + ".fake_access_token_secret"
-
         with (
             patch(
                 "requests.get",
                 side_effect=requests.exceptions.Timeout(
-                    f"Timeout hitting ?access_token={access_token}"
+                    f"Timeout hitting ?access_token={GOOGLE_ACCESS_TOKEN}"
                 ),
             ),
             caplog.at_level(logging.INFO, logger="src.auth.auth_guard"),
@@ -930,43 +487,158 @@ class TestGetCurrentUser:
         ):
             await get_current_user(
                 request=mock_request,
-                token=access_token,
+                token=GOOGLE_ACCESS_TOKEN,
                 user_service=mock_user_service,
             )
 
         assert exc_info.value.status_code == 503
-        assert (
-            exc_info.value.detail
-            == "Failed to contact Google authentication server."
-        )
-        assert access_token not in caplog.text
-        assert [
-            r.levelno
-            for r in caplog.records
-            if r.name == "src.auth.auth_guard" and r.levelno >= logging.WARNING
-        ] == [logging.WARNING]
+        assert GOOGLE_ACCESS_TOKEN not in caplog.text
 
-        bad_json_resp = MagicMock(status_code=200)
-        bad_json_resp.json.side_effect = requests.exceptions.JSONDecodeError(
-            "Expecting value", "bad", 0
+
+class TestEmailNormalisation:
+    """The email claim is lowercased once, at the guard.
+
+    Anything less lets Okta's casing and the stored row's casing disagree,
+    and the unique index on users.email compares exact strings, so one
+    person would end up as two rows.
+    """
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("claim", "expected"),
+        [
+            ("Test.User@Example.COM", "test.user@example.com"),
+            ("  test@example.com  ", "test@example.com"),
+        ],
+    )
+    async def test_email_claim_is_normalised(
+        self, mint_token, mock_user_service, mock_request, claim, expected
+    ):
+        await get_current_user(
+            request=mock_request,
+            token=mint_token(email=claim),
+            user_service=mock_user_service,
         )
-        caplog.clear()
-        with (
-            patch("requests.get", return_value=bad_json_resp),
-            caplog.at_level(logging.INFO, logger="src.auth.auth_guard"),
-            pytest.raises(HTTPException) as json_exc,
-        ):
+
+        kwargs = mock_user_service.create_user_if_not_exists.call_args.kwargs
+        assert kwargs["email"] == expected
+
+
+class TestUnexpectedFailures:
+    """Nothing internal reaches the response body.
+
+    This endpoint is reachable without credentials, so the exception text
+    (which names unset settings, database instances and hostnames) has to
+    stay in the log.
+    """
+
+    OPAQUE_DETAIL = "An unexpected error occurred during authentication."
+
+    @pytest.mark.anyio
+    async def test_provisioning_failure_returns_an_opaque_500(
+        self, mint_token, mock_user_service, mock_request
+    ):
+        mock_user_service.create_user_if_not_exists.side_effect = RuntimeError(
+            "connection to db-instance-prod-7f3a failed: password auth",
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
             await get_current_user(
                 request=mock_request,
-                token=access_token,
+                token=mint_token(),
                 user_service=mock_user_service,
             )
 
-        assert json_exc.value.status_code == 503
-        assert (
-            json_exc.value.detail
-            == "Failed to contact Google authentication server."
+        assert exc_info.value.status_code == 500
+        assert exc_info.value.detail == self.OPAQUE_DETAIL
+
+    @pytest.mark.anyio
+    async def test_a_status_code_attribute_cannot_set_the_response_status(
+        self, mint_token, mock_user_service, mock_request
+    ):
+        """Upstream let an arbitrary exception pick its own status."""
+
+        class WeirdError(RuntimeError):
+            status_code = 204
+
+        mock_user_service.create_user_if_not_exists.side_effect = WeirdError(
+            "nope"
         )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(
+                request=mock_request,
+                token=mint_token(),
+                user_service=mock_user_service,
+            )
+
+        assert exc_info.value.status_code == 500
+
+    @pytest.mark.anyio
+    async def test_an_unknown_role_name_never_reaches_provisioning(
+        self, mint_token, mock_user_service, mock_request
+    ):
+        """A misspelt role in the group map must not grant the rest.
+
+        The user is in a correctly mapped group too, so a lookup that
+        skipped the bad name would provision them with "user".
+        """
+        config_service.OKTA_GROUP_ROLE_MAP_STR = json.dumps(
+            {GROUP_USER: "user", GROUP_ADMIN: "admn"}
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(
+                request=mock_request,
+                token=mint_token(groups=[GROUP_USER, GROUP_ADMIN]),
+                user_service=mock_user_service,
+            )
+
+        assert exc_info.value.status_code == 500
+        mock_user_service.create_user_if_not_exists.assert_not_called()
+
+    @pytest.mark.anyio
+    async def test_missing_okta_config_does_not_leak_the_setting_names(
+        self, mint_token, mock_user_service, mock_request
+    ):
+        token = mint_token()
+        config_service.OKTA_AUDIENCE = ""
+
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(
+                request=mock_request,
+                token=token,
+                user_service=mock_user_service,
+            )
+
+        assert exc_info.value.status_code == 500
+        assert "OKTA_AUDIENCE" not in exc_info.value.detail
+
+
+def test_no_auth_module_imports_firebase_admin():
+    """Firebase Admin verified upstream's tokens; nothing here may use it.
+
+    Re-importing it is how a sync would quietly bring back a second way to
+    authenticate.
+    """
+    auth_dir = pathlib.Path(__file__).resolve().parents[2] / "src" / "auth"
+    offenders = []
+    for path in sorted(auth_dir.glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            else:
+                continue
+            offenders += [
+                f"{path.name}: {name}"
+                for name in names
+                if name.split(".")[0] == "firebase_admin"
+            ]
+
+    assert list(auth_dir.glob("*.py")), "src/auth not found"
+    assert not offenders
 
 
 class TestRoleChecker:

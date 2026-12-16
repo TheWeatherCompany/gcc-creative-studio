@@ -36,6 +36,7 @@ from src.workflows.queue.workflow_dispatcher import (
     reset_dispatch_tick_throttle,
     should_run_throttled_tick,
 )
+from tests.auth.conftest import GROUP_USER
 
 pytestmark = pytest.mark.anyio
 
@@ -103,12 +104,13 @@ async def test_post_auth_hook_invoked_with_exp_for_id_token():
     jwt_token = _make_jwt(1890000000)
 
     with patch(
-        "src.auth.auth_guard.auth.verify_id_token",
+        "src.auth.auth_guard.identity_provider.verify",
         return_value={
             "email": "u@example.com",
             "name": "Test User",
             "picture": "https://example.com/p.png",
             "exp": 1890000000,
+            "groups": [GROUP_USER],
         },
     ):
         user = await get_current_user(
@@ -122,39 +124,24 @@ async def test_post_auth_hook_invoked_with_exp_for_id_token():
     assert called_with[0] == (user, jwt_token, 1890000000)
 
 
-async def test_post_auth_hook_skipped_for_ya29_access_token():
-    hook = AsyncMock()
-    register_post_auth_hook(hook)
+async def test_post_auth_hook_skipped_for_x_user_authorization_agent_header(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from src.config.config_service import config_service
 
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.json.return_value = {
-        "email": "u@example.com",
-        "name": "Agent User",
-    }
-
-    with patch("requests.get", return_value=mock_resp):
-        user = await get_current_user(
-            request=_make_request(),
-            token="ya29" + ".a0AfH6SMBx_access_token",
-            user_service=_make_user_service(),
-        )
-
-    assert user.id == 11
-    hook.assert_not_called()
-
-
-async def test_post_auth_hook_skipped_for_x_user_authorization_agent_header():
+    # The agent header is refused outright while agents are disabled.
+    monkeypatch.setattr(config_service, "ENABLE_AGENTS", True)
     hook = AsyncMock()
     register_post_auth_hook(hook)
     jwt_token = _make_jwt(1890000000)
 
     with patch(
-        "src.auth.auth_guard.auth.verify_id_token",
+        "src.auth.auth_guard.identity_provider.verify",
         return_value={
             "email": "u@example.com",
             "name": "Test User",
             "exp": 1890000000,
+            "groups": [GROUP_USER],
         },
     ):
         user = await get_current_user(
@@ -178,11 +165,12 @@ async def test_post_auth_hook_exception_never_breaks_authentication():
     jwt_token = _make_jwt(1890000000)
 
     with patch(
-        "src.auth.auth_guard.auth.verify_id_token",
+        "src.auth.auth_guard.identity_provider.verify",
         return_value={
             "email": "u@example.com",
             "name": "Test User",
             "exp": 1890000000,
+            "groups": [GROUP_USER],
         },
     ):
         user = await get_current_user(

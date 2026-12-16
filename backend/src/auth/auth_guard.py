@@ -23,15 +23,9 @@ from typing import Any, NoReturn
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
-from firebase_admin import auth
-from firebase_admin.exceptions import FirebaseError
-
-# --- Google Auth for Identity Platform ---
-from google.auth import exceptions as google_auth_exceptions
-from google.auth.transport import requests as google_auth_requests
-from google.oauth2 import id_token
 import requests
 
+from src.auth import identity_provider
 from src.common.request_context import is_agent_request
 from src.common.secret_redaction import install_secret_redaction
 from src.config.config_service import config_service
@@ -84,12 +78,6 @@ async def _run_post_auth_hooks(user: UserModel, token: str, exp: Any) -> None:
             )
 
 
-_TOKEN_VERIFICATION_ERRORS = (
-    ValueError,
-    google_auth_exceptions.GoogleAuthError,
-)
-
-
 _JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
 _B64_RUN_RE = re.compile(
     r"(?<![A-Za-z0-9_=-])"
@@ -100,6 +88,10 @@ _CANT_PARSE_SEG_RE = re.compile(
     r"(Can't parse segment:\s*)b(['\"])(?:\\.|.)*?\2"
 )
 _AUTH_UNAVAILABLE_DETAIL = "Failed to contact Google authentication server."
+_IDENTITY_UNAVAILABLE_DETAIL = (
+    "The sign-in service could not be reached. Try again shortly."
+)
+_AGENT_AUTH_DISABLED_DETAIL = "Agent authentication is not enabled."
 
 
 def _raise_auth_service_unavailable(cause: Exception | None = None) -> NoReturn:
@@ -116,7 +108,7 @@ def _raise_auth_service_unavailable(cause: Exception | None = None) -> NoReturn:
 def _sanitize_auth_error(err: Exception, token: str) -> str:
     """Redacts JWT/base64 token segments while keeping diagnostic reasons."""
     msg = str(err)
-    cause = err.cause if isinstance(err, FirebaseError) else err.__cause__
+    cause = err.__cause__
     if cause is not None:
         cause_str = str(cause)
         if cause_str and cause_str not in msg:
@@ -135,80 +127,34 @@ def _sanitize_auth_error(err: Exception, token: str) -> str:
     return _B64_RUN_RE.sub("[REDACTED]", msg)
 
 
-def _raise_token_verification_error(err: Exception, token: str) -> NoReturn:
-    """Maps Firebase/OIDC verification failures to 503 (transport) or 401."""
-    sanitized = _sanitize_auth_error(err, token)
-    if isinstance(
-        err,
-        (google_auth_exceptions.TransportError, auth.CertificateFetchError),
-    ):
-        logger.warning(
-            "Identity token verification transport error: %s",
-            sanitized,
-        )
-        _raise_auth_service_unavailable(err)
-
-    # google-auth raises InvalidValue (subclass of both ValueError and
-    # GoogleAuthError) with "Token expired, ..." rather than a dedicated
-    # ExpiredError class; Firebase raises ExpiredIdTokenError.
-    is_expired = isinstance(err, auth.ExpiredIdTokenError) or (
-        isinstance(err, ValueError) and "expired" in str(err).lower()
-    )
-    detail = (
-        "Authentication token has expired."
-        if is_expired
-        else "Invalid authentication token."
-    )
-    logger.warning("Identity token verification failed: %s", sanitized)
-    raise HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail=detail,
-    ) from err
-
-
-async def _verify_oidc_token(token: str) -> dict[str, Any]:
-    """Verifies a Google Identity Platform OIDC ID token.
-
-    The audience must match the OAuth 2.0 client ID of the Identity
-    Platform-protected resource.
-    """
-    return await asyncio.to_thread(
-        id_token.verify_oauth2_token,
-        token,
-        google_auth_requests.Request(),
-        audience=config_service.GOOGLE_TOKEN_AUDIENCE,
-    )
-
-
 async def _verify_identity_token(token: str) -> dict[str, Any]:
-    """Verifies an ID token using Firebase (local fallback) or Google OIDC."""
-    if config_service.ENVIRONMENT == "local":
-        try:
-            logger.info("Verifying token using Firebase Admin SDK...")
-            return await asyncio.to_thread(auth.verify_id_token, token)
-        except Exception as err:  # pylint: disable=broad-exception-caught
-            logger.info(
-                "Firebase verification failed, falling back to Google OIDC: %s",
-                _sanitize_auth_error(err, token),
-            )
-            try:
-                return await _verify_oidc_token(token)
-            except _TOKEN_VERIFICATION_ERRORS as oidc_err:
-                # Local mode tries Firebase first; keep Firebase expiry or
-                # cert-fetch failures instead of masking them behind OIDC.
-                err_to_classify = (
-                    err
-                    if isinstance(
-                        err,
-                        (auth.ExpiredIdTokenError, auth.CertificateFetchError),
-                    )
-                    else oidc_err
-                )
-                _raise_token_verification_error(err_to_classify, token)
+    """Verifies a bearer token with the identity provider (Okta)."""
     try:
-        return await _verify_oidc_token(token)
-    except _TOKEN_VERIFICATION_ERRORS as oidc_err:
-        _raise_token_verification_error(oidc_err, token)
+        return await asyncio.to_thread(identity_provider.verify, token)
+    except identity_provider.IdentityUnavailable as err:
+        # Not a 401: the frontend answers a 401 by signing in again, and the
+        # token was never judged, so an outage would become a login loop.
+        # The exception names the JWKS URL, so it stays in the log.
+        logger.error("Identity provider unreachable: %s", err)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=_IDENTITY_UNAVAILABLE_DETAIL,
+        ) from err
+    except identity_provider.IdentityExpired as err:
+        logger.warning("Identity token expired.")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication token has expired.",
+        ) from err
+    except identity_provider.InvalidIdentity as err:
+        logger.warning(
+            "Identity token verification failed: %s",
+            _sanitize_auth_error(err, token),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token.",
+        ) from err
 
 
 async def get_current_user(
@@ -222,6 +168,17 @@ async def get_current_user(
     try:
         is_agent_request.set(False)
         user_auth_header = request.headers.get("X-User-Authorization")
+        # Both are the agent paths: tokeninfo accepts any Google access token
+        # and JIT-provisions its owner, with no Okta assignment behind it.
+        # Refused before anything is verified until agents get an auth review.
+        if not config_service.ENABLE_AGENTS and (
+            user_auth_header or (token or "").startswith("ya29.")
+        ):
+            logger.warning("Rejected agent credentials: agents are disabled.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=_AGENT_AUTH_DISABLED_DETAIL,
+            )
         if user_auth_header:
             is_agent_request.set(True)
             token = (
@@ -288,12 +245,14 @@ async def get_current_user(
         else:
             decoded_token = await _verify_identity_token(token)
 
-        email = decoded_token.get("email")
+        # Normalised once, here, so every lookup and insert downstream agrees
+        # on a single spelling: the unique index on users.email compares
+        # exact strings.
+        raw_email = decoded_token.get("email")
+        email = raw_email.strip().lower() if isinstance(raw_email, str) else ""
         name = decoded_token.get("name")
         picture = decoded_token.get("picture", "")
-        token_info_hd = decoded_token.get("hd")
 
-        # Restrict by particular organizations if it's a closed environment
         if not email:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -303,35 +262,20 @@ async def get_current_user(
                 ),
             )
 
-        # Check if user is allowed by email or organization (case-insensitive)
-        is_allowed = False
-        normalized_email = email.strip().lower()
-        normalized_hd = (
-            token_info_hd.strip().lower()
-            if isinstance(token_info_hd, str)
-            else ""
-        )
-
-        if config_service.ALLOWED_EMAILS:
-            if normalized_email in config_service.ALLOWED_EMAILS:
-                is_allowed = True
-
-        if not is_allowed and config_service.ALLOWED_ORGS:
-            if normalized_hd and normalized_hd in config_service.ALLOWED_ORGS:
-                is_allowed = True
-
-        # If at least one restriction is configured and user is not allowed, reject.
-        if (
-            config_service.ALLOWED_EMAILS or config_service.ALLOWED_ORGS
-        ) and not is_allowed:
+        # Okta app assignment and group membership are the allowlist, so
+        # ALLOWED_EMAILS and ALLOWED_ORGS are not consulted. A token whose
+        # groups confer no role (an app assigned to a person directly, or a
+        # Google access token) must not fall through to a default role.
+        roles = identity_provider.roles_from_claims(decoded_token)
+        if not roles:
             logger.warning(
-                "Unauthorized access attempt rejected for email=%s hd=%s",
+                "Rejecting %s: %s",
                 email,
-                token_info_hd,
+                identity_provider.rejection_reason(decoded_token),
             )
             raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="User is not authorized to access this application.",
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=identity_provider.rejection_detail(decoded_token),
             )
 
         # Just-In-Time (JIT) User Provisioning:
@@ -340,6 +284,7 @@ async def get_current_user(
             email=email,
             name=name,
             picture=picture,
+            roles=roles,
         )
 
         if not user_doc:
@@ -347,14 +292,6 @@ async def get_current_user(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Could not create or retrieve user profile.",
             )
-
-        if not user_doc.picture and picture:
-            logger.info("Updating picture for user: %s", email)
-            user_doc.picture = picture
-            if user_doc.id:
-                await user_service.user_repo.update(
-                    user_doc.id, {"picture": picture}
-                )
 
         if not user_auth_header and not token.startswith("ya29."):
             await _run_post_auth_hooks(
@@ -368,17 +305,17 @@ async def get_current_user(
             logger.error("[get_current_user - Exception]: %s", e)
         raise e
     except Exception as e:
+        # Always a 500 that says nothing: this path is reachable without
+        # credentials, and the exceptions that land here name unset settings
+        # (OktaConfigurationError) or database instances. An arbitrary
+        # exception must not pick the response status either.
         logger.error(
             "[get_current_user - Exception]: %s",
             e,
             exc_info=True,
         )
         raise HTTPException(
-            status_code=getattr(
-                e,
-                "status_code",
-                status.HTTP_500_INTERNAL_SERVER_ERROR,
-            ),
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="An unexpected error occurred during authentication.",
         ) from e
 

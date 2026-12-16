@@ -14,708 +14,274 @@
  * limitations under the License.
  */
 
-import {
-  Injectable,
-  NgZone,
-  OnDestroy,
-  PLATFORM_ID,
-  inject,
-} from '@angular/core';
-import {Router} from '@angular/router';
-import {UserModel, UserRolesEnum} from '../models/user.model';
-import {HttpClient, HttpHeaders, HttpErrorResponse} from '@angular/common/http';
-import {environment} from '../../../environments/environment';
-import {
-  Auth,
-  GoogleAuthProvider,
-  IdTokenResult,
-  UserCredential,
-  signInWithPopup,
-} from '@angular/fire/auth';
-import {UserService} from '../services/user.service';
-import {NotificationService} from './notification.service';
-import {
-  Observable,
-  Subscription,
-  defer,
-  firstValueFrom,
-  from,
-  throwError,
-  of,
-} from 'rxjs';
-import {
-  catchError,
-  finalize,
-  shareReplay,
-  tap,
-  map,
-  switchMap,
-  timeout,
-} from 'rxjs/operators';
 import {isPlatformBrowser} from '@angular/common';
+import {HttpClient, HttpErrorResponse, HttpHeaders} from '@angular/common/http';
+import {Injectable, PLATFORM_ID, inject} from '@angular/core';
+import {Router} from '@angular/router';
+import {BehaviorSubject, EMPTY, Observable, from, of, throwError} from 'rxjs';
+import {catchError, map, switchMap, tap} from 'rxjs/operators';
+import {environment} from '../../../environments/environment';
+import {UserModel, UserRolesEnum} from '../models/user.model';
 import {
-  AuthSessionStore,
-  RENEW_RETRY_MS,
-  RenewTrigger,
-  StoredSession,
-} from './auth-session.store';
-import {
-  AccountMismatchError,
   AuthRenewalError,
   SessionSupersededError,
-  decodeGoogleJwtPayload,
   isLoginPath,
-  isSameSessionAccount,
-  resolveSessionExpiry,
   sanitizeReturnUrl,
   toAuthRenewalError,
 } from './auth-token.utils';
-import {GisClientAdapter} from './gis-client';
-
-export type FallbackSignInAttempt =
-  | {ok: true; token: string}
-  | {ok: false; error: unknown};
+import {OKTA_AUTH} from './okta-auth.provider';
+import {SearchService} from '../../services/search/search.service';
+import {UserService} from './user.service';
 
 const USER_DETAILS = 'USER_DETAILS';
 const LOGIN_ROUTE = '/login';
-const RENEW_LOCK_NAME = 'cs-session-renew';
-const LOCK_WAIT_TIMEOUT_MS = 12000;
-const ACCOUNT_SWITCH_SYNC_TIMEOUT_MS = 1500;
-const SESSION_EXPIRED_MESSAGE = 'Your session expired. Please sign in again.';
-const SESSION_EXPIRED_DURATION_MS = 6000;
-
-interface RenewalResult {
-  token: string;
-  /** False when another tab had already renewed and we adopted its token. */
-  renewedHere: boolean;
-}
+const HOME_ROUTE = '/';
 
 @Injectable({
   providedIn: 'root',
 })
-export class AuthService implements OnDestroy {
-  private readonly auth: Auth = inject(Auth);
+export class AuthService {
+  /** Null during server-side rendering. See OKTA_AUTH. */
+  private readonly oktaAuth = inject(OKTA_AUTH, {optional: true});
   private readonly platformId = inject(PLATFORM_ID);
-  private readonly ngZone = inject(NgZone);
-  private readonly notificationService = inject(NotificationService);
-  private readonly provider: GoogleAuthProvider = new GoogleAuthProvider();
-  private readonly isBrowser = isPlatformBrowser(this.platformId);
-  private readonly gisClient = new GisClientAdapter(this.isBrowser, fn =>
-    this.ngZone.runOutsideAngular(fn),
-  );
 
-  // Store token temporarily in memory for the session
-  private currentOAuthAccessToken: string | null = null;
-  private readonly session = new AuthSessionStore(
-    this.isBrowser,
-    {
-      onRenewNeeded: trigger =>
-        this.ngZone.run(() => this.renewInBackground(trigger)),
-      onSignedOutElsewhere: () =>
-        this.ngZone.run(() => {
-          this.resetRenewalState();
-          this.navigateToLoginIfNeeded();
-        }),
-      onAccountSwitchedElsewhere: incoming =>
-        this.ngZone.run(() => this.handleAccountSwitchedElsewhere(incoming)),
-    },
-    fn => this.ngZone.runOutsideAngular(fn),
-  );
-  private inFlightRenewal$: Observable<RenewalResult> | null = null;
-  /** Bumped on every sign-out so an in-flight renewal cannot revive it. */
-  private sessionGeneration = 0;
-  private lastFailedRenewalAt: number | null = null;
-  private promptBlockedToken: string | null = null;
-  private pendingNavigationUrl: string | null = null;
-  private switchingAccount = false;
-  private interactiveSignInCount = 0;
-  private accountSwitchSub: Subscription | null = null;
+  private started = false;
+
+  /**
+   * Set once a re-authentication redirect is under way. Lives only as long
+   * as the page: signing in again leaves it.
+   */
+  private reauthenticating = false;
+
+  /**
+   * Renewed tokens the backend still answered with a 401. Also lives only as
+   * long as the page.
+   */
+  private readonly rejectedRenewedTokens = new Set<string>();
+
+  private readonly sessionReady = new BehaviorSubject<boolean>(false);
+
+  /**
+   * Emits true once an authenticated request will actually carry a token.
+   *
+   * Components that fetch on init need this. Angular builds the app shell
+   * while `handleCallback()` is still exchanging the code, so a component
+   * that calls the API from `ngOnInit` races the token write and loses. With
+   * nothing stored yet, the interceptor drops the request. With the previous
+   * session's tokens still stored, it sends the outgoing token, which the
+   * backend can refuse, and the 401 handling then starts another renewal or
+   * sign-in.
+   *
+   * A BehaviorSubject rather than an event, so a late subscriber on a plain
+   * page reload (tokens already in storage, no callback to wait for) gets the
+   * current answer immediately instead of hanging for an emission that
+   * already happened.
+   */
+  readonly sessionReady$ = this.sessionReady.asObservable();
 
   constructor(
     private router: Router,
     private httpClient: HttpClient,
     private userService: UserService,
+    private searchService: SearchService,
   ) {
-    this.provider.setCustomParameters({
-      prompt: 'select_account',
-    });
-    this.session.load();
-    this.session.startListening();
-  }
-
-  ngOnDestroy(): void {
-    this.inFlightRenewal$ = null;
-    this.switchingAccount = false;
-    this.accountSwitchSub?.unsubscribe();
-    this.accountSwitchSub = null;
-    this.gisClient.abortActivePrompt();
-    this.session.destroy();
-  }
-
-  private resetRenewalState(switchingAccount = false): number {
-    const generation = ++this.sessionGeneration;
-    this.inFlightRenewal$ = null;
-    this.lastFailedRenewalAt = null;
-    this.promptBlockedToken = null;
-    this.pendingNavigationUrl = null;
-    this.switchingAccount = switchingAccount;
-    this.accountSwitchSub?.unsubscribe();
-    this.accountSwitchSub = null;
-    this.gisClient.abortActivePrompt();
-    return generation;
-  }
-
-  private trackInteractiveSignIn$<T>(
-    factory: () => Observable<T>,
-  ): Observable<T> {
-    return defer(() => {
-      this.interactiveSignInCount++;
-      this.sessionGeneration++;
-      this.inFlightRenewal$ = null;
-      return factory();
-    }).pipe(
-      finalize(() => {
-        this.interactiveSignInCount = Math.max(
-          0,
-          this.interactiveSignInCount - 1,
-        );
-      }),
-    );
+    // Seeds the reload case, where tokens are already in storage and there is
+    // no callback to wait for.
+    //
+    // `isLoginRedirect()` is the important half. Mid-callback the *previous*
+    // session's tokens are usually still in storage, so `isLoggedIn()` alone
+    // says yes and a component would fetch with the outgoing token. That is
+    // how a stale token produced a 403 rather than a clean 401: the token was
+    // real and verifiable, just issued before the current sign-in.
+    if (
+      isPlatformBrowser(this.platformId) &&
+      !this.oktaAuth?.isLoginRedirect() &&
+      this.isLoggedIn()
+    ) {
+      this.sessionReady.next(true);
+    }
   }
 
   /**
-   * Local development sign-in method to get a Firebase ID token.
+   * Sends the browser to Okta to authenticate.
+   *
+   * `returnUrl` is stashed by okta-auth-js and handed back to
+   * `handleCallback()` so a deep link survives the round trip.
    */
-  signInWithGoogleFirebase(): Observable<string> {
-    return this.trackInteractiveSignIn$(() => {
-      this.gisClient.abortActivePrompt();
-      return from(signInWithPopup(this.auth, this.provider));
-    }).pipe(
-      switchMap((userCredential: UserCredential) => {
-        if (!userCredential.user) {
+  async login(returnUrl: string = HOME_ROUTE): Promise<void> {
+    if (!this.oktaAuth) return;
+
+    this.oktaAuth.setOriginalUri(returnUrl);
+    await this.oktaAuth.signInWithRedirect();
+  }
+
+  /**
+   * Completes the redirect: exchanges the authorization code for tokens,
+   * stores them, then syncs the profile with the backend.
+   *
+   * Emits the URL the user was originally headed for. The caller navigates;
+   * doing it here would make this method impossible to test without a router.
+   */
+  handleCallback(): Observable<string> {
+    if (!this.oktaAuth) {
+      return throwError(
+        () => new Error('Okta is not available outside the browser.'),
+      );
+    }
+    const oktaAuth = this.oktaAuth;
+
+    return from(oktaAuth.storeTokensFromRedirect()).pipe(
+      switchMap(() => this.getApiToken$()),
+      switchMap(token => {
+        if (!token) {
           return throwError(
-            () => new Error('Firebase user not found after sign-in.'),
+            () =>
+              new Error(
+                'Okta returned no usable token. Please try signing in again.',
+              ),
           );
         }
-        return from(userCredential.user.getIdTokenResult());
+        return this.syncUserWithBackend$(token);
       }),
-      switchMap((idTokenResult: IdTokenResult) => {
-        const token = idTokenResult.token;
-        return this.completeInteractiveSignIn$(
-          token,
-          resolveSessionExpiry(token),
-        );
-      }),
-      catchError((error: unknown) => {
-        console.error('An error occurred during the sign-in process:', error);
-        return throwError(
-          () => new Error(`Sign-in failed. Please try again. ${String(error)}`),
-        );
-      }),
+      map(() => oktaAuth.getOriginalUri() || HOME_ROUTE),
+      tap(() => oktaAuth.removeOriginalUri()),
     );
   }
 
-  /**
-   * Sign-in with Google Identity Services, returning a Google ID token that
-   * Cloud Run IAM and the backend accept.
-   */
-  signInForGoogleIdentityPlatform(): Observable<string> {
-    return this.trackInteractiveSignIn$(() =>
-      this.gisClient.prompt$({
-        clientId: environment.GOOGLE_CLIENT_ID,
-        silent: false,
-      }),
-    ).pipe(
-      switchMap(idToken =>
-        this.completeInteractiveSignIn$(idToken, resolveSessionExpiry(idToken)),
-      ),
-    );
-  }
+  // Upstream's guards, interceptor and agent chat are written against the
+  // session interfaces in auth-token.utils.ts. The methods below satisfy them
+  // with the Okta session, so those files stay as upstream ships them.
 
   /**
-   * Renders Google's standard Sign-In button across `containers` (used when
-   * One Tap / FedCM prompt is suppressed) and emits each synced attempt
-   * without terminating the button stream on per-credential server failures.
-   */
-  renderGoogleSignInButton$(
-    containers: readonly HTMLElement[],
-    onCredentialStart?: () => void,
-  ): Observable<FallbackSignInAttempt> {
-    return this.trackInteractiveSignIn$(() =>
-      this.gisClient.renderButtons$(containers, environment.GOOGLE_CLIENT_ID),
-    ).pipe(
-      switchMap(idToken => {
-        onCredentialStart?.();
-        return this.completeInteractiveSignIn$(
-          idToken,
-          resolveSessionExpiry(idToken),
-        ).pipe(
-          map(token => ({ok: true as const, token})),
-          catchError((error: unknown) => of({ok: false as const, error})),
-        );
-      }),
-    );
-  }
-
-  private completeInteractiveSignIn$(
-    token: string,
-    expiry: number,
-  ): Observable<string> {
-    return defer(() => {
-      const generation = this.sessionGeneration;
-      return this.fetchUserWithToken$(token).pipe(
-        tap((userDetails: UserModel) => {
-          if (generation !== this.sessionGeneration) {
-            throw new SessionSupersededError(
-              'Interactive sign-in was superseded before completion.',
-            );
-          }
-          this.saveFreshSession(token, expiry);
-          if (this.isBrowser) {
-            localStorage.setItem(USER_DETAILS, JSON.stringify(userDetails));
-          }
-        }),
-        map(() => token),
-      );
-    });
-  }
-
-  /**
-   * Returns a valid Identity Platform token without stalling in-buffer callers:
-   * - No session: completes empty (and redirects to login), as before.
-   * - Valid outside buffer: emits the cached token.
-   * - Valid inside the 5-min buffer: emits the still-valid token immediately
-   *   and triggers single-flight background renewal (subject to cooldown).
-   * - Expired: renews (or fails fast when hidden, offline, or cooling down).
+   * The API token for upstream's interceptor and guards.
+   *
+   * With no session this completes without a value and sends the browser to
+   * /login, except while a login redirect is being completed: then the code
+   * exchange is still writing the tokens, and navigating away would abandon
+   * it. A session whose renewal fails errors with AuthRenewalError, which the
+   * callers hand to onSessionRenewalFailed.
    */
   getValidIdentityPlatformToken$(): Observable<string> {
-    if (!this.isBrowser || this.syncAndCheckSwitchingAccount()) {
-      return of();
+    if (!this.oktaAuth || !isPlatformBrowser(this.platformId)) {
+      return EMPTY;
     }
-    if (!this.session.hasSession()) {
-      this.navigateToLoginIfNeeded();
-      return of();
-    }
-
-    const now = Date.now();
-    if (this.session.isValid(now)) {
-      const validToken = this.session.token!;
-      if (this.session.needsRenewal(now)) {
-        this.renewInBackground('request');
+    if (!this.isLoggedIn()) {
+      if (!this.isCompletingLogin()) {
+        this.redirectToLogin(this.currentUrl());
       }
-      return of(validToken);
+      return EMPTY;
     }
-
-    const deferredError = this.getDeferredRenewalError(this.session.token, now);
-    if (deferredError) {
-      return throwError(() => deferredError);
-    }
-
-    return this.renewSession$();
-  }
-
-  /**
-   * Used by AuthInterceptor when the server rejects `rejectedToken` with 401
-   * (e.g. slow client clock). Reuses a newer token if another call/tab already
-   * refreshed, otherwise forces one single-flight renewal.
-   */
-  renewAfterUnauthorized$(rejectedToken: string): Observable<string> {
-    if (!this.isBrowser) {
-      return throwError(
-        () => new AuthRenewalError('Not running in browser.', rejectedToken),
-      );
-    }
-    if (this.syncAndCheckSwitchingAccount()) {
-      return throwError(
-        () =>
-          new SessionSupersededError(
-            'Session account switch in progress.',
-            rejectedToken,
-          ),
-      );
-    }
-    if (!this.session.hasSession()) {
-      return throwError(
-        () =>
-          new AuthRenewalError('No active session to renew.', rejectedToken),
-      );
-    }
-    const current = this.session.token;
-    if (current && !isSameSessionAccount(rejectedToken, current)) {
-      return throwError(
-        () =>
-          new SessionSupersededError(
-            'Session belongs to a different account.',
-            rejectedToken,
-          ),
-      );
-    }
-    if (current && current !== rejectedToken && this.session.isValid()) {
-      return of(current);
-    }
-    const deferredError = this.getDeferredRenewalError(rejectedToken);
-    if (deferredError) {
-      return throwError(() => deferredError);
-    }
-    return this.renewSession$(rejectedToken).pipe(
-      catchError(err =>
-        throwError(() => toAuthRenewalError(err, rejectedToken)),
+    return this.getApiToken$().pipe(
+      switchMap(token =>
+        token
+          ? of(token)
+          : throwError(
+              () =>
+                new AuthRenewalError('The Okta session could not be renewed.'),
+            ),
       ),
     );
   }
 
-  /** Starts a failure cooldown if a freshly renewed token still draws a 401. */
-  recordRejectedRenewedToken(token: string): void {
-    if (this.session.token !== token) return;
-    this.lastFailedRenewalAt = Date.now();
-    if (this.session.isValid()) {
-      this.session.scheduleRenewal(RENEW_RETRY_MS);
-    }
+  /** An expired token counts as long as a refresh token can renew it. */
+  hasRenewableSession(): boolean {
+    return this.isLoggedIn();
   }
 
   /**
-   * Renews the session once per tab at a time (concurrent callers share the
-   * same attempt) and once across tabs (Web Locks + storage re-check).
+   * A fresh token after the backend answered `rejectedToken` with a 401.
+   *
+   * Reuses a newer stored token when another request already renewed;
+   * otherwise forces one renewal. Refuses to hand back a token the backend
+   * has already rejected after renewal, so a token the server will never
+   * accept (a misconfigured audience, say) ends in a sign-in instead of a
+   * renewal on every request.
    */
-  renewSession$(rejectedToken?: string): Observable<string> {
-    let flight = this.inFlightRenewal$;
-    if (!flight) {
-      const generation = this.sessionGeneration;
-      const createdFlight = defer(() =>
-        this.performRenewal(rejectedToken),
-      ).pipe(
-        finalize(() => {
-          if (this.inFlightRenewal$ === createdFlight) {
-            this.inFlightRenewal$ = null;
-          }
-        }),
-        shareReplay({bufferSize: 1, refCount: false}),
+  renewAfterUnauthorized$(rejectedToken: string): Observable<string> {
+    if (!this.oktaAuth || !isPlatformBrowser(this.platformId)) {
+      return throwError(
+        () =>
+          new AuthRenewalError(
+            'Okta is not available outside the browser.',
+            rejectedToken,
+          ),
       );
-      this.inFlightRenewal$ = createdFlight;
-      flight = createdFlight;
-      // Hand the fresh token to the backend after it is saved and emitted.
-      createdFlight.subscribe({
-        next: result => {
-          if (
-            result.renewedHere &&
-            generation === this.sessionGeneration &&
-            this.session.token === result.token
-          ) {
-            const expectedToken = result.token;
-            setTimeout(() => {
-              if (
-                generation === this.sessionGeneration &&
-                this.session.token === expectedToken
-              ) {
-                this.handOffTokenToBackend(expectedToken);
-              }
-            });
-          }
-          if (
-            generation === this.sessionGeneration &&
-            this.pendingNavigationUrl &&
-            this.session.isValid()
-          ) {
-            const url = this.pendingNavigationUrl;
-            this.pendingNavigationUrl = null;
-            this.ngZone.run(() => {
-              void this.router.navigateByUrl(url);
-            });
-          }
-        },
-        error: () => {
-          if (generation === this.sessionGeneration) {
-            this.lastFailedRenewalAt = Date.now();
-          }
-        },
-      });
     }
-    return flight.pipe(map(result => result.token));
-  }
-
-  private async performRenewal(rejectedToken?: string): Promise<RenewalResult> {
-    const generation = this.sessionGeneration;
-    const previousToken = this.session.token;
-
-    const ensureActiveSameSession = () => {
-      if (
-        generation !== this.sessionGeneration ||
-        this.switchingAccount ||
-        (this.isBrowser && !this.session.hasSession())
-      ) {
-        throw new SessionSupersededError(
-          'Signed out or switched account during session renewal.',
-          previousToken,
-        );
-      }
-    };
-
-    const saveIfStillSignedIn = (token: string) => {
-      this.session.syncFromStorage();
-      ensureActiveSameSession();
-      if (!isSameSessionAccount(previousToken, token)) {
-        const mismatch = new AccountMismatchError();
-        this.onSessionRenewalFailed(undefined, mismatch);
-        throw mismatch;
-      }
-      this.saveFreshSession(token, resolveSessionExpiry(token));
-    };
-
-    const rethrowRenewalError = (error: unknown): never => {
-      if (
-        !(error instanceof AccountMismatchError) &&
-        !(error instanceof SessionSupersededError)
-      ) {
-        ensureActiveSameSession();
-        throw toAuthRenewalError(error, previousToken);
-      }
-      throw error;
-    };
-
-    if (environment.isLocal) {
-      try {
-        // Wait for Firebase to restore the user after a reload or wake-up.
-        await this.auth.authStateReady();
-        ensureActiveSameSession();
-        const user = this.auth.currentUser;
-        if (!user) {
-          throw new Error('Firebase session is no longer available.');
-        }
-        const token = await user.getIdToken(true);
-        saveIfStillSignedIn(token);
-        return {token, renewedHere: true};
-      } catch (error) {
-        return rethrowRenewalError(error);
-      }
+    if (this.rejectedRenewedTokens.has(rejectedToken)) {
+      return throwError(
+        () =>
+          new AuthRenewalError(
+            'The server rejected a renewed token.',
+            rejectedToken,
+          ),
+      );
+    }
+    const current = this.getAccessToken();
+    if (
+      current &&
+      current !== rejectedToken &&
+      !this.rejectedRenewedTokens.has(current)
+    ) {
+      return of(current);
     }
 
-    const renew = async (): Promise<RenewalResult> => {
-      ensureActiveSameSession();
-      const adopted = this.freshTokenFromOtherTab(previousToken, rejectedToken);
-      if (adopted) return {token: adopted, renewedHere: false};
-      ensureActiveSameSession();
-      try {
-        const token = await firstValueFrom(
-          this.gisClient.prompt$({
-            clientId: environment.GOOGLE_CLIENT_ID,
-            silent: true,
-            startingToken: previousToken,
-            onBlockToken: blockedToken => {
-              if (
-                generation === this.sessionGeneration &&
-                this.session.token === blockedToken
-              ) {
-                this.promptBlockedToken = blockedToken;
-              }
-            },
-          }),
-        );
-        saveIfStillSignedIn(token);
-        return {token, renewedHere: true};
-      } catch (error) {
-        if (
-          generation === this.sessionGeneration &&
-          !this.switchingAccount &&
-          this.session.hasSession()
-        ) {
-          const lateAdopted = this.freshTokenFromOtherTab(
-            previousToken,
+    const oktaAuth = this.oktaAuth;
+    this.ensureStarted();
+    const key =
+      environment.okta.tokenForApi === 'access' ? 'accessToken' : 'idToken';
+    return from(oktaAuth.tokenManager.renew(key)).pipe(
+      map(renewed => {
+        const fields = renewed as {accessToken?: string; idToken?: string};
+        const token =
+          key === 'accessToken' ? fields?.accessToken : fields?.idToken;
+        if (!token || token === rejectedToken) {
+          throw new AuthRenewalError(
+            'Okta returned no new token.',
             rejectedToken,
           );
-          if (lateAdopted) return {token: lateAdopted, renewedHere: false};
         }
-        return rethrowRenewalError(error);
-      }
-    };
-
-    return this.runWithRenewLock(renew);
-  }
-
-  private async runWithRenewLock<T>(fn: () => Promise<T>): Promise<T> {
-    const locks = typeof navigator !== 'undefined' ? navigator.locks : null;
-    if (!locks?.request) return fn();
-
-    let lockAcquired = false;
-    const controller = new AbortController();
-    const timer = this.ngZone.runOutsideAngular(() =>
-      setTimeout(() => controller.abort(), LOCK_WAIT_TIMEOUT_MS),
+        return token;
+      }),
+      catchError(error =>
+        throwError(() => toAuthRenewalError(error, rejectedToken)),
+      ),
     );
-    try {
-      return await locks.request(
-        RENEW_LOCK_NAME,
-        {signal: controller.signal},
-        () => {
-          lockAcquired = true;
-          clearTimeout(timer);
-          return fn();
-        },
-      );
-    } catch (error) {
-      if (!lockAcquired && controller.signal.aborted) {
-        return fn();
-      }
-      throw error;
-    } finally {
-      clearTimeout(timer);
-    }
   }
 
-  /** Re-reads storage; returns the token if another tab already renewed. */
-  private freshTokenFromOtherTab(
-    previousToken: string | null,
-    rejectedToken?: string,
-  ): string | null {
-    this.session.syncFromStorage();
-    const token = this.session.token;
-    if (!token || token === rejectedToken) return null;
-    if (!isSameSessionAccount(previousToken, token)) return null;
-    if (rejectedToken) {
-      return this.session.isValid() ? token : null;
-    }
-    return !this.session.needsRenewal() ? token : null;
-  }
-
-  /** Lets the backend store the fresh token for queued workflows. */
-  private handOffTokenToBackend(token: string): void {
-    this.syncUserWithBackend$(token).subscribe({
-      error: error =>
-        console.warn(
-          'Could not share the renewed session with the server.',
-          error,
-        ),
-    });
-  }
-
-  private getPromptBlockedDelayMs(now: number): number {
-    if (
-      this.session.isValid(now) &&
-      this.promptBlockedToken !== null &&
-      this.promptBlockedToken === this.session.token &&
-      this.session.expiry !== null
-    ) {
-      return Math.max(1, this.session.expiry - now + 1000);
-    }
-    return 0;
-  }
-
-  /** Timer / wake / reconnect / in-buffer request trigger. */
-  private renewInBackground(trigger: RenewTrigger | 'request'): void {
-    if (this.switchingAccount || this.interactiveSignInCount > 0) return;
-    if (trigger === 'online') {
-      this.lastFailedRenewalAt = null;
-      this.promptBlockedToken = null;
-    } else if (trigger === 'wake' && !this.session.isValid()) {
-      this.lastFailedRenewalAt = null;
-    }
-
-    if (!this.session.needsRenewal()) return;
-    if (this.isEnvironmentBlocked()) return;
-    const now = Date.now();
-    if (!this.inFlightRenewal$) {
-      if (this.isInFailureCooldown(now)) {
-        if (this.lastFailedRenewalAt !== null) {
-          this.session.scheduleRenewal(
-            Math.max(
-              1,
-              RENEW_RETRY_MS - (now - this.lastFailedRenewalAt),
-              this.getPromptBlockedDelayMs(now),
-            ),
-          );
-        }
-        return;
-      }
-      if (
-        this.session.isValid(now) &&
-        this.promptBlockedToken !== null &&
-        this.promptBlockedToken === this.session.token
-      ) {
-        this.session.scheduleRenewal(this.getPromptBlockedDelayMs(now));
-        return;
-      }
-    }
-
-    this.renewSession$().subscribe({
-      error: error => {
-        if (error instanceof SessionSupersededError) {
-          return;
-        }
-        if (error instanceof AccountMismatchError || !this.session.isValid()) {
-          this.onSessionRenewalFailed(undefined, toAuthRenewalError(error));
-          return;
-        }
-        console.warn(
-          'Session renewal failed; retrying shortly.',
-          error instanceof AuthRenewalError ? error.message : error,
-        );
-        const delay = Math.max(
-          RENEW_RETRY_MS,
-          this.getPromptBlockedDelayMs(Date.now()),
-        );
-        this.session.scheduleRenewal(delay);
-      },
-    });
+  /** Remembers a renewed token that the backend still rejected. */
+  recordRejectedRenewedToken(token: string): void {
+    this.rejectedRenewedTokens.add(token);
   }
 
   /**
-   * Called when an expired session could not be renewed. Idempotent once the
-   * session is cleared or superseded by another account/newer valid token.
-   * Hidden tabs and offline browsers keep the session and remember `targetUrl`
-   * to finish navigating on wake/reconnect; otherwise the user sees a single
-   * session-expired notice and is sent to login with returnUrl.
+   * The session could not be renewed: sign in again through Okta.
+   *
+   * Straight to Okta rather than to the login page, so a user whose Okta
+   * session is still alive comes back to where they were without a click.
+   * Many requests fail together when a session lapses, so only the first
+   * starts the redirect; none does on the login routes, where a redirect
+   * would fight the page.
    */
   onSessionRenewalFailed(targetUrl?: string, error?: Error): void {
-    if (error instanceof SessionSupersededError) {
+    if (error instanceof SessionSupersededError) return;
+    if (!isPlatformBrowser(this.platformId) || this.isCompletingLogin()) {
       return;
     }
-    if (!this.isBrowser) return;
+    if (this.reauthenticating) return;
+    this.reauthenticating = true;
 
-    if (this.syncAndCheckSwitchingAccount() || !this.session.hasSession()) {
-      return;
-    }
-
-    const failedToken =
-      error instanceof AuthRenewalError ? (error.rejectedToken ?? null) : null;
-    const currentToken = this.session.token;
-    if (!(error instanceof AccountMismatchError)) {
-      if (
-        failedToken &&
-        currentToken &&
-        currentToken !== failedToken &&
-        (!isSameSessionAccount(failedToken, currentToken) ||
-          this.session.isValid())
-      ) {
-        return;
-      }
-      if (!failedToken && this.session.isValid()) {
-        return;
-      }
-    }
-
-    const candidateUrl = sanitizeReturnUrl(
-      this.resolveActiveTargetUrl(targetUrl),
-    );
-    if (this.isEnvironmentBlocked()) {
-      if (candidateUrl) {
-        this.pendingNavigationUrl = candidateUrl;
-      }
-      return;
-    }
-    this.pendingNavigationUrl = null;
-    this.ngZone.run(() => {
-      this.notificationService.show(
-        SESSION_EXPIRED_MESSAGE,
-        'info',
-        undefined,
-        'info',
-        SESSION_EXPIRED_DURATION_MS,
-      );
-      void this.expireSession(candidateUrl);
+    const returnUrl =
+      sanitizeReturnUrl(targetUrl ?? this.currentUrl()) ?? HOME_ROUTE;
+    this.login(returnUrl).catch(loginError => {
+      this.reauthenticating = false;
+      console.error('Could not start the Okta sign-in.', loginError);
     });
   }
 
+  /** Sends the browser to the login page, keeping an internal return URL. */
   redirectToLogin(returnUrl?: string | null): void {
     const safeReturnUrl = sanitizeReturnUrl(returnUrl);
-    if (safeReturnUrl && safeReturnUrl !== '/') {
+    if (safeReturnUrl && safeReturnUrl !== HOME_ROUTE) {
       void this.router.navigate([LOGIN_ROUTE], {
         queryParams: {returnUrl: safeReturnUrl},
       });
@@ -724,298 +290,224 @@ export class AuthService implements OnDestroy {
     void this.router.navigate([LOGIN_ROUTE]);
   }
 
-  private fetchUserWithToken$(token: string): Observable<UserModel> {
-    return defer(() => {
-      const headers = new HttpHeaders().set('Authorization', `Bearer ${token}`);
-      return this.httpClient
-        .get<UserModel>(`${environment.backendURL}/users/me`, {headers})
-        .pipe(
-          catchError((error: HttpErrorResponse) => {
-            console.error('Failed to sync user with backend', error);
-            return throwError(
-              () =>
-                new Error(
-                  error?.error?.detail ||
-                    `Could not synchronize user profile with the server. ${error?.error?.detail}`,
-                ),
-            );
-          }),
+  /** The stored API token, unrenewed; upstream's name for getAccessToken. */
+  getToken(): string | null {
+    return this.getAccessToken();
+  }
+
+  /** True on /login and /login/callback, or while Okta's redirect lands. */
+  private isCompletingLogin(): boolean {
+    return (
+      !!this.oktaAuth?.isLoginRedirect() ||
+      isLoginPath(window.location.pathname)
+    );
+  }
+
+  private currentUrl(): string {
+    return `${window.location.pathname}${window.location.search}`;
+  }
+
+  /**
+   * The token to put in the Authorization header, renewing it if needed.
+   *
+   * Which token that is comes from `environment.okta.tokenForApi`. Phase 1
+   * sends the ID token because the tenant has no custom authorization server
+   * yet; phase 2 sends the access token. Emits null when there is no session.
+   */
+  getApiToken$(): Observable<string | null> {
+    if (!this.oktaAuth || !isPlatformBrowser(this.platformId)) {
+      return of(null);
+    }
+    const oktaAuth = this.oktaAuth;
+
+    this.ensureStarted();
+
+    if (environment.okta.tokenForApi === 'access') {
+      return from(oktaAuth.getOrRenewAccessToken()).pipe(
+        catchError(error => this.noSession('access token renewal', error)),
+      );
+    }
+
+    // There is no getOrRenewIdToken(), so renew explicitly when the stored
+    // ID token has expired.
+    return from(oktaAuth.tokenManager.getTokens()).pipe(
+      switchMap(tokens => {
+        const idToken = tokens.idToken;
+        if (!idToken) return of(null);
+        if (!oktaAuth.tokenManager.hasExpired(idToken)) {
+          return of(idToken.idToken);
+        }
+        return from(oktaAuth.tokenManager.renew('idToken')).pipe(
+          map(renewed => (renewed as {idToken?: string})?.idToken ?? null),
         );
-    });
-  }
-
-  private syncUserWithBackend$(token: string): Observable<UserModel> {
-    return defer(() => {
-      const generation = this.sessionGeneration;
-      return this.fetchUserWithToken$(token).pipe(
-        tap((userDetails: UserModel) => {
-          if (
-            generation === this.sessionGeneration &&
-            (!this.isBrowser || this.session.token === token)
-          ) {
-            localStorage.setItem(USER_DETAILS, JSON.stringify(userDetails));
-          }
-        }),
-      );
-    });
-  }
-
-  /**
-   * User-initiated sign-out: also turns off Google auto sign-in so the next
-   * visit shows the login page. Does not touch queued workflows on the server.
-   */
-  async logout(route: string = LOGIN_ROUTE) {
-    this.gisClient.disableAutoSelect();
-    return this.endSession(route);
-  }
-
-  /** Automatic sign-out after a failed renewal; keeps silent sign-in enabled. */
-  async expireSession(returnUrl?: string | null) {
-    return this.endSession(LOGIN_ROUTE, returnUrl);
-  }
-
-  private async endSession(
-    route: string,
-    returnUrl?: string | null,
-  ): Promise<void> {
-    this.resetRenewalState();
-    this.currentOAuthAccessToken = null; // Clear stored token on logout
-    this.session.clear(); // Removal also signs out other open tabs.
-    if (this.isBrowser) {
-      localStorage.removeItem(USER_DETAILS);
-      localStorage.removeItem('showTooltip');
-    }
-    const safeReturnUrl = sanitizeReturnUrl(returnUrl);
-    this.ngZone.run(() => {
-      if (route === LOGIN_ROUTE && safeReturnUrl && safeReturnUrl !== '/') {
-        this.redirectToLogin(safeReturnUrl);
-      } else {
-        void this.router.navigateByUrl(route);
-      }
-    });
-    try {
-      await this.auth.signOut();
-    } catch (e) {
-      console.error('Sign Out Error', e);
-    }
-  }
-
-  protected reloadToHome(): void {
-    if (this.isBrowser) {
-      window.location.assign('/');
-    }
-  }
-
-  private handleAccountSwitchedElsewhere(incoming: StoredSession): void {
-    const generation = this.resetRenewalState(true);
-
-    this.accountSwitchSub = this.syncUserWithBackend$(incoming.token)
-      .pipe(timeout(ACCOUNT_SWITCH_SYNC_TIMEOUT_MS))
-      .subscribe({
-        next: () => {
-          if (generation !== this.sessionGeneration) return;
-          this.switchingAccount = false;
-          this.accountSwitchSub = null;
-          this.reloadToHome();
-        },
-        error: () => {
-          if (generation !== this.sessionGeneration) return;
-          this.purgeStaleUserDetailsIfMismatch(incoming.token);
-          this.switchingAccount = false;
-          this.accountSwitchSub = null;
-          this.reloadToHome();
-        },
-      });
-  }
-
-  private purgeStaleUserDetailsIfMismatch(token: string): void {
-    if (!this.isBrowser) return;
-    const raw = localStorage.getItem(USER_DETAILS);
-    if (!raw) return;
-
-    let incomingEmail: string | null = null;
-    try {
-      const payload = decodeGoogleJwtPayload(token);
-      incomingEmail =
-        typeof payload.email === 'string' && payload.email.trim()
-          ? payload.email.trim().toLowerCase()
-          : null;
-    } catch {
-      incomingEmail = null;
-    }
-
-    let storedEmail: string | null = null;
-    try {
-      const parsed = JSON.parse(raw) as Partial<UserModel> | null;
-      storedEmail =
-        typeof parsed?.email === 'string' && parsed.email.trim()
-          ? parsed.email.trim().toLowerCase()
-          : null;
-    } catch {
-      storedEmail = null;
-    }
-
-    if (!incomingEmail || !storedEmail || storedEmail !== incomingEmail) {
-      localStorage.removeItem(USER_DETAILS);
-    }
-  }
-
-  private saveFreshSession(token: string, expiry: number): void {
-    if (
-      this.session.token &&
-      !isSameSessionAccount(this.session.token, token)
-    ) {
-      this.sessionGeneration++;
-    }
-    this.lastFailedRenewalAt = null;
-    this.promptBlockedToken = null;
-    this.session.save(token, expiry);
-    if (this.session.needsRenewal()) {
-      this.session.scheduleRenewal(RENEW_RETRY_MS);
-    }
-  }
-
-  private isHidden(): boolean {
-    return (
-      typeof document !== 'undefined' && document.visibilityState === 'hidden'
+      }),
+      catchError(error => this.noSession('ID token renewal', error)),
     );
   }
 
-  private isOffline(): boolean {
-    return typeof navigator !== 'undefined' && !navigator.onLine;
-  }
-
-  private isEnvironmentBlocked(): boolean {
-    return this.isHidden() || this.isOffline();
-  }
-
-  private syncAndCheckSwitchingAccount(): boolean {
-    if (this.switchingAccount) {
-      return true;
-    }
-    this.session.syncFromStorage();
-    return this.switchingAccount;
-  }
-
-  private getDeferredRenewalError(
-    failedToken: string | null,
-    now = Date.now(),
-  ): AuthRenewalError | null {
-    if (this.inFlightRenewal$) {
-      return null;
-    }
-    if (this.isEnvironmentBlocked()) {
-      return new AuthRenewalError(
-        'Session renewal deferred while hidden or offline.',
-        failedToken,
-      );
-    }
-    if (this.isInFailureCooldown(now)) {
-      return new AuthRenewalError(
-        'Session renewal is in cooldown after recent failure.',
-        failedToken,
-      );
-    }
-    return null;
-  }
-
-  private isInFailureCooldown(now = Date.now()): boolean {
-    return (
-      this.lastFailedRenewalAt !== null &&
-      now - this.lastFailedRenewalAt < RENEW_RETRY_MS
-    );
-  }
-
-  private resolveActiveTargetUrl(explicitUrl?: string | null): string | null {
-    if (explicitUrl) {
-      return explicitUrl;
-    }
-    if (this.pendingNavigationUrl) {
-      return this.pendingNavigationUrl;
-    }
-    const nav = this.router.getCurrentNavigation();
-    const navUrl = nav?.finalUrl?.toString() ?? nav?.extractedUrl?.toString();
-    if (navUrl) {
-      return navUrl;
-    }
-    if (this.router.url && this.router.url !== '/') {
-      return this.router.url;
-    }
-    return this.readBrowserLocationUrl() ?? this.router.url ?? null;
-  }
-
-  private readBrowserLocationUrl(): string | null {
-    if (!this.isBrowser) {
-      return null;
-    }
-    const pathname = window.location.pathname;
-    if (!pathname) {
-      return null;
-    }
-    return `${pathname}${window.location.search}${window.location.hash}`;
-  }
-
-  private navigateToLoginIfNeeded(): void {
-    const activeUrl = this.resolveActiveTargetUrl();
-    if (
-      isLoginPath(activeUrl) ||
-      (this.isBrowser && isLoginPath(window.location.pathname))
-    ) {
-      return;
-    }
-    this.redirectToLogin(activeUrl);
-  }
-
   /**
-   * True when the current token is still valid. Guards own redirecting
-   * unauthenticated navigations; cross-tab sign-out is handled in syncFromStorage.
+   * Reports a token failure as "no session", but noisily.
+   *
+   * Returning null is right: getValidIdentityPlatformToken$ turns it into an
+   * AuthRenewalError, the interceptor hands that to onSessionRenewalFailed,
+   * and the user is sent back through Okta. Swallowing the cause silently is
+   * not. An expired refresh token, an Okta outage and a
+   * missing CORS Trusted Origin all land here and are otherwise
+   * indistinguishable from simply being signed out, which makes the
+   * silent-renewal failures the hardest thing here to diagnose in production.
    */
-  isLoggedIn(): boolean {
-    if (!this.isBrowser || this.syncAndCheckSwitchingAccount()) return false;
-
-    const valid = this.session.isValid();
-    if (valid) {
-      this.pendingNavigationUrl = null;
-    }
-    return valid;
-  }
-
-  /** True when a (possibly expired) session exists that can be renewed. */
-  hasRenewableSession(): boolean {
-    return this.isBrowser && this.session.hasSession();
-  }
-
-  isUserAdmin() {
-    if (!this.isBrowser) return false;
-
-    const user_role = this.userService.getUserDetails()?.roles;
-    return user_role?.includes(UserRolesEnum.ADMIN) || false;
-  }
-
-  isUserWorkflows() {
-    if (!this.isBrowser) return false;
-
-    const user_role = this.userService.getUserDetails()?.roles;
-    return user_role?.includes(UserRolesEnum.WORKFLOWS) || false;
-  }
-
-  getToken() {
-    return this.session.token;
-  }
-
-  setOAuthAccessToken(token: string | null): void {
-    this.currentOAuthAccessToken = token;
-  }
-
-  getOAuthAccessToken(): string | null {
-    return this.currentOAuthAccessToken;
+  private noSession(operation: string, error: unknown): Observable<null> {
+    console.error(
+      `Okta ${operation} failed; continuing without a token. If this repeats ` +
+        'for signed-in users, check that this origin is a Trusted Origin ' +
+        'with CORS enabled in Okta.',
+      error,
+    );
+    return of(null);
   }
 
   /**
-   * Retrieves the currently stored access token.
+   * The current API token without attempting a renewal.
+   *
+   * Convenience for callers that cannot await; prefer `getApiToken$()`.
    */
   getAccessToken(): string | null {
-    // Note: OAuth access tokens expire after 1 hour and are not renewed here.
-    return this.currentOAuthAccessToken;
+    if (!this.oktaAuth || !isPlatformBrowser(this.platformId)) return null;
+
+    return environment.okta.tokenForApi === 'access'
+      ? (this.oktaAuth.getAccessToken() ?? null)
+      : (this.oktaAuth.getIdToken() ?? null);
+  }
+
+  /**
+   * Whether there is a live, unexpired session.
+   *
+   * A pure predicate on purpose. The previous version navigated to /login as
+   * a side effect, which meant merely asking the question could move the
+   * user; the guards now own that decision.
+   */
+  isLoggedIn(): boolean {
+    if (!this.oktaAuth || !isPlatformBrowser(this.platformId)) return false;
+
+    const tokens = this.oktaAuth.tokenManager.getTokensSync();
+    const token =
+      environment.okta.tokenForApi === 'access'
+        ? tokens.accessToken
+        : tokens.idToken;
+
+    if (!token) return false;
+
+    // An expired token is still a session if a refresh token can renew it.
+    if (this.oktaAuth.tokenManager.hasExpired(token)) {
+      return !!tokens.refreshToken;
+    }
+    return true;
+  }
+
+  /** Alias retained for existing call sites. */
+  isUserLoggedIn(): boolean {
+    return this.isLoggedIn();
+  }
+
+  /**
+   * Clears local tokens and the cached profile, then redirects through Okta's
+   * logout so the Okta session ends too, not just this app's copy of it.
+   */
+  async logout(route: string = LOGIN_ROUTE): Promise<void> {
+    this.clearLocalSession();
+
+    if (!this.oktaAuth) {
+      await this.router.navigateByUrl(route);
+      return;
+    }
+
+    try {
+      await this.oktaAuth.signOut({
+        postLogoutRedirectUri: this.oktaAuth.options.postLogoutRedirectUri,
+      });
+    } catch (error) {
+      console.error('Okta sign-out failed; clearing local session.', error);
+      this.oktaAuth.tokenManager.clear();
+      await this.router.navigateByUrl(route);
+    }
+  }
+
+  isUserAdmin(): boolean {
+    if (!isPlatformBrowser(this.platformId)) return false;
+
+    return (
+      this.userService.getUserDetails()?.roles?.includes(UserRolesEnum.ADMIN) ||
+      false
+    );
+  }
+
+  isUserWorkflows(): boolean {
+    if (!isPlatformBrowser(this.platformId)) return false;
+
+    return (
+      this.userService
+        .getUserDetails()
+        ?.roles?.includes(UserRolesEnum.WORKFLOWS) || false
+    );
+  }
+
+  /**
+   * Fetches the profile the backend derives from the token and caches it.
+   *
+   * The backend is the source of truth for roles, so this runs on every
+   * login rather than trusting whatever is already in localStorage.
+   */
+  syncUserWithBackend$(token: string): Observable<UserModel> {
+    const headers = new HttpHeaders().set('Authorization', `Bearer ${token}`);
+    return this.httpClient
+      .get<UserModel>(`${environment.backendURL}/users/me`, {headers})
+      .pipe(
+        tap((userDetails: UserModel) => {
+          if (isPlatformBrowser(this.platformId)) {
+            localStorage.setItem(USER_DETAILS, JSON.stringify(userDetails));
+          }
+          // The backend has accepted the token and returned roles, so this is
+          // the earliest point at which another API call is certain to work.
+          this.sessionReady.next(true);
+        }),
+        catchError((error: HttpErrorResponse) => {
+          console.error('Failed to sync user with backend', error);
+          return throwError(
+            () =>
+              new Error(
+                error?.error?.detail ||
+                  'Could not synchronize your user profile with the server.',
+              ),
+          );
+        }),
+      );
+  }
+
+  private clearLocalSession(): void {
+    if (!isPlatformBrowser(this.platformId)) return;
+
+    this.sessionReady.next(false);
+    localStorage.removeItem(USER_DETAILS);
+    localStorage.removeItem('showTooltip');
+    // Generation jobs are tracked in a root-scoped service, so without this the
+    // outgoing user's cards and their polling would survive into the next
+    // sign-in in the same tab.
+    this.searchService.clearActiveImageJob();
+    this.searchService.clearActiveVideoJob();
+    this.searchService.clearActiveVtoJob();
+    this.searchService.clearActiveAudioJob();
+  }
+
+  /**
+   * Starts the token auto-renew service exactly once.
+   *
+   * Deferred rather than done in the constructor because AuthService is
+   * constructed during SSR hydration too, and start() schedules timers.
+   * (Vestigial: SSR was removed, so hydration no longer happens; harmless.)
+   */
+  private ensureStarted(): void {
+    if (this.started || !this.oktaAuth) return;
+    this.started = true;
+    void this.oktaAuth.start();
   }
 }
