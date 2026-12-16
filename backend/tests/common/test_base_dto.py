@@ -56,3 +56,30 @@ def test_normalize_retired_text_model_returns_plain_str(raw_model, expected):
     assert normalized == expected
     assert isinstance(normalized, str)
     assert not isinstance(normalized, Enum)
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("gemini-2.5-pro", "gemini-4-argon"),
+        ("gemini-2.5-flash", "gemini-4-hydrogen"),
+        # Enum members normalise by value, so a stored enum row is covered.
+        (GenerationModelEnum.GEMINI_2_5_PRO, "gemini-4-argon"),
+        (GenerationModelEnum.GEMINI_2_5_FLASH, "gemini-4-hydrogen"),
+        # Active text models pass through untouched.
+        ("gemini-4-argon", "gemini-4-argon"),
+        ("gemini-3.7-flash", "gemini-3.7-flash"),
+        # Only the text models are retired. Image and TTS models stay as is.
+        ("gemini-2.5-flash-image", "gemini-2.5-flash-image"),
+        ("gemini-2.5-pro-tts", "gemini-2.5-pro-tts"),
+        ("gemini-2.5-flash-tts", "gemini-2.5-flash-tts"),
+    ],
+)
+def test_normalize_retired_text_model(model, expected):
+    assert normalize_retired_text_model(model) == expected
+
+
+@pytest.mark.parametrize("value", ["gemini-2.5-pro", "gemini-2.5-flash"])
+def test_retired_text_models_stay_loadable_for_old_rows(value):
+    """Old media items and workflow rows still name the retired models."""
+    assert GenerationModelEnum(value).value == value

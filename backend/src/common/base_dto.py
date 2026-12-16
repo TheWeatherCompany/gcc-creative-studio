@@ -72,6 +72,7 @@ class GenerationModelEnum(str, Enum):
     GEMINI_3_PRO_IMAGE = "gemini-3-pro-image"
     GEMINI_3_1_FLASH_IMAGE = "gemini-3.1-flash-image"
     GEMINI_3_1_FLASH_LITE_IMAGE = "gemini-3.1-flash-lite-image"
+    GEMINI_NANO_BANANA_2_1 = "gemini-nano-banana-2.1"
     GEMINI_NANO_BANANA_3 = "gemini-nano-banana-3"
     GEMINI_3_FLASH_PREVIEW = "gemini-3-flash-preview"
     VTO = "virtual-try-on-001"
@@ -116,6 +117,8 @@ class GenerationModelEnum(str, Enum):
     GEMINI_2_5_PRO = "gemini-2.5-pro"
     GEMINI_2_5_FLASH = "gemini-2.5-flash"
     _DEPRECATED_VTO = "virtual-try-on-preview-08-04"
+    IMAGEN_4_UPSCALE_PREVIEW = "imagen-4.0-upscale-preview"
+    GEMINI_3_1_FLASH_PREVIEW = "gemini-3.1-flash-preview"
     GEMINI_3_PRO_PREVIEW = "gemini-3-pro-preview"
     GEMINI_3_1_FLASH_LITE_PREVIEW = "gemini-3.1-flash-lite-preview"
     GEMINI_3_PRO_IMAGE_PREVIEW = "gemini-3-pro-image-preview"
@@ -146,8 +149,17 @@ class GenerationModelEnum(str, Enum):
             GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE_PREVIEW,
             GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE,
             GenerationModelEnum.GEMINI_3_1_FLASH_LITE_IMAGE,
+            GenerationModelEnum.GEMINI_NANO_BANANA_2_1,
             GenerationModelEnum.GEMINI_NANO_BANANA_3,
         ]
+
+    @property
+    def supports_sampling_params(self) -> bool:
+        """Returns False if the API errors on temperature, seed, topK, topP."""
+        return self not in (
+            GenerationModelEnum.GEMINI_NANO_BANANA_2_1,
+            GenerationModelEnum.GEMINI_NANO_BANANA_3,
+        )
 
     @property
     def is_gemini_omni_model(self) -> bool:
@@ -246,6 +258,7 @@ class GenerationModelEnum(str, Enum):
             GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE_PREVIEW,
             GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE,
             GenerationModelEnum.GEMINI_3_1_FLASH_LITE_IMAGE,
+            GenerationModelEnum.GEMINI_NANO_BANANA_2_1,
             GenerationModelEnum.GEMINI_NANO_BANANA_3,
         ]:
             return [
@@ -305,6 +318,7 @@ class GenerationModelEnum(str, Enum):
             GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE_PREVIEW,
             GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE,
             GenerationModelEnum.GEMINI_3_1_FLASH_LITE_IMAGE,
+            GenerationModelEnum.GEMINI_NANO_BANANA_2_1,
             GenerationModelEnum.GEMINI_NANO_BANANA_3,
         ]:
             return 14

@@ -59,6 +59,13 @@ USER = UserModel(
 )
 SOURCE = SimpleNamespace(
     id=7,
+    workspace_id=1,
+    deleted_at=None,
+    asset_type=None,
+    external_url=None,
+    titles=[],
+    descriptions=[],
+    original_filename=None,
     gcs_uri="gs://bucket/source.png",
     gcs_uris=["gs://bucket/source.mp4"],
     original_gcs_uris=None,
@@ -165,7 +172,8 @@ def test_image_job_releases_its_connection_during_generation(probe):
         patch("src.images.imagen_service.GeminiService"),
         patch("src.images.imagen_service.GcsService"),
         patch("src.images.imagen_service.IamSignerCredentials"),
-        patch("src.images.imagen_service.GenAIModelSetup.init"),
+        patch("src.images.imagen_service.GenAIModelSetup.get_global_client"),
+        patch("src.images.imagen_service.GenAIModelSetup.get_regional_client"),
         patch(
             "src.images.imagen_service.generate_image_thumbnail_from_gcs",
             return_value="gs://bucket/thumb.png",
@@ -211,7 +219,9 @@ def test_vto_job_releases_its_connection_during_generation(probe):
             "src.images.imagen_service.generate_image_thumbnail_from_gcs",
             return_value="gs://bucket/thumb.png",
         ),
-        patch("src.images.imagen_service.GenAIModelSetup.init") as init,
+        patch(
+            "src.images.imagen_service.GenAIModelSetup.get_regional_client"
+        ) as init,
     ):
         gcs_class.return_value.download_bytes_from_gcs.return_value = b"img"
         init.return_value.models.recontext_image.side_effect = probe.record(
@@ -274,7 +284,6 @@ def _run_video(probe, dto, client_patch, configure):
         patch("src.videos.veo_service.GeminiService"),
         patch("src.videos.veo_service.GcsService") as gcs_class,
         patch("src.videos.veo_service.generate_thumbnail", return_value=None),
-        patch("src.videos.veo_service.GenAIModelSetup.init"),
         patch(client_patch) as client_factory,
     ):
         gcs_class.return_value.upload_file_to_gcs.return_value = "gs://b/v.mp4"
@@ -303,7 +312,10 @@ def test_veo_job_releases_its_connection_while_veo_runs(probe):
         client.models.generate_videos.side_effect = probe.record(operation)
 
     _run_video(
-        probe, dto, "src.videos.veo_service.GenAIModelSetup.init", configure
+        probe,
+        dto,
+        "src.videos.veo_service.GenAIModelSetup.get_regional_client",
+        configure,
     )
 
     probe.assert_released_and_completed()

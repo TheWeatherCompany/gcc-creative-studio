@@ -20,7 +20,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
+from google.genai import types
 from PIL import Image as PILImage
+from pydantic import ValidationError
 
 from src.common.base_dto import AspectRatioEnum, GenerationModelEnum
 from src.common.schema.media_item_model import (
@@ -29,7 +31,9 @@ from src.common.schema.media_item_model import (
     MediaItemModel,
     MimeTypeEnum,
 )
+from src.config.config_service import config_service
 from src.galleries.revision_lineage import RevisionLineage
+from src.images.dto.clean_upscale_dto import CleanUpscaleDto
 from src.images.dto.create_imagen_dto import CreateImagenDto
 from src.images.dto.upscale_imagen_dto import UpscaleImagenDto
 from src.images.dto.vto_dto import VtoDto, VtoInputLink, VtoSourceMediaItemLink
@@ -45,12 +49,22 @@ from src.users.user_model import UserModel
 from src.workspaces.generation_workspace import GenerationContext
 
 
+@pytest.fixture(name="private_first")
+def fixture_private_first(monkeypatch):
+    """Turns on private-first routing, which is off by default in the fork."""
+    monkeypatch.setattr(config_service, "GENERATION_PRIVATE_FIRST", True)
+
+
 @pytest.fixture(name="mock_media_repo")
 def fixture_mock_media_repo():
     repo = AsyncMock()
     repo.create = AsyncMock()
     repo.get_by_id = AsyncMock()
     repo.update = AsyncMock()
+    # Default: user has no in-flight generations, so the per-user cap allows the
+    # request. Individual tests override the return value to exercise the cap.
+    repo.count_active_generations = AsyncMock(return_value=0)
+    repo.list_active_generations = AsyncMock(return_value=[])
     return repo
 
 
@@ -492,6 +506,161 @@ class TestImagenServiceMethods:
         mock_gemini_gen.assert_not_called()
 
     @pytest.mark.anyio
+    async def test_start_image_generation_job_rejected_at_cap(
+        self,
+        imagen_service,
+        mock_media_repo,
+        sample_create_imagen_dto,
+        sample_user,
+    ):
+        # User is already at the per-user in-flight cap.
+        mock_media_repo.count_active_generations.return_value = (
+            config_service.GENERATION_EFFECTIVE_MAX_PER_USER
+        )
+        mock_executor = MagicMock()
+
+        with pytest.raises(HTTPException) as exc_info:
+            await imagen_service.start_image_generation_job(
+                request_dto=sample_create_imagen_dto,
+                user=sample_user,
+                executor=mock_executor,
+            )
+
+        assert exc_info.value.status_code == 429
+        # Nothing is created or submitted when the cap is hit.
+        mock_media_repo.create.assert_not_called()
+        mock_executor.submit.assert_not_called()
+        # The cap is counted against the user's in-flight images only, so a
+        # video generation cannot consume an image slot.
+        mock_media_repo.count_active_generations.assert_awaited_once_with(
+            user_id=sample_user.id,
+            mime_type_prefix="image/",
+        )
+
+    @pytest.mark.anyio
+    async def test_start_vto_generation_job_rejected_at_cap(
+        self,
+        imagen_service,
+        mock_media_repo,
+        sample_user,
+    ):
+        request_dto = VtoDto(
+            workspace_id=1,
+            person_image={"source_asset_id": 101},
+            top_image={"source_asset_id": 102},
+        )
+        mock_media_repo.count_active_generations.return_value = (
+            config_service.GENERATION_EFFECTIVE_MAX_PER_USER
+        )
+        mock_executor = MagicMock()
+
+        with pytest.raises(HTTPException) as exc_info:
+            await imagen_service.start_vto_generation_job(
+                request_dto=request_dto,
+                user=sample_user,
+                executor=mock_executor,
+            )
+
+        assert exc_info.value.status_code == 429
+        mock_media_repo.create.assert_not_called()
+        mock_executor.submit.assert_not_called()
+
+    @pytest.mark.anyio
+    async def test_start_upload_upscale_job_rejected_at_cap(
+        self,
+        imagen_service,
+        mock_media_repo,
+        sample_user,
+    ):
+        # An upscale creates an in-flight image row like any other generation,
+        # so it must respect the same cap rather than being a way around it.
+        mock_media_repo.count_active_generations.return_value = (
+            config_service.GENERATION_EFFECTIVE_MAX_PER_USER
+        )
+        mock_executor = MagicMock()
+
+        with pytest.raises(HTTPException) as exc_info:
+            await imagen_service.start_upload_upscale_job(
+                user=sample_user,
+                executor=mock_executor,
+                workspace_id=1,
+                mime_type="image/png",
+                file_bytes=b"png",
+                filename="in.png",
+                upscale_factor="x2",
+            )
+
+        assert exc_info.value.status_code == 429
+        mock_media_repo.create.assert_not_called()
+        mock_executor.submit.assert_not_called()
+
+    @pytest.mark.anyio
+    async def test_list_active_image_generations(
+        self,
+        imagen_service,
+        mock_media_repo,
+        sample_user,
+    ):
+        mock_media_repo.list_active_generations.return_value = [
+            MediaItemModel(
+                id=901,
+                workspace_id=1,
+                user_id=sample_user.id,
+                user_email=sample_user.email,
+                mime_type=MimeTypeEnum.IMAGE_PNG,
+                model=GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE_PREVIEW,
+                aspect_ratio="1:1",
+                status=JobStatusEnum.PROCESSING,
+                gcs_uris=[],
+                original_gcs_uris=[],
+            ),
+        ]
+
+        items = await imagen_service.list_active_image_generations(
+            user=sample_user,
+        )
+
+        assert [item.id for item in items] == [901]
+        # In-flight jobs have no output yet.
+        assert items[0].presigned_urls == []
+        kwargs = mock_media_repo.list_active_generations.await_args.kwargs
+        assert kwargs["user_id"] == sample_user.id
+        assert kwargs["mime_type_prefix"] == "image/"
+        # The page size must cover the cap, or a user at the cap would be left
+        # with in-flight jobs that have no card.
+        assert (
+            kwargs["limit"] >= config_service.GENERATION_EFFECTIVE_MAX_PER_USER
+        )
+
+    @pytest.mark.anyio
+    async def test_start_clean_upscale_job_rejected_at_cap(
+        self,
+        imagen_service,
+        mock_media_repo,
+        sample_user,
+    ):
+        """A clean upscale writes image rows, so it cannot be a way round the cap."""
+        mock_media_repo.count_active_generations.return_value = (
+            config_service.GENERATION_EFFECTIVE_MAX_PER_USER
+        )
+        mock_executor = MagicMock()
+
+        with pytest.raises(HTTPException) as exc_info:
+            await imagen_service.start_clean_upscale_job(
+                request_dto=CleanUpscaleDto(
+                    workspace_id=1,
+                    target_resolution="2K",
+                    media_item_ids=[5],
+                ),
+                user=sample_user,
+                executor=mock_executor,
+            )
+
+        assert exc_info.value.status_code == 429
+        mock_media_repo.create.assert_not_called()
+        mock_executor.submit.assert_not_called()
+
+    @pytest.mark.anyio
     async def test_start_image_generation_job_success(
         self,
         imagen_service,
@@ -720,6 +889,7 @@ class TestImagenServiceMethods:
         mock_media_repo.create.assert_not_called()
         mock_executor.submit.assert_not_called()
 
+    @pytest.mark.usefixtures("private_first")
     @pytest.mark.anyio
     async def test_shared_workspace_routes_to_personal_and_guards_refs(
         self,
@@ -5594,3 +5764,211 @@ class TestNanoBanana3DispatchAndErrors:
             "Model 'gemini-nano-banana-3' is not available" in exc.value.detail
         )
         assert tok not in exc.value.detail
+
+
+NANO_BANANA_NO_SAMPLING_MODELS = [
+    ("gemini-nano-banana-2.1", GenerationModelEnum.GEMINI_NANO_BANANA_2_1),
+    ("gemini-nano-banana-3", GenerationModelEnum.GEMINI_NANO_BANANA_3),
+]
+
+
+def test_gemini_generate_image_forwards_temperature():
+    """Temperature reaches the model when set.
+
+    Editing benefits from a low value: it keeps the result close to the
+    reference images so the untouched parts of the frame are preserved.
+    """
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = MagicMock(candidates=[])
+
+    gemini_generate_image(
+        gcs_service=MagicMock(),
+        vertexai_client=mock_client,
+        prompt="Make the sky orange",
+        model=GenerationModelEnum.GEMINI_2_5_FLASH_IMAGE,
+        bucket_name="bucket",
+        temperature=0.2,
+    )
+
+    config = mock_client.models.generate_content.call_args.kwargs["config"]
+    assert config.temperature == 0.2
+
+
+def test_gemini_generate_image_omits_temperature_when_unset():
+    """Unset means the model's own default applies, not one we chose."""
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = MagicMock(candidates=[])
+
+    gemini_generate_image(
+        gcs_service=MagicMock(),
+        vertexai_client=mock_client,
+        prompt="A cat",
+        model=GenerationModelEnum.GEMINI_2_5_FLASH_IMAGE,
+        bucket_name="bucket",
+    )
+
+    config = mock_client.models.generate_content.call_args.kwargs["config"]
+    assert config.temperature is None
+
+
+def test_gemini_generate_image_forwards_temperature_image_to_image():
+    """Temperature also reaches the model on the image-to-image path.
+
+    Text-to-image and image-to-image share one config-building block, but
+    they are separate worker call sites; this pins the reference-image shape
+    so a future refactor dropping temperature= on that branch is caught.
+    """
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = MagicMock(candidates=[])
+    reference_image = MagicMock(
+        gcs_uri="gs://bucket/ref.png", mime_type="image/png"
+    )
+
+    gemini_generate_image(
+        gcs_service=MagicMock(),
+        vertexai_client=mock_client,
+        prompt="Make the sky orange",
+        model=GenerationModelEnum.GEMINI_2_5_FLASH_IMAGE,
+        bucket_name="bucket",
+        reference_images=[reference_image],
+        temperature=0.15,
+    )
+
+    call = mock_client.models.generate_content.call_args
+    assert call.kwargs["config"].temperature == 0.15
+    # The reference image is threaded in alongside the prompt, so we are
+    # genuinely on the image-to-image branch and not just text-to-image.
+    parts = call.kwargs["contents"][0].parts
+    assert any(getattr(p, "file_data", None) is not None for p in parts)
+
+
+def _image_part(data: bytes, thought: bool | None = None) -> types.Part:
+    return types.Part(
+        inline_data=types.Blob(data=data, mime_type="image/png"),
+        thought=thought,
+    )
+
+
+def _generate_from_parts(parts, mock_gcs_service):
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = (
+        types.GenerateContentResponse(
+            candidates=[types.Candidate(content=types.Content(parts=parts))]
+        )
+    )
+    mock_gcs_service.store_to_gcs.return_value = "gs://bucket/out.png"
+    return gemini_generate_image(
+        gcs_service=mock_gcs_service,
+        vertexai_client=mock_client,
+        prompt="A cat",
+        model=GenerationModelEnum.GEMINI_NANO_BANANA_3,
+        bucket_name="bucket",
+    )
+
+
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        # A thinking model sends its draft before the final image.
+        (
+            [_image_part(b"draft", thought=True), _image_part(b"final")],
+            b"final",
+        ),
+        (
+            [_image_part(b"final"), _image_part(b"draft", thought=True)],
+            b"final",
+        ),
+        # With several finished images the last one wins, as upstream's does.
+        ([_image_part(b"first"), _image_part(b"last")], b"last"),
+        # An image part with no bytes is not an image.
+        ([_image_part(b"final"), _image_part(b"")], b"final"),
+    ],
+    ids=["draft-first", "draft-last", "last-wins", "empty-ignored"],
+)
+def test_gemini_generate_image_picks_the_final_image(
+    parts, expected, mock_gcs_service
+):
+    """Thought images and empty parts are never stored as the result."""
+    image_obj, _ = _generate_from_parts(parts, mock_gcs_service)
+
+    assert image_obj.image.gcs_uri == "gs://bucket/out.png"
+    assert (
+        mock_gcs_service.store_to_gcs.call_args.kwargs["contents"] == expected
+    )
+
+
+def test_gemini_generate_image_returns_none_without_candidates(
+    mock_gcs_service,
+):
+    """Vertex can answer with candidates unset; that is no image, not a crash."""
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = (
+        types.GenerateContentResponse(candidates=None)
+    )
+
+    result = gemini_generate_image(
+        gcs_service=mock_gcs_service,
+        vertexai_client=mock_client,
+        prompt="A cat",
+        model=GenerationModelEnum.GEMINI_NANO_BANANA_3,
+        bucket_name="bucket",
+    )
+
+    assert result == (None, None)
+    mock_gcs_service.store_to_gcs.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        (GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE, 0.2),
+        # The API errors on temperature for this model, and old clients and
+        # persisted UI state still send one.
+        (GenerationModelEnum.GEMINI_NANO_BANANA_2_1, None),
+        (GenerationModelEnum.GEMINI_NANO_BANANA_3, None),
+    ],
+)
+def test_gemini_generate_image_temperature_depends_on_model(model, expected):
+    """Nano Banana 2 gets the temperature; 2.1 and 3 never do."""
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = MagicMock(candidates=[])
+
+    gemini_generate_image(
+        gcs_service=MagicMock(),
+        vertexai_client=mock_client,
+        prompt="A cat",
+        model=model,
+        bucket_name="bucket",
+        temperature=0.2,
+    )
+
+    config = mock_client.models.generate_content.call_args.kwargs["config"]
+    assert config.temperature == expected
+
+
+@pytest.mark.parametrize(("model_id", "model"), NANO_BANANA_NO_SAMPLING_MODELS)
+def test_create_imagen_dto_accepts_nano_banana_edit_with_14_inputs(
+    model_id, model
+):
+    """2.1 and 3 take what Nano Banana 2 takes: 14 inputs, the wide ratios."""
+    dto = CreateImagenDto(
+        prompt="Blend these",
+        workspace_id=1,
+        generation_model=model_id,
+        source_asset_ids=list(range(1, 15)),
+        aspect_ratio=AspectRatioEnum.RATIO_1_8,
+        resolution="4K",
+    )
+    assert dto.generation_model == model
+
+
+def test_create_imagen_dto_rejects_8k_for_nano_banana_2_1():
+    """Only upstream's Nano Banana 3 does 8K; our 2.1 stops at 4K."""
+    model_id = "gemini-nano-banana-2.1"
+    with pytest.raises(ValidationError, match="resolution"):
+        CreateImagenDto(
+            prompt="A cat",
+            workspace_id=1,
+            generation_model=model_id,
+            resolution="8K",
+        )

@@ -161,6 +161,7 @@ async def test_nb3_batch_rows_and_media_item_response_fields() -> None:
     user = _user(10)
     media_repo = AsyncMock()
     media_repo.db = AsyncMock()
+    media_repo.count_active_generations = AsyncMock(return_value=0)
     next_id = 100
 
     async def _create(item: MediaItemModel) -> MediaItemModel:
@@ -236,6 +237,7 @@ async def test_nb3_prompt_rewriting_modifiers_and_per_row_sessions() -> None:
     user = _user(10)
     media_repo = AsyncMock()
     media_repo.db = AsyncMock()
+    media_repo.count_active_generations = AsyncMock(return_value=0)
     gcs = MagicMock(bucket_name="test-bucket")
     gcs.upload_bytes_to_gcs.side_effect = (
         lambda data, name, mime: f"gs://test-bucket/{name}"
@@ -441,6 +443,7 @@ async def test_nb3_text_only_fail_closed_external_url_and_ref_video() -> None:
     user = _user(1)
     media_repo = AsyncMock()
     media_repo.db = AsyncMock()
+    media_repo.count_active_generations = AsyncMock(return_value=0)
     gcs = MagicMock(bucket_name="ws10")
     gcs.upload_bytes_to_gcs.side_effect = (
         lambda data, name, mime: f"gs://ws10/{name}"
@@ -541,7 +544,10 @@ async def test_nb3_text_only_fail_closed_external_url_and_ref_video() -> None:
     # external_url rejected 400 in start_image_generation_job.
     svc = ImagenService(
         iam_signer_credentials=MagicMock(),
-        media_repo=AsyncMock(db=AsyncMock()),
+        media_repo=AsyncMock(
+            db=AsyncMock(),
+            count_active_generations=AsyncMock(return_value=0),
+        ),
         gemini_service=AsyncMock(),
         gcs_service=gcs,
         source_asset_repo=AsyncMock(),
@@ -576,6 +582,7 @@ async def test_nb3_parent_folder_inheritance() -> None:
     folder_parent = _media_item(item_id=81, workspace_id=1, folder_id=88)
     svc_repo = AsyncMock()
     svc_repo.db = AsyncMock()
+    svc_repo.count_active_generations = AsyncMock(return_value=0)
     svc_repo.get_by_id = AsyncMock(return_value=folder_parent)
     svc_repo.create = AsyncMock(
         side_effect=lambda m: m.model_copy(update={"id": 805})
@@ -813,8 +820,17 @@ async def test_folder_cross_workspace_move_clears_batch_id() -> None:
     media_exec.scalars.return_value.all.return_value = [media_row]
     empty_exec = MagicMock(rowcount=1)
     empty_exec.scalars.return_value.all.return_value = []
+    # Two detaches of trashed rows come before the media select.
     mock_db.execute = AsyncMock(
-        side_effect=[media_exec, empty_exec, empty_exec, empty_exec, empty_exec]
+        side_effect=[
+            empty_exec,
+            empty_exec,
+            media_exec,
+            empty_exec,
+            empty_exec,
+            empty_exec,
+            empty_exec,
+        ]
     )
     repo.get_child_folders = AsyncMock(return_value=[])
 
@@ -826,7 +842,7 @@ async def test_folder_cross_workspace_move_clears_batch_id() -> None:
         commit=False,
     )
 
-    update_stmt = mock_db.execute.call_args_list[1].args[0]
+    update_stmt = mock_db.execute.call_args_list[3].args[0]
     compiled = str(
         update_stmt.compile(
             dialect=postgresql.dialect(),
@@ -859,7 +875,13 @@ async def test_folder_cross_workspace_move_clears_batch_id() -> None:
         )
         for c in move_db.execute.call_args_list
     ]
-    media_updates = [s for s in move_sqls if s.startswith("UPDATE media_items")]
+    # The detach of trashed rows is a second UPDATE that never sets batch_id.
+    media_updates = [
+        s
+        for s in move_sqls
+        if s.startswith("UPDATE media_items")
+        and "deleted_at IS NOT NULL" not in s
+    ]
     assert len(media_updates) == 1
     assert "batch_id=NULL" in media_updates[0]
 
@@ -871,6 +893,7 @@ async def test_clean_upscale_cross_workspace_id_injection_rejected_403() -> (
     caller = _user(1)
     media_repo = AsyncMock()
     media_repo.db = AsyncMock()
+    media_repo.count_active_generations = AsyncMock(return_value=0)
     img_svc = ImagenService(
         iam_signer_credentials=MagicMock(),
         media_repo=media_repo,
@@ -958,6 +981,7 @@ async def test_clean_upscale_8k_floor_downscale_alpha_and_legacy_mapping() -> (
     )
     media_repo = AsyncMock()
     media_repo.db = AsyncMock()
+    media_repo.count_active_generations = AsyncMock(return_value=0)
     nid = 300
 
     async def _create(item: MediaItemModel) -> MediaItemModel:
@@ -1203,6 +1227,7 @@ async def test_clean_upscale_partial_failure_limits_and_controller_routes() -> (
     editor = _user(1)
     ctrl_repo = AsyncMock()
     ctrl_repo.db = AsyncMock()
+    ctrl_repo.count_active_generations = AsyncMock(return_value=0)
     ctrl_gcs = MagicMock(bucket_name="b")
     real_svc = ImagenService(
         iam_signer_credentials=MagicMock(
@@ -1376,7 +1401,9 @@ async def test_clean_upscale_partial_failure_limits_and_controller_routes() -> (
         update={"mime_type": MimeTypeEnum.VIDEO_MP4}
     )
     up_svc_repo = AsyncMock(
-        db=AsyncMock(), get_by_id=AsyncMock(return_value=vid_item)
+        db=AsyncMock(),
+        get_by_id=AsyncMock(return_value=vid_item),
+        count_active_generations=AsyncMock(return_value=0),
     )
     up_gcs = MagicMock(bucket_name="b")
     up_svc = ImagenService(
