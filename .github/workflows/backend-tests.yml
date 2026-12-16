@@ -31,9 +31,32 @@ jobs:
   test:
     name: Lint & Test
     runs-on: ubuntu-latest
+    # Upstream's tests under tests/e2e and its Postgres harness tests need a
+    # real database. Same major version as prod Cloud SQL (POSTGRES_18).
+    services:
+      postgres:
+        image: postgres:18.7-alpine@sha256:5a7b763f3942d5a6fb42d1d966db8b86de69dfb6ebe7a95670231bc110622a9d
+        env:
+          POSTGRES_DB: creative_studio
+          POSTGRES_USER: studio_user
+          POSTGRES_PASSWORD: studio_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     env:
       PROJECT_ID: 'dummy-project-id'
-
+      DB_HOST: 'localhost'
+      DB_PORT: '5432'
+      DB_USER: 'studio_user'
+      DB_PASS: 'studio_password'
+      DB_NAME: 'creative_studio'
+      USE_CLOUD_SQL_AUTH_PROXY: 'false'
+      # Harness tests fail instead of skipping when the database is missing.
+      REQUIRE_POSTGRES_TESTS: '1'
 
     steps:
     - name: Checkout code
@@ -64,6 +87,11 @@ jobs:
       run: |
         cd backend
         uvx pylint --rcfile=pylintrc --fail-under=9.0 src tests
+
+    - name: Run database migrations
+      run: |
+        cd backend
+        uv run alembic upgrade head
 
     - name: Run tests
       run: |
