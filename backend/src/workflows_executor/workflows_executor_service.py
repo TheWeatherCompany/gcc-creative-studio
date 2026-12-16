@@ -26,6 +26,7 @@ from google.genai import types
 from httpx import AsyncClient as RestClient
 
 from src.common.base_dto import GenerationModelEnum
+from src.common.log_utils import sanitize_for_log
 from src.common.retry import call_with_l1_retry, l1_async_retrying
 from src.common.schema.genai_model_setup import GenAIModelSetup
 from src.common.schema.media_item_model import AssetRoleEnum
@@ -485,7 +486,7 @@ class WorkflowsExecutorService:
             logger.info(
                 "Call backend with url: %s, body: %s",
                 url,
-                (
+                sanitize_for_log(
                     self._redact_inline_body(payload)
                     if form_data is None
                     else form_data
@@ -506,7 +507,7 @@ class WorkflowsExecutorService:
                     "Backend error %s from %s: %s",
                     response.status_code,
                     url,
-                    response.text,
+                    sanitize_for_log(response.text),
                 )
                 error = backend_error(response.status_code, response.text)
                 # Decided on the original status: backend_error may remap
@@ -718,8 +719,8 @@ class WorkflowsExecutorService:
             uri = gcs_uris[index]
             logger.info(
                 "Adding part from URI: %s, mime_type: %s",
-                uri,
-                mime_type,
+                sanitize_for_log(uri),
+                sanitize_for_log(mime_type),
             )
             parts.append(
                 types.Part.from_uri(file_uri=uri, mime_type=mime_type),
@@ -727,7 +728,7 @@ class WorkflowsExecutorService:
 
         # Resolve Source Assets
         for asset_id in asset_ids:
-            logger.info("Resolving source asset %s", asset_id)
+            logger.info("Resolving source asset %s", sanitize_for_log(asset_id))
             url = f"{self.backend_url}/api/source_assets/{asset_id}"
             data = await self._fetch_media_record(
                 url, headers, f"source asset {asset_id}"
@@ -740,11 +741,11 @@ class WorkflowsExecutorService:
                 raise invalid_input_error(
                     f"Source asset {asset_id} has no GCS URI."
                 )
-            logger.info("Adding part from URI: %s", gcs_uri)
+            logger.info("Adding part from URI: %s", sanitize_for_log(gcs_uri))
             parts.append(
                 types.Part.from_uri(file_uri=gcs_uri, mime_type=mime_type),
             )
-        logger.info("Resolved media parts: %s", parts)
+        logger.info("Resolved media parts: %s", sanitize_for_log(parts))
         return parts
 
     async def generate_text(
@@ -820,7 +821,9 @@ class WorkflowsExecutorService:
 
         contents = []
 
-        logger.info("generate_text inputs: %s", request.inputs)
+        logger.info(
+            "generate_text inputs: %s", sanitize_for_log(request.inputs)
+        )
         # 1. Add Text Prompt
         if isinstance(request.inputs.prompt, str):
             prompt_text = request.inputs.prompt
@@ -839,7 +842,7 @@ class WorkflowsExecutorService:
                 request.inputs.input_images,
                 authorization,
             )
-            logger.info("Image parts: %s", image_parts)
+            logger.info("Image parts: %s", sanitize_for_log(image_parts))
             contents.extend(image_parts)
 
         # 3. Add Videos
