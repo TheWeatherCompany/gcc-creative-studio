@@ -33,6 +33,10 @@ ALLOWED_JOBS = frozenset(
         "src.videos.veo_service:_process_video_in_background",
         "src.videos.veo_service:_process_video_concatenation_in_background",
         "src.audios.audio_service:_process_audio_in_background",
+        "src.workbench.workbench_service:_process_timeline_in_background",
+        "src.images.nb3_generation_handlers"
+        ":_process_nb3_generation_in_background",
+        "src.images.nb3_upscale_handlers:_process_clean_upscale_in_background",
     }
 )
 
@@ -40,6 +44,14 @@ ALLOWED_JOBS = frozenset(
 # with media_item_ids. Those IDs are what gets tracked and failed.
 MEDIA_ITEM_ID_PARAM = "media_item_id"
 MEDIA_ITEM_IDS_PARAM = "media_item_ids"
+
+# Batch job arguments that hold one entry per media_item_ids entry, in the
+# same order. A retry that skips the rows already finished slices these too.
+ALIGNED_WITH_IDS: dict[str, tuple[str, ...]] = {
+    "src.images.nb3_upscale_handlers:_process_clean_upscale_in_background": (
+        "specs",
+    ),
+}
 
 
 class UnknownJobError(ValueError):
@@ -89,3 +101,27 @@ def resolve_job(name: str) -> Callable:
         raise UnknownJobError(name)
     module_name, attr = name.split(":")
     return getattr(importlib.import_module(module_name), attr)
+
+
+def narrow_batch(
+    name: str, kwargs: dict[str, Any], keep: set[int]
+) -> dict[str, Any]:
+    """Returns a batch job's arguments for only the rows in keep.
+
+    media_item_ids and every argument aligned with it are cut to the same
+    positions, so a job retried after some rows finished runs only the rest.
+    Raises ValueError when an aligned argument and the IDs differ in length.
+    """
+    ids = kwargs[MEDIA_ITEM_IDS_PARAM]
+    positions = [
+        i for i, media_item_id in enumerate(ids) if media_item_id in keep
+    ]
+    narrowed = {**kwargs, MEDIA_ITEM_IDS_PARAM: [ids[i] for i in positions]}
+    for param in ALIGNED_WITH_IDS.get(name, ()):
+        values = kwargs[param]
+        if len(values) != len(ids):
+            raise ValueError(
+                f"{name}: {param} has {len(values)} entries for {len(ids)} IDs"
+            )
+        narrowed[param] = [values[i] for i in positions]
+    return narrowed

@@ -33,7 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.common.storage_service import GcsService
 from src.database import get_db
 from src.jobs.job_codec import decode_call, staged_uris
-from src.jobs.job_registry import resolve_job
+from src.jobs.job_registry import narrow_batch, resolve_job
 from src.jobs.job_rows import (
     fail_processing_job,
     fail_stale_jobs,
@@ -88,7 +88,8 @@ async def run_job(
     else:
         ids, id_log = [body.media_item_id], {"media_id": body.media_item_id}
     log_fields = {"json_fields": {**id_log, "job": body.job}}
-    if not [i for i in ids if await is_processing(db, i)]:
+    processing = [i for i in ids if await is_processing(db, i)]
+    if not processing:
         # Finished, failed, swept, or a duplicate delivery. A batch runs
         # while any of its rows is still PROCESSING.
         return {"status": "skipped"}
@@ -101,6 +102,10 @@ async def run_job(
         kwargs = await asyncio.to_thread(
             decode_call, fn, body.kwargs, partial(_load_staged, gcs)
         )
+        if body.media_item_ids:
+            # A retry after a crash mid-batch: rows that already finished
+            # must not be generated and written again.
+            kwargs = narrow_batch(body.job, kwargs, set(processing))
         # The API and worker deploy separately. If their job signatures differ,
         # calling fn would raise TypeError: a 500, a retry that fails the same
         # way, and a row left PROCESSING until the sweep.
