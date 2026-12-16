@@ -14,13 +14,12 @@
  * limitations under the License.
  */
 
-import {Injector} from '@angular/core';
 import {ComponentFixture, TestBed} from '@angular/core/testing';
 import {MatProgressSpinnerModule} from '@angular/material/progress-spinner';
 import {MatSnackBar} from '@angular/material/snack-bar';
 import {Router} from '@angular/router';
 import {of, throwError} from 'rxjs';
-import {setAppInjector} from '../app-injector';
+import {useTestBedAppInjector} from '../testing/app-injector.testing';
 import {NotificationService} from '../common/services/notification.service';
 import {AuthService} from '../common/services/auth.service';
 import {AuthCallbackComponent} from './auth-callback.component';
@@ -53,7 +52,7 @@ describe('AuthCallbackComponent', () => {
       ],
     }).compileComponents();
 
-    setAppInjector(TestBed.inject(Injector));
+    useTestBedAppInjector();
 
     fixture = TestBed.createComponent(AuthCallbackComponent);
     component = fixture.componentInstance;

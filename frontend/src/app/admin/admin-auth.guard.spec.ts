@@ -15,10 +15,16 @@
  */
 
 import {TestBed} from '@angular/core/testing';
-import {ActivatedRouteSnapshot, RouterStateSnapshot} from '@angular/router';
-import {Observable, Subject, firstValueFrom, of, throwError} from 'rxjs';
+import {
+  ActivatedRouteSnapshot,
+  Router,
+  RouterStateSnapshot,
+} from '@angular/router';
+import {Observable, Subject, firstValueFrom, throwError} from 'rxjs';
 import {MatSnackBar} from '@angular/material/snack-bar';
 import {HttpClientTestingModule} from '@angular/common/http/testing';
+import {useTestBedAppInjector} from '../testing/app-injector.testing';
+import {NotificationService} from '../common/services/notification.service';
 import {AdminAuthGuard} from './admin-auth.guard';
 import {AuthService} from '../common/services/auth.service';
 import {LoadingService} from '../common/services/loading.service';
@@ -28,6 +34,8 @@ describe('AdminAuthGuard', () => {
   let service: AdminAuthGuard;
   let loadingService: LoadingService;
   let authService: jasmine.SpyObj<AuthService>;
+  let router: jasmine.SpyObj<Router>;
+  let notificationService: jasmine.SpyObj<NotificationService>;
 
   const route = {} as ActivatedRouteSnapshot;
   const state = {url: '/admin'} as RouterStateSnapshot;
@@ -40,9 +48,11 @@ describe('AdminAuthGuard', () => {
       'onSessionRenewalFailed',
       'redirectToLogin',
       'isUserAdmin',
-      'expireSession',
       'logout',
     ]);
+    router = jasmine.createSpyObj<Router>('Router', ['navigate']);
+    router.navigate.and.resolveTo(true);
+    notificationService = jasmine.createSpyObj('NotificationService', ['show']);
     TestBed.configureTestingModule({
       imports: [HttpClientTestingModule],
       providers: [
@@ -53,8 +63,11 @@ describe('AdminAuthGuard', () => {
           useValue: {getUserDetails: () => ({email: 'admin@example.com'})},
         },
         {provide: MatSnackBar, useValue: {}},
+        {provide: Router, useValue: router},
+        {provide: NotificationService, useValue: notificationService},
       ],
     });
+    useTestBedAppInjector();
     service = TestBed.inject(AdminAuthGuard);
     loadingService = TestBed.inject(LoadingService);
   });
@@ -94,17 +107,18 @@ describe('AdminAuthGuard', () => {
     sub.unsubscribe();
   });
 
-  it('calls expireSession (never logout) when renewed user is not an admin', async () => {
-    authService.isLoggedIn.and.returnValue(false);
-    authService.hasRenewableSession.and.returnValue(true);
-    authService.getValidIdentityPlatformToken$.and.returnValue(of('fresh'));
+  it('sends a signed-in non-admin home, naming Okta, without signing out', () => {
+    spyOn(console, 'warn');
+    authService.isLoggedIn.and.returnValue(true);
     authService.isUserAdmin.and.returnValue(false);
 
-    const result = service.canActivate(route, state) as Observable<boolean>;
+    expect(service.canActivate(route, state)).toBeFalse();
 
-    expect(await firstValueFrom(result)).toBeFalse();
-    expect(authService.expireSession).toHaveBeenCalled();
+    expect(router.navigate).toHaveBeenCalledOnceWith(['/']);
     expect(authService.logout).not.toHaveBeenCalled();
+    expect(authService.redirectToLogin).not.toHaveBeenCalled();
+    const message = notificationService.show.calls.mostRecent().args[0];
+    expect(message).toContain('Okta group membership');
   });
 
   it('passes target state.url to onSessionRenewalFailed when renewal fails', async () => {

@@ -21,8 +21,9 @@ import {
 import {TestBed} from '@angular/core/testing';
 import {HttpEventType, HttpResponse} from '@angular/common/http';
 import {Event, NavigationEnd, Router} from '@angular/router';
-import {of, Subject} from 'rxjs';
+import {BehaviorSubject, of, Subject} from 'rxjs';
 import {environment} from '../../../../environments/environment';
+import {AuthService} from '../auth.service';
 import {SourceAssetService} from '../source-asset.service';
 import {
   MediaUploadService,
@@ -41,6 +42,7 @@ describe('MediaUploadService', () => {
   let mockSourceAssetService: jasmine.SpyObj<SourceAssetService>;
   let mockRouter: jasmine.SpyObj<Router>;
   let routerEventsSubject: Subject<Event>;
+  let sessionReady: BehaviorSubject<boolean>;
 
   const mockWorkspaceId = 123;
   const apiUrl = `${environment.backendURL}/source_assets`;
@@ -69,6 +71,7 @@ describe('MediaUploadService', () => {
       'convertImageToPng',
     ]);
 
+    sessionReady = new BehaviorSubject<boolean>(true);
     routerEventsSubject = new Subject<Event>();
     mockRouter = jasmine.createSpyObj('Router', ['navigate', 'navigateByUrl']);
     (mockRouter as any).events = routerEventsSubject.asObservable();
@@ -80,6 +83,10 @@ describe('MediaUploadService', () => {
         {provide: UserService, useValue: mockUserService},
         {provide: SourceAssetService, useValue: mockSourceAssetService},
         {provide: Router, useValue: mockRouter},
+        {
+          provide: AuthService,
+          useValue: {sessionReady$: sessionReady.asObservable()},
+        },
       ],
     });
 
@@ -794,23 +801,19 @@ describe('MediaUploadService', () => {
   });
 
   describe('Session Storage Restoration on Auth Confirmation', () => {
-    it('should restore queue from sessionStorage on initialization', () => {
-      const mockItem: UploadItem = {
-        id: 'test-restore-id',
-        file: createDummyFile('test.png'),
-        filename: 'test.png',
-        originalFilename: 'test.png',
-        size: 1024,
-        mimeType: 'image/png',
-        status: UploadStatus.COMPLETED,
-        progress: 100,
-      };
-      sessionStorage.setItem(
-        MOCK_SESSION_STORAGE_UPLOAD_KEY,
-        JSON.stringify([mockItem]),
-      );
+    const mockItem: UploadItem = {
+      id: 'test-restore-id',
+      file: createDummyFile('test.png'),
+      filename: 'test.png',
+      originalFilename: 'test.png',
+      size: 1024,
+      mimeType: 'image/png',
+      status: UploadStatus.COMPLETED,
+      progress: 100,
+    };
 
-      const newService = TestBed.runInInjectionContext(
+    function constructService(): MediaUploadService {
+      return TestBed.runInInjectionContext(
         () =>
           new MediaUploadService(
             TestBed.inject(HttpTestingController) as any,
@@ -819,9 +822,32 @@ describe('MediaUploadService', () => {
             mockSourceAssetService,
           ),
       );
-      // Trigger restoration check
+    }
+
+    beforeEach(() => {
+      sessionStorage.setItem(
+        MOCK_SESSION_STORAGE_UPLOAD_KEY,
+        JSON.stringify([mockItem]),
+      );
+    });
+
+    it('should restore queue from sessionStorage on initialization', () => {
+      const newService = constructService();
+
       expect(newService.uploadQueue().length).toBe(1);
       expect(newService.uploadQueue()[0].id).toBe('test-restore-id');
+    });
+
+    it('waits for the Okta session before restoring the queue', () => {
+      // The storage key is the signed-in email, written during the Okta
+      // callback, so restoring earlier would read another user's queue.
+      sessionReady.next(false);
+      const newService = constructService();
+      expect(newService.uploadQueue().length).toBe(0);
+
+      sessionReady.next(true);
+
+      expect(newService.uploadQueue().length).toBe(1);
     });
   });
 
