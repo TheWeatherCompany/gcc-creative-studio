@@ -122,8 +122,9 @@ class UserService:
         """Reconciles roles, name and picture with the identity provider.
 
         Runs on every authenticated request, so it writes only when
-        something differs. Name and picture are only filled in, never blanked
-        by an empty claim; this also backfills an invited placeholder's name.
+        something differs. Name and picture follow the identity claims when
+        they are non-empty; an empty claim never blanks a stored value. This
+        also backfills an invited placeholder's name.
         """
         changes: dict[str, Any] = {}
 

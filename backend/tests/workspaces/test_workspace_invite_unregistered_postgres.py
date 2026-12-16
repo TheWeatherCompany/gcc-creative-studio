@@ -125,6 +125,7 @@ async def _run_invite_unregistered_and_first_login() -> dict:
                 email="New.Colleague@example.com",
                 name="New Colleague",
                 picture="https://example.com/avatar.png",
+                roles=[UserRoleEnum.USER],
             )
 
             ws_repo = WorkspaceRepository(db=session)

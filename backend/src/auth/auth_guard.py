@@ -293,14 +293,6 @@ async def get_current_user(
                 detail="Could not create or retrieve user profile.",
             )
 
-        if not user_doc.picture and picture:
-            logger.info("Updating picture for user: %s", email)
-            user_doc.picture = picture
-            if user_doc.id:
-                await user_service.user_repo.update(
-                    user_doc.id, {"picture": picture}
-                )
-
         if not user_auth_header and not token.startswith("ya29."):
             await _run_post_auth_hooks(
                 user_doc, token, decoded_token.get("exp")

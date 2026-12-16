@@ -48,12 +48,15 @@ export class AuthService {
   private started = false;
 
   /**
-   * Set once a re-authentication redirect is under way. Both fields live
-   * only as long as the page: signing in again leaves it.
+   * Set once a re-authentication redirect is under way. Lives only as long
+   * as the page: signing in again leaves it.
    */
   private reauthenticating = false;
 
-  /** Renewed tokens the backend still answered with a 401. */
+  /**
+   * Renewed tokens the backend still answered with a 401. Also lives only as
+   * long as the page.
+   */
   private readonly rejectedRenewedTokens = new Set<string>();
 
   private readonly sessionReady = new BehaviorSubject<boolean>(false);
@@ -63,10 +66,11 @@ export class AuthService {
    *
    * Components that fetch on init need this. Angular builds the app shell
    * while `handleCallback()` is still exchanging the code, so a component
-   * that calls the API from `ngOnInit` races the token write and loses: the
-   * interceptor finds nothing in the token manager, sends the request bare,
-   * and the API answers 401. Worse, the interceptor treats that 401 as an
-   * expired session and starts another redirect to Okta.
+   * that calls the API from `ngOnInit` races the token write and loses. With
+   * nothing stored yet, the interceptor drops the request. With the previous
+   * session's tokens still stored, it sends the outgoing token, which the
+   * backend can refuse, and the 401 handling then starts another renewal or
+   * sign-in.
    *
    * A BehaviorSubject rather than an event, so a late subscriber on a plain
    * page reload (tokens already in storage, no callback to wait for) gets the
@@ -344,9 +348,10 @@ export class AuthService {
   /**
    * Reports a token failure as "no session", but noisily.
    *
-   * Returning null is right: the interceptor sends the request unauthorized,
-   * the API answers 401, and the user is sent back through Okta. Swallowing
-   * the cause silently is not. An expired refresh token, an Okta outage and a
+   * Returning null is right: getValidIdentityPlatformToken$ turns it into an
+   * AuthRenewalError, the interceptor hands that to onSessionRenewalFailed,
+   * and the user is sent back through Okta. Swallowing the cause silently is
+   * not. An expired refresh token, an Okta outage and a
    * missing CORS Trusted Origin all land here and are otherwise
    * indistinguishable from simply being signed out, which makes the
    * silent-renewal failures the hardest thing here to diagnose in production.
