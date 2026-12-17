@@ -49,10 +49,7 @@ import {useTestBedAppInjector} from '../testing/app-injector.testing';
 import {NotificationService} from '../common/services/notification.service';
 import {SearchService} from '../services/search/search.service';
 import {WorkspaceStateService} from '../services/workspace/workspace-state.service';
-import {
-  routeWithSharedWorkspaceActive,
-  SHARED_WORKSPACE_ID,
-} from '../testing/workspace-routing.testing';
+import {ROUTING_CASES} from '../testing/workspace-routing.testing';
 import {BrandGuidelineService} from '../common/services/brand-guideline/brand-guideline.service';
 import {BrandGuidelineModel} from '../common/models/brand-guideline.model';
 import {JobStatus} from '../common/models/media-item.model';
@@ -410,18 +407,21 @@ describe('VideoComponent', () => {
     expect(showSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('sends the active shared workspace, not My Workspace, on searchTerm', () => {
-    const searchService = TestBed.inject(SearchService) as any;
-    routeWithSharedWorkspaceActive(TestBed.inject(WorkspaceStateService));
-    component.searchRequest.prompt = 'sunrise timelapse';
-    component.currentMode = 'Text to Video';
+  for (const c of ROUTING_CASES) {
+    it(`sends searchTerm to the output workspace with ${c.name} active`, () => {
+      const searchService = TestBed.inject(SearchService) as any;
+      c.route(TestBed.inject(WorkspaceStateService));
+      component.searchRequest.prompt = 'sunrise timelapse';
+      component.currentMode = 'Text to Video';
 
-    component.searchTerm();
+      component.searchTerm();
 
-    const payload = searchService.startVeoGeneration.calls.mostRecent().args[0];
-    expect(payload.workspaceId).toBe(SHARED_WORKSPACE_ID);
-    expect(payload.contextWorkspaceId).toBeUndefined();
-  });
+      const payload =
+        searchService.startVeoGeneration.calls.mostRecent().args[0];
+      expect(payload.workspaceId).toBe(c.workspaceId);
+      expect(payload.contextWorkspaceId).toBe(c.contextWorkspaceId);
+    });
+  }
 
   it('should send concatenateVideos payload without contextWorkspaceId in concatenate mode', () => {
     const searchService = TestBed.inject(SearchService) as any;

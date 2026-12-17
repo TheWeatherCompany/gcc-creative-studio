@@ -46,10 +46,7 @@ import {
   SourceAssetService,
 } from '../common/services/source-asset.service';
 import {useTestBedAppInjector} from '../testing/app-injector.testing';
-import {
-  routeWithSharedWorkspaceActive,
-  SHARED_WORKSPACE_ID,
-} from '../testing/workspace-routing.testing';
+import {ROUTING_CASES} from '../testing/workspace-routing.testing';
 import {AssetTypeEnum} from '../admin/source-assets-management/source-asset.model';
 
 import {VideoComponent} from './video.component';
@@ -367,61 +364,60 @@ describe('VideoComponent takes, paste and drop', () => {
       }
     });
 
-    it('upload to the active shared workspace, not My Workspace', () => {
-      routeWithSharedWorkspaceActive(TestBed.inject(WorkspaceStateService));
-      component.selectModel(veo);
-      component.onModeChanged('Ingredients to Video');
-      component.onReferenceFilesAdded(pngs(1));
-      component.onModeChanged('Frames to Video');
-      component.onSlotFileAdded({num: 1, file: file('9.png')});
-      component.onModeChanged('Extend Video');
-      component.onSlotFileAdded({num: 1, file: file('1.mp4', 'video/mp4')});
+    for (const c of ROUTING_CASES) {
+      it(`upload to the output workspace with ${c.name} active`, () => {
+        c.route(TestBed.inject(WorkspaceStateService));
+        component.selectModel(veo);
+        component.onModeChanged('Ingredients to Video');
+        component.onReferenceFilesAdded(pngs(1));
+        component.onModeChanged('Frames to Video');
+        component.onSlotFileAdded({num: 1, file: file('9.png')});
+        component.onModeChanged('Extend Video');
+        component.onSlotFileAdded({num: 1, file: file('1.mp4', 'video/mp4')});
 
-      expect(uploadAsset.calls.allArgs().map(args => args[2])).toEqual([
-        SHARED_WORKSPACE_ID,
-        SHARED_WORKSPACE_ID,
-        SHARED_WORKSPACE_ID,
-      ]);
-    });
-
-    it('open the cropper and take dropped videos in the active shared workspace, not My Workspace', () => {
-      routeWithSharedWorkspaceActive(TestBed.inject(WorkspaceStateService));
-      const cropper = spyOn(
-        ImageCropperDialogComponent,
-        'open',
-      ).and.returnValue(of(undefined));
-      const drop = (f: File) =>
-        ({
-          preventDefault: () => {},
-          dataTransfer: {files: [f]},
-        }) as unknown as DragEvent;
-      component.selectModel(veo);
-
-      component.openCropperDialog(file('crop.png'), 1);
-      component.image1Preview = 'https://storage.test/start.png';
-      component.onEditPromptImage({num: 1});
-      component.onEditPromptReferenceImage({
-        index: 0,
-        ref: {sourceAssetId: 1, previewUrl: 'https://storage.test/ref.png'},
+        expect(uploadAsset.calls.allArgs().map(args => args[2])).toEqual([
+          c.workspaceId,
+          c.workspaceId,
+          c.workspaceId,
+        ]);
       });
-      component.onReferenceImageDrop(drop(file('drop.png')));
-      component.searchRequest.generationModel = MODEL_CONFIGS.find(
-        m => (m.capabilities.maxReferenceVideos ?? 0) > 0,
-      )!.value;
-      component.onReferenceVideoDrop(drop(file('ref.mp4', 'video/mp4')));
+    }
 
-      expect(
-        cropper.calls.allArgs().map(([, data]) => data.targetWorkspaceId),
-      ).toEqual([
-        SHARED_WORKSPACE_ID,
-        SHARED_WORKSPACE_ID,
-        SHARED_WORKSPACE_ID,
-        SHARED_WORKSPACE_ID,
-      ]);
-      expect(uploadAsset.calls.allArgs().map(args => args[2])).toEqual([
-        SHARED_WORKSPACE_ID,
-      ]);
-    });
+    for (const c of ROUTING_CASES) {
+      it(`open the cropper and take dropped videos in the output workspace with ${c.name} active`, () => {
+        c.route(TestBed.inject(WorkspaceStateService));
+        const cropper = spyOn(
+          ImageCropperDialogComponent,
+          'open',
+        ).and.returnValue(of(undefined));
+        const drop = (f: File) =>
+          ({
+            preventDefault: () => {},
+            dataTransfer: {files: [f]},
+          }) as unknown as DragEvent;
+        component.selectModel(veo);
+
+        component.openCropperDialog(file('crop.png'), 1);
+        component.image1Preview = 'https://storage.test/start.png';
+        component.onEditPromptImage({num: 1});
+        component.onEditPromptReferenceImage({
+          index: 0,
+          ref: {sourceAssetId: 1, previewUrl: 'https://storage.test/ref.png'},
+        });
+        component.onReferenceImageDrop(drop(file('drop.png')));
+        component.searchRequest.generationModel = MODEL_CONFIGS.find(
+          m => (m.capabilities.maxReferenceVideos ?? 0) > 0,
+        )!.value;
+        component.onReferenceVideoDrop(drop(file('ref.mp4', 'video/mp4')));
+
+        expect(
+          cropper.calls.allArgs().map(([, data]) => data.targetWorkspaceId),
+        ).toEqual([c.workspaceId, c.workspaceId, c.workspaceId, c.workspaceId]);
+        expect(uploadAsset.calls.allArgs().map(args => args[2])).toEqual([
+          c.workspaceId,
+        ]);
+      });
+    }
 
     describe('on a start or end slot', () => {
       it('upload an image into the slot it landed on', () => {

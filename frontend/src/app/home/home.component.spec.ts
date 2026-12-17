@@ -34,10 +34,7 @@ import {NotificationService} from '../common/services/notification.service';
 import {SourceAssetService} from '../common/services/source-asset.service';
 import {ImageCropperDialogComponent} from '../common/components/image-cropper-dialog/image-cropper-dialog.component';
 import {useTestBedAppInjector} from '../testing/app-injector.testing';
-import {
-  routeWithSharedWorkspaceActive,
-  SHARED_WORKSPACE_ID,
-} from '../testing/workspace-routing.testing';
+import {ROUTING_CASES} from '../testing/workspace-routing.testing';
 import {MatTooltipModule} from '@angular/material/tooltip';
 import {MatSlideToggleModule} from '@angular/material/slide-toggle';
 import {MatChipsModule} from '@angular/material/chips';
@@ -645,53 +642,58 @@ describe('HomeComponent', () => {
     expect(event.stopPropagation).toHaveBeenCalled();
   });
 
-  it('sends the active shared workspace, not My Workspace, on searchTerm', () => {
-    mockSearchService.startImagenGeneration.and.returnValue(of({} as any));
-    routeWithSharedWorkspaceActive(mockWorkspaceStateService);
-    component.searchRequest.prompt = 'studio chair';
+  for (const c of ROUTING_CASES) {
+    it(`sends searchTerm to the output workspace with ${c.name} active`, () => {
+      mockSearchService.startImagenGeneration.and.returnValue(of({} as any));
+      c.route(mockWorkspaceStateService);
+      component.searchRequest.prompt = 'studio chair';
 
-    component.searchTerm();
+      component.searchTerm();
 
-    expect(mockSearchService.startImagenGeneration).toHaveBeenCalled();
-    const payload =
-      mockSearchService.startImagenGeneration.calls.mostRecent().args[0];
-    expect(payload.workspaceId).toBe(SHARED_WORKSPACE_ID);
-    expect(payload.contextWorkspaceId).toBeUndefined();
-  });
-
-  it('uploads references and opens the cropper in the active shared workspace, not My Workspace', () => {
-    routeWithSharedWorkspaceActive(mockWorkspaceStateService);
-    const upload = spyOn(
-      TestBed.inject(SourceAssetService),
-      'uploadAsset',
-    ).and.returnValue(
-      of({id: 7, gcsUri: 'gs://b/ref.png', presignedUrl: 'u'} as any),
-    );
-    const cropper = spyOn(ImageCropperDialogComponent, 'open').and.returnValue(
-      of(undefined),
-    );
-    component.currentMode = 'Ingredients to Image';
-    const png = (name: string) => new File(['x'], name, {type: 'image/png'});
-
-    component.onReferenceFilesAdded([png('paste.png')]);
-    component.onDrop({
-      preventDefault: () => {},
-      dataTransfer: {files: [png('drop.png')]},
-    } as unknown as DragEvent);
-    component.openCropperDialog(png('crop.png'));
-    component.onEditPromptReferenceImage({
-      index: 0,
-      ref: {sourceAssetId: 7, previewUrl: 'https://storage.test/ref.png'},
+      expect(mockSearchService.startImagenGeneration).toHaveBeenCalled();
+      const payload =
+        mockSearchService.startImagenGeneration.calls.mostRecent().args[0];
+      expect(payload.workspaceId).toBe(c.workspaceId);
+      expect(payload.contextWorkspaceId).toBe(c.contextWorkspaceId);
     });
+  }
 
-    expect(upload.calls.allArgs().map(args => args[2])).toEqual([
-      SHARED_WORKSPACE_ID,
-      SHARED_WORKSPACE_ID,
-    ]);
-    expect(
-      cropper.calls.allArgs().map(([, data]) => data.targetWorkspaceId),
-    ).toEqual([SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID]);
-  });
+  for (const c of ROUTING_CASES) {
+    it(`uploads references and opens the cropper in the output workspace with ${c.name} active`, () => {
+      c.route(mockWorkspaceStateService);
+      const upload = spyOn(
+        TestBed.inject(SourceAssetService),
+        'uploadAsset',
+      ).and.returnValue(
+        of({id: 7, gcsUri: 'gs://b/ref.png', presignedUrl: 'u'} as any),
+      );
+      const cropper = spyOn(
+        ImageCropperDialogComponent,
+        'open',
+      ).and.returnValue(of(undefined));
+      component.currentMode = 'Ingredients to Image';
+      const png = (name: string) => new File(['x'], name, {type: 'image/png'});
+
+      component.onReferenceFilesAdded([png('paste.png')]);
+      component.onDrop({
+        preventDefault: () => {},
+        dataTransfer: {files: [png('drop.png')]},
+      } as unknown as DragEvent);
+      component.openCropperDialog(png('crop.png'));
+      component.onEditPromptReferenceImage({
+        index: 0,
+        ref: {sourceAssetId: 7, previewUrl: 'https://storage.test/ref.png'},
+      });
+
+      expect(upload.calls.allArgs().map(args => args[2])).toEqual([
+        c.workspaceId,
+        c.workspaceId,
+      ]);
+      expect(
+        cropper.calls.allArgs().map(([, data]) => data.targetWorkspaceId),
+      ).toEqual([c.workspaceId, c.workspaceId]);
+    });
+  }
 
   it('tracks and forwards parentMediaItemId on result edit and clears it when removing the parent reference', () => {
     mockWorkspaceStateService.getReferencedGenerationWorkspaceParams.and.returnValue(

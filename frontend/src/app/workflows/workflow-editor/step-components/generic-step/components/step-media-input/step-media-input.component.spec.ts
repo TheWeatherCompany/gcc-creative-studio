@@ -24,10 +24,7 @@ import {of, throwError} from 'rxjs';
 import {AssetTypeEnum} from '../../../../../../admin/source-assets-management/source-asset.model';
 import {SourceAssetService} from '../../../../../../common/services/source-asset.service';
 import {WorkspaceStateService} from '../../../../../../services/workspace/workspace-state.service';
-import {
-  routeWithSharedWorkspaceActive,
-  SHARED_WORKSPACE_ID,
-} from '../../../../../../testing/workspace-routing.testing';
+import {ROUTING_CASES} from '../../../../../../testing/workspace-routing.testing';
 import {StepMediaInputComponent} from './step-media-input.component';
 
 describe('StepMediaInputComponent', () => {
@@ -466,34 +463,36 @@ describe('StepMediaInputComponent', () => {
       ]);
     });
 
-    it('uploads drops to the active shared workspace, not My Workspace', () => {
-      component.type = 'image';
-      component.control.setValue(null);
-      routeWithSharedWorkspaceActive(mockWorkspaceStateService);
-      const mockFile = new File(['image content'], 'shared-drop.png', {
-        type: 'image/png',
+    for (const c of ROUTING_CASES) {
+      it(`uploads drops to the output workspace with ${c.name} active`, () => {
+        component.type = 'image';
+        component.control.setValue(null);
+        c.route(mockWorkspaceStateService);
+        const mockFile = new File(['image content'], 'shared-drop.png', {
+          type: 'image/png',
+        });
+        const mockDropEvent = {
+          preventDefault: jasmine.createSpy('preventDefault'),
+          dataTransfer: {files: [mockFile]},
+        } as unknown as DragEvent;
+        mockSourceAssetService.uploadAsset.and.returnValue(
+          of({
+            id: 555,
+            presignedUrl: 'https://example.com/shared.png',
+            presignedThumbnailUrl: 'https://example.com/shared_thumb.png',
+          } as any),
+        );
+
+        component.onReferenceImageDrop(mockDropEvent);
+
+        expect(mockSourceAssetService.uploadAsset).toHaveBeenCalledOnceWith(
+          mockFile,
+          {aspectRatio: 'other', assetType: AssetTypeEnum.GENERIC_IMAGE},
+          c.workspaceId,
+          null,
+        );
       });
-      const mockDropEvent = {
-        preventDefault: jasmine.createSpy('preventDefault'),
-        dataTransfer: {files: [mockFile]},
-      } as unknown as DragEvent;
-      mockSourceAssetService.uploadAsset.and.returnValue(
-        of({
-          id: 555,
-          presignedUrl: 'https://example.com/shared.png',
-          presignedThumbnailUrl: 'https://example.com/shared_thumb.png',
-        } as any),
-      );
-
-      component.onReferenceImageDrop(mockDropEvent);
-
-      expect(mockSourceAssetService.uploadAsset).toHaveBeenCalledOnceWith(
-        mockFile,
-        {aspectRatio: 'other', assetType: AssetTypeEnum.GENERIC_IMAGE},
-        SHARED_WORKSPACE_ID,
-        null,
-      );
-    });
+    }
 
     it('should log the error and not add an item when the upload fails', () => {
       component.type = 'image';

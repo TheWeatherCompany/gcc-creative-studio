@@ -29,10 +29,7 @@ import {PromoteLauncherService} from '../common/services/promote-launcher.servic
 import {SourceAssetService} from '../common/services/source-asset.service';
 import {GalleryService} from '../gallery/gallery.service';
 import {WorkspaceStateService} from '../services/workspace/workspace-state.service';
-import {
-  routeWithSharedWorkspaceActive,
-  SHARED_WORKSPACE_ID,
-} from '../testing/workspace-routing.testing';
+import {ROUTING_CASES} from '../testing/workspace-routing.testing';
 import {UpscaleComponent} from './upscale.component';
 
 describe('UpscaleComponent', () => {
@@ -100,28 +97,30 @@ describe('UpscaleComponent', () => {
     fixture.detectChanges();
   });
 
-  it('sends upscale jobs to the active shared workspace, not My Workspace', () => {
-    routeWithSharedWorkspaceActive(mockWorkspaceStateService);
-    component.selectedAsset = {
-      id: 42,
-      gcsUri: 'gs://bucket/img.png',
-      originalFilename: 'img.png',
-      mimeType: 'image/png',
-      aspectRatio: '1:1',
-    } as any;
-    component.upscaleFactor = 'x2';
+  for (const c of ROUTING_CASES) {
+    it(`sends upscale jobs to the output workspace with ${c.name} active`, () => {
+      c.route(mockWorkspaceStateService);
+      component.selectedAsset = {
+        id: 42,
+        gcsUri: 'gs://bucket/img.png',
+        originalFilename: 'img.png',
+        mimeType: 'image/png',
+        aspectRatio: '1:1',
+      } as any;
+      component.upscaleFactor = 'x2';
 
-    component.startUpscale();
+      component.startUpscale();
 
-    expect(
-      mockSourceAssetService.upscaleExistingAsset,
-    ).toHaveBeenCalledOnceWith(component.selectedAsset, {
-      upscaleFactor: 'x2',
-      enhance_input_image: component.enhanceInputImage,
-      image_preservation_factor: component.imagePreservationFactor,
-      workspaceId: SHARED_WORKSPACE_ID,
+      expect(
+        mockSourceAssetService.upscaleExistingAsset,
+      ).toHaveBeenCalledOnceWith(component.selectedAsset, {
+        upscaleFactor: 'x2',
+        enhance_input_image: component.enhanceInputImage,
+        image_preservation_factor: component.imagePreservationFactor,
+        workspaceId: c.workspaceId,
+      });
     });
-  });
+  }
 
   it('includes parentMediaItemId when upscaling an existing media_item', () => {
     component.selectedAsset = {

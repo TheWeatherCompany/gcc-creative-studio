@@ -44,10 +44,7 @@ import {JobStatus, MediaItem} from '../common/models/media-item.model';
 import {MODEL_CONFIGS} from '../common/config/model-config';
 import {SearchService} from '../services/search/search.service';
 import {WorkspaceStateService} from '../services/workspace/workspace-state.service';
-import {
-  routeWithSharedWorkspaceActive,
-  SHARED_WORKSPACE_ID,
-} from '../testing/workspace-routing.testing';
+import {ROUTING_CASES} from '../testing/workspace-routing.testing';
 import {
   AudioStateService,
   DEFAULT_LYRIA_MODEL,
@@ -927,18 +924,20 @@ describe('AudioComponent', () => {
     }
   });
 
-  it('sends the active shared workspace, not My Workspace, on generate', () => {
-    routeWithSharedWorkspaceActive(workspaceStateServiceSpy);
-    component.prompt = 'warm acoustic guitar';
+  for (const c of ROUTING_CASES) {
+    it(`sends generate to the output workspace with ${c.name} active`, () => {
+      c.route(workspaceStateServiceSpy);
+      component.prompt = 'warm acoustic guitar';
 
-    component.generate();
+      component.generate();
 
-    expect(searchServiceSpy.startAudioGeneration).toHaveBeenCalledTimes(1);
-    const request =
-      searchServiceSpy.startAudioGeneration.calls.mostRecent().args[0];
-    expect(request.workspaceId).toBe(SHARED_WORKSPACE_ID);
-    expect('contextWorkspaceId' in request).toBeFalse();
-  });
+      expect(searchServiceSpy.startAudioGeneration).toHaveBeenCalledTimes(1);
+      const request =
+        searchServiceSpy.startAudioGeneration.calls.mostRecent().args[0];
+      expect(request.workspaceId).toBe(c.workspaceId);
+      expect('contextWorkspaceId' in request).toBeFalse();
+    });
+  }
 
   it('should clear loading state when target workspace is missing', () => {
     workspaceStateServiceSpy.getTargetWorkspaceParam.and.returnValue({
