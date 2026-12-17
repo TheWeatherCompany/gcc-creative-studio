@@ -20,12 +20,15 @@ names out of a request body.
 
 import inspect
 import json
+import typing
 
 import pytest
 
 from src.jobs import job_registry
 from src.jobs.job_registry import (
+    ALIGNED_WITH_IDS,
     ALLOWED_JOBS,
+    MEDIA_ITEM_IDS_PARAM,
     UnknownJobError,
     job_name,
     resolve_job,
@@ -53,7 +56,36 @@ def test_every_allowed_job_names_the_rows_it_tracks(name):
     # a job binds under these names, so a sync that renames one loses them.
     params = list(inspect.signature(resolve_job(name)).parameters)
     assert ("media_item_id" in params) != ("media_item_ids" in params)
-    assert params[0] == "media_item_id" or "media_item_ids" in params
+    assert params[0] in ("media_item_id", "media_item_ids")
+
+
+@pytest.mark.parametrize(
+    "name",
+    sorted(
+        n
+        for n in ALLOWED_JOBS
+        if MEDIA_ITEM_IDS_PARAM in inspect.signature(resolve_job(n)).parameters
+    ),
+)
+def test_every_list_argument_of_a_batch_job_is_aligned_with_its_ids(name):
+    # A retry of a part-finished batch drops the finished IDs and slices the
+    # declared arguments to match. An upstream list argument left off the
+    # declaration would keep every entry, and clean upscale's
+    # zip(..., strict=True) would raise on the retry.
+    hints = typing.get_type_hints(resolve_job(name))
+    lists = {
+        param
+        for param, hint in hints.items()
+        if param != MEDIA_ITEM_IDS_PARAM
+        and list
+        in {typing.get_origin(h) for h in (hint, *typing.get_args(hint))}
+    }
+    assert lists == set(ALIGNED_WITH_IDS.get(name, ()))
+
+
+def test_aligned_arguments_are_declared_only_for_registered_jobs():
+    # A misspelled or renamed job name here would silently stop slicing.
+    assert set(ALIGNED_WITH_IDS) <= ALLOWED_JOBS
 
 
 @pytest.mark.parametrize(

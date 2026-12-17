@@ -16,12 +16,23 @@ import copy
 import logging
 import re
 from datetime import datetime, timezone
+from typing import Any
+
 from fastapi import Depends, HTTPException, status
-from sqlalchemy import delete, func, insert, select, text, update
+from sqlalchemy import (
+    delete,
+    func,
+    insert,
+    or_,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from src.common.base_repository import BaseRepository
-from src.common.schema.media_item_model import MediaItem
+from src.common.schema.media_item_model import JobStatusEnum, MediaItem
 from src.database import get_db
 from src.folders.dto.folder_dto import (
     ConflictStrategyEnum,
@@ -30,7 +41,17 @@ from src.folders.dto.folder_dto import (
     FolderTreeNodeDto,
 )
 from src.folders.schema.folder_model import Folder, FolderModel
-from src.source_assets.schema.source_asset_model import SourceAsset
+from src.galleries.revision_lineage import (
+    COPIED_ASSET_EXCLUDE_FIELDS,
+    COPIED_MEDIA_EXCLUDE_FIELDS,
+    latest_completed_take_predicate,
+    sanitize_copied_media_kwargs,
+    stack_root_expr,
+)
+from src.source_assets.schema.source_asset_model import (
+    AssetScopeEnum,
+    SourceAsset,
+)
 from src.tags.schema.tags_model import media_item_tags, source_asset_tags
 
 logger = logging.getLogger(__name__)
@@ -225,6 +246,30 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
         result = await self.db.execute(query)
         return result.scalars().first()
 
+    async def resolve_folder_path(
+        self, workspace_id: int, path: str
+    ) -> int | None:
+        """Id of the active folder at a '/'-separated path from the root.
+
+        Segments are trimmed and matched case-insensitively. Returns None for
+        non-string input, empty segments or any unmatched segment; database
+        errors propagate to the caller like in the sibling lookups.
+        """
+        if not isinstance(path, str):
+            return None
+        segments = [segment.strip() for segment in path.split("/")]
+        if any(not segment for segment in segments):
+            return None
+        parent_id: int | None = None
+        for segment in segments:
+            folder = await self.get_folder_by_name(
+                workspace_id=workspace_id, parent_id=parent_id, name=segment
+            )
+            if folder is None:
+                return None
+            parent_id = folder.id
+        return parent_id
+
     async def get_existing_folders_map(
         self,
         workspace_id: int,
@@ -309,10 +354,11 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
             A tuple of (item_count, subfolder_count).
         """
         media_count_sq = (
-            select(func.count(MediaItem.id))
+            select(func.count(func.distinct(stack_root_expr(MediaItem))))
             .where(
                 MediaItem.folder_id == folder_id,
                 MediaItem.deleted_at.is_(None),
+                MediaItem.status == JobStatusEnum.COMPLETED.value,
             )
             .scalar_subquery()
         )
@@ -352,11 +398,14 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
         media_count_sq = (
             select(
                 MediaItem.folder_id,
-                func.count(MediaItem.id).label("media_count"),
+                func.count(func.distinct(stack_root_expr(MediaItem))).label(
+                    "media_count"
+                ),
             )
             .where(
                 MediaItem.workspace_id == workspace_id,
                 MediaItem.deleted_at.is_(None),
+                MediaItem.status == JobStatusEnum.COMPLETED.value,
                 MediaItem.folder_id.is_not(None),
             )
             .group_by(MediaItem.folder_id)
@@ -488,7 +537,7 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
                 id=row.id,
                 name=row.name,
                 parent_id=row.parent_id,
-                workspace_id=getattr(row, "workspace_id", None),
+                workspace_id=row.workspace_id,
             )
             for row in rows
         ]
@@ -550,6 +599,98 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
             max((row.depth for row in rows), default=0), folder_ids
         )
         return [row.id for row in rows]
+
+    async def subtree_has_foreign_content(
+        self, folder_id: int, user_id: int
+    ) -> bool:
+        """True if the folder tree rooted at ``folder_id`` (inclusive) holds any
+        active subfolder, media item or source asset not owned by ``user_id``.
+
+        Rows with a NULL owner count as foreign so that a regular user can never
+        cascade-delete system or legacy content they do not own.
+        """
+        descendant_ids = await self.get_descendant_ids(folder_id)
+        if not descendant_ids:
+            return False
+
+        probes = (
+            select(func.count())
+            .select_from(self.model)
+            .where(
+                self.model.id.in_(descendant_ids),
+                self.model.deleted_at.is_(None),
+                or_(
+                    self.model.user_id.is_(None),
+                    self.model.user_id != user_id,
+                ),
+            ),
+            select(func.count())
+            .select_from(MediaItem)
+            .where(
+                MediaItem.folder_id.in_(descendant_ids),
+                MediaItem.deleted_at.is_(None),
+                or_(MediaItem.user_id.is_(None), MediaItem.user_id != user_id),
+            ),
+            select(func.count())
+            .select_from(SourceAsset)
+            .where(
+                SourceAsset.folder_id.in_(descendant_ids),
+                SourceAsset.deleted_at.is_(None),
+                or_(
+                    SourceAsset.user_id.is_(None),
+                    SourceAsset.user_id != user_id,
+                ),
+            ),
+        )
+        for stmt in probes:
+            result = await self.db.execute(stmt)
+            if (result.scalar_one() or 0) > 0:
+                return True
+        return False
+
+    async def has_foreign_items(
+        self,
+        media_item_ids: list[int],
+        source_asset_ids: list[int],
+        workspace_id: int,
+        user_id: int,
+    ) -> bool:
+        """True if any of the given active items in ``workspace_id`` is not
+        owned by ``user_id`` (NULL owners count as foreign)."""
+        probes = []
+        if media_item_ids:
+            probes.append(
+                select(func.count())
+                .select_from(MediaItem)
+                .where(
+                    MediaItem.id.in_(media_item_ids),
+                    MediaItem.workspace_id == workspace_id,
+                    MediaItem.deleted_at.is_(None),
+                    or_(
+                        MediaItem.user_id.is_(None),
+                        MediaItem.user_id != user_id,
+                    ),
+                )
+            )
+        if source_asset_ids:
+            probes.append(
+                select(func.count())
+                .select_from(SourceAsset)
+                .where(
+                    SourceAsset.id.in_(source_asset_ids),
+                    SourceAsset.workspace_id == workspace_id,
+                    SourceAsset.deleted_at.is_(None),
+                    or_(
+                        SourceAsset.user_id.is_(None),
+                        SourceAsset.user_id != user_id,
+                    ),
+                )
+            )
+        for stmt in probes:
+            result = await self.db.execute(stmt)
+            if (result.scalar_one() or 0) > 0:
+                return True
+        return False
 
     async def get_folder_depth(self, folder_id: int) -> int:
         """Returns the depth of a folder from the workspace root (root folder = 1)."""
@@ -666,13 +807,24 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
         destination_folder_id: int | None,
         commit: bool = True,
     ) -> int:
-        """Move multiple media items to a destination folder."""
+        """Move media items (and their revision stacks) to a folder."""
         if not media_item_ids:
             return 0
+
+        src_media = aliased(MediaItem, name="src_mi")
+        stack_roots = select(stack_root_expr(src_media)).where(
+            src_media.id.in_(media_item_ids),
+            src_media.workspace_id == workspace_id,
+            src_media.deleted_at.is_(None),
+        )
+        filter_clause = or_(
+            MediaItem.id.in_(media_item_ids),
+            stack_root_expr(MediaItem).in_(stack_roots),
+        )
         stmt = (
             update(MediaItem)
             .where(
-                MediaItem.id.in_(media_item_ids),
+                filter_clause,
                 MediaItem.workspace_id == workspace_id,
                 MediaItem.deleted_at.is_(None),
             )
@@ -807,21 +959,10 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
         if not items:
             return 0
 
-        media_exclude = {
-            "id",
-            "created_at",
-            "updated_at",
-            "deleted_at",
-            "deleted_by",
-            "workspace_id",
-            "folder_id",
-            "user_id",
-            "user_email",
-        }
         media_columns = [
             c.key
             for c in MediaItem.__table__.columns
-            if c.key not in media_exclude
+            if c.key not in COPIED_MEDIA_EXCLUDE_FIELDS
         ]
 
         pairs: list[tuple[int, MediaItem]] = []
@@ -838,6 +979,7 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
                 folder_id=destination_folder_id,
                 user_id=user_id or item.user_id,
                 user_email=user_email or item.user_email,
+                revision_number=1,
                 **kwargs,
             )
             self.db.add(new_media)
@@ -890,20 +1032,10 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
         if not assets:
             return 0
 
-        asset_exclude = {
-            "id",
-            "created_at",
-            "updated_at",
-            "deleted_at",
-            "deleted_by",
-            "workspace_id",
-            "folder_id",
-            "user_id",
-        }
         asset_columns = [
             c.key
             for c in SourceAsset.__table__.columns
-            if c.key not in asset_exclude
+            if c.key not in COPIED_ASSET_EXCLUDE_FIELDS
         ]
 
         pairs: list[tuple[int, SourceAsset]] = []
@@ -914,6 +1046,7 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
                 if isinstance(val, (list, dict)):
                     val = copy.deepcopy(val)
                 kwargs[col] = val
+            kwargs["scope"] = AssetScopeEnum.PRIVATE.value
 
             new_asset = SourceAsset(
                 workspace_id=workspace_id,
@@ -1163,10 +1296,13 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
             await self.db.execute(asset_tags_delete)
 
         # 1. Update media items belonging to any folder in the subtree
+        media_values: dict[str, Any] = {"workspace_id": target_workspace_id}
+        if root_folder.workspace_id != target_workspace_id:
+            media_values["batch_id"] = None
         media_stmt = (
             update(MediaItem)
             .where(MediaItem.folder_id.in_(descendant_ids))
-            .values(workspace_id=target_workspace_id)
+            .values(**media_values)
         )
         media_res = await self.db.execute(media_stmt)
 
@@ -1249,29 +1385,26 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
             await self._detach_trashed_rows([source_folder_id])
 
         # 1. Media items directly in source_folder
+        cross_workspace_copy = (
+            is_copy and source_folder.workspace_id != target_workspace_id
+        )
         media_stmt = select(MediaItem).where(
             MediaItem.folder_id == source_folder_id,
             MediaItem.deleted_at.is_(None),
         )
+        if is_copy:
+            media_stmt = media_stmt.where(
+                MediaItem.status == JobStatusEnum.COMPLETED.value,
+                latest_completed_take_predicate(MediaItem),
+            )
         media_res = await self.db.execute(media_stmt)
         source_media_items = media_res.scalars().all()
         media_count = 0
 
-        media_exclude = {
-            "id",
-            "created_at",
-            "updated_at",
-            "deleted_at",
-            "deleted_by",
-            "workspace_id",
-            "folder_id",
-            "user_id",
-            "user_email",
-        }
         media_columns = [
             c.key
             for c in MediaItem.__table__.columns
-            if c.key not in media_exclude
+            if c.key not in COPIED_MEDIA_EXCLUDE_FIELDS
         ]
 
         if is_copy:
@@ -1285,11 +1418,16 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
                     )
                     for col in media_columns
                 }
+                if cross_workspace_copy:
+                    await sanitize_copied_media_kwargs(
+                        self.db, kwargs, target_workspace_id
+                    )
                 new_media = MediaItem(
                     workspace_id=target_workspace_id,
                     folder_id=target_folder_id,
                     user_id=user_id or source_folder.user_id,
                     user_email=user_email or item.user_email,
+                    revision_number=1,
                     **kwargs,
                 )
                 self.db.add(new_media)
@@ -1332,13 +1470,16 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
                             media_item_tags.c.media_item_id.in_(media_ids)
                         )
                     )
+                move_media_values: dict[str, Any] = {
+                    "folder_id": target_folder_id,
+                    "workspace_id": target_workspace_id,
+                }
+                if source_folder.workspace_id != target_workspace_id:
+                    move_media_values["batch_id"] = None
                 await self.db.execute(
                     update(MediaItem)
                     .where(MediaItem.folder_id == source_folder_id)
-                    .values(
-                        folder_id=target_folder_id,
-                        workspace_id=target_workspace_id,
-                    )
+                    .values(**move_media_values)
                 )
                 media_count += len(source_media_items)
 
@@ -1351,20 +1492,10 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
         source_assets = asset_res.scalars().all()
         assets_count = 0
 
-        asset_exclude = {
-            "id",
-            "created_at",
-            "updated_at",
-            "deleted_at",
-            "deleted_by",
-            "workspace_id",
-            "folder_id",
-            "user_id",
-        }
         asset_columns = [
             c.key
             for c in SourceAsset.__table__.columns
-            if c.key not in asset_exclude
+            if c.key not in COPIED_ASSET_EXCLUDE_FIELDS
         ]
 
         if is_copy:
@@ -1378,6 +1509,7 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
                     )
                     for col in asset_columns
                 }
+                kwargs["scope"] = AssetScopeEnum.PRIVATE.value
                 new_asset = SourceAsset(
                     workspace_id=target_workspace_id,
                     folder_id=target_folder_id,
@@ -1531,7 +1663,10 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
                         await self.db.execute(
                             update(MediaItem)
                             .where(MediaItem.folder_id.in_(child_descendants))
-                            .values(workspace_id=target_workspace_id)
+                            .values(
+                                workspace_id=target_workspace_id,
+                                batch_id=None,
+                            )
                         )
                         await self.db.execute(
                             update(SourceAsset)
@@ -1606,28 +1741,23 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
         old_folder_ids = list(id_map.keys())
 
         # Copy media items in any of the copied folders
+        cross_workspace_copy = (
+            source_workspace_id is not None
+            and source_workspace_id != target_workspace_id
+        )
         media_stmt = select(MediaItem).where(
             MediaItem.folder_id.in_(old_folder_ids),
             MediaItem.deleted_at.is_(None),
+            MediaItem.status == JobStatusEnum.COMPLETED.value,
+            latest_completed_take_predicate(MediaItem),
         )
         media_res = await self.db.execute(media_stmt)
         media_items = media_res.scalars().all()
 
-        media_exclude = {
-            "id",
-            "created_at",
-            "updated_at",
-            "deleted_at",
-            "deleted_by",
-            "workspace_id",
-            "folder_id",
-            "user_id",
-            "user_email",
-        }
         media_columns = [
             c.key
             for c in MediaItem.__table__.columns
-            if c.key not in media_exclude
+            if c.key not in COPIED_MEDIA_EXCLUDE_FIELDS
         ]
 
         media_copied_count = 0
@@ -1639,12 +1769,17 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
                 if isinstance(val, (list, dict)):
                     val = copy.deepcopy(val)
                 kwargs[col] = val
+            if cross_workspace_copy:
+                await sanitize_copied_media_kwargs(
+                    self.db, kwargs, target_workspace_id
+                )
 
             new_media = MediaItem(
                 workspace_id=target_workspace_id,
                 folder_id=id_map[item.folder_id],
                 user_id=user_id,
                 user_email=user_email or item.user_email,
+                revision_number=1,
                 **kwargs,
             )
             self.db.add(new_media)
@@ -1659,20 +1794,10 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
         asset_res = await self.db.execute(asset_stmt)
         assets = asset_res.scalars().all()
 
-        asset_exclude = {
-            "id",
-            "created_at",
-            "updated_at",
-            "deleted_at",
-            "deleted_by",
-            "workspace_id",
-            "folder_id",
-            "user_id",
-        }
         asset_columns = [
             c.key
             for c in SourceAsset.__table__.columns
-            if c.key not in asset_exclude
+            if c.key not in COPIED_ASSET_EXCLUDE_FIELDS
         ]
 
         assets_copied_count = 0
@@ -1684,6 +1809,7 @@ class FolderRepository(BaseRepository[Folder, FolderModel]):
                 if isinstance(val, (list, dict)):
                     val = copy.deepcopy(val)
                 kwargs[col] = val
+            kwargs["scope"] = AssetScopeEnum.PRIVATE.value
 
             new_asset = SourceAsset(
                 workspace_id=target_workspace_id,

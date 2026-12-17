@@ -18,6 +18,7 @@ import {NgModule} from '@angular/core';
 import {RouterModule, Routes} from '@angular/router';
 import {AdminAuthGuard} from './admin/admin-auth.guard';
 import {AudioComponent} from './audio/audio.component';
+import {featureEnabled} from './common/config/feature-enabled.guard';
 import {AuthGuardService} from './common/services/auth.guard.service';
 import {FunTemplatesComponent} from './fun-templates/fun-templates.component';
 import {MediaDetailComponent} from './gallery/media-detail/media-detail.component';
@@ -33,9 +34,8 @@ import {WorkflowEditorComponent} from './workflows/workflow-editor/workflow-edit
 import {WorkflowListComponent} from './workflows/workflow-list/workflow-list.component';
 import {WorkbenchComponent} from './workbench/workbench.component';
 import {UpscaleComponent} from './upscale/upscale.component';
-import {UserRolesEnum} from './common/models/user.model';
 
-const routes: Routes = [
+export const routes: Routes = [
   {path: 'login', component: LoginComponent},
   {path: 'login/callback', component: AuthCallbackComponent},
   {path: '', component: HomeComponent, canActivate: [AuthGuardService]},
@@ -50,7 +50,12 @@ const routes: Routes = [
   {
     path: 'workbench',
     component: WorkbenchComponent,
-    canActivate: [AuthGuardService],
+    canActivate: [AuthGuardService, featureEnabled('agents')],
+  },
+  {
+    path: 'projects',
+    redirectTo: '/workbench',
+    pathMatch: 'full',
   },
   // When a user goes to '/gallery', show the main feed.
   {
@@ -96,8 +101,7 @@ const routes: Routes = [
   },
   {
     path: 'workflows',
-    canActivate: [AuthGuardService],
-    data: {requiredRoles: [UserRolesEnum.WORKFLOWS, UserRolesEnum.ADMIN]},
+    canActivate: [AuthGuardService, featureEnabled('workflows')],
     children: [
       {path: '', component: WorkflowListComponent, pathMatch: 'full'},
       {

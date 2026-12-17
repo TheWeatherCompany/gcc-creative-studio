@@ -1,0 +1,336 @@
+{
+  "payloads": [
+    {
+      "body": {
+        "job": "src.images.imagen_service:_process_image_in_background",
+        "kwargs": {
+          "current_user": {
+            "createdAt": "2026-12-16T16:54:40.902465Z",
+            "deletedAt": null,
+            "deletedBy": null,
+            "email": "u@example.com",
+            "id": 3,
+            "name": "U",
+            "picture": "",
+            "roles": [
+              "user"
+            ],
+            "updatedAt": "2026-12-16T16:54:40.902470Z"
+          },
+          "media_item_id": 1,
+          "request_dto": {
+            "addWatermark": false,
+            "aspectRatio": "1:1",
+            "colorAndTone": null,
+            "composition": null,
+            "enhancePrompt": false,
+            "generationModel": "gemini-3.1-flash-image-preview",
+            "googleSearch": false,
+            "lighting": null,
+            "negativePrompt": "",
+            "numberOfMedia": 1,
+            "prompt": "A sunset on a beach",
+            "resolution": "1K",
+            "sourceAssetIds": null,
+            "sourceMediaItems": null,
+            "style": null,
+            "temperature": null,
+            "upscaleFactor": "",
+            "useBrandGuidelines": false,
+            "workspaceId": 1
+          }
+        },
+        "media_item_id": 1
+      },
+      "case": "image",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.images.imagen_service:_process_vto_in_background",
+        "kwargs": {
+          "current_user": {
+            "createdAt": "2026-12-16T16:54:40.902465Z",
+            "deletedAt": null,
+            "deletedBy": null,
+            "email": "u@example.com",
+            "id": 3,
+            "name": "U",
+            "picture": "",
+            "roles": [
+              "user"
+            ],
+            "updatedAt": "2026-12-16T16:54:40.902470Z"
+          },
+          "media_item_id": 2,
+          "request_dto": {
+            "bottomImage": null,
+            "dressImage": null,
+            "numberOfMedia": 1,
+            "personImage": {
+              "sourceAssetId": 101,
+              "sourceMediaItem": null
+            },
+            "shoeImage": null,
+            "topImage": {
+              "sourceAssetId": 102,
+              "sourceMediaItem": null
+            },
+            "workspaceId": 1
+          }
+        },
+        "media_item_id": 2
+      },
+      "case": "vto",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.images.imagen_service:_process_upload_upscale_in_background",
+        "kwargs": {
+          "aspect_ratio": "1:1",
+          "asset_type": "generic_image",
+          "enhance_input_image": true,
+          "file_bytes": {
+            "__staged_bytes_uri__": "gs://bucket/job_payloads/recorded-0"
+          },
+          "filename": "in.png",
+          "gcs_uri": {
+            "__raw__": null
+          },
+          "image_preservation_factor": 0.5,
+          "media_item_id": 3,
+          "media_item_id_existing": null,
+          "mime_type": "image/png",
+          "scope": "private",
+          "source_asset_id": null,
+          "upscale_factor": "x2",
+          "user": {
+            "createdAt": "2026-12-16T16:54:40.902465Z",
+            "deletedAt": null,
+            "deletedBy": null,
+            "email": "u@example.com",
+            "id": 3,
+            "name": "U",
+            "picture": "",
+            "roles": [
+              "user"
+            ],
+            "updatedAt": "2026-12-16T16:54:40.902470Z"
+          },
+          "workspace_id": 1
+        },
+        "media_item_id": 3
+      },
+      "case": "upscale new upload",
+      "staged_hex": {
+        "gs://bucket/job_payloads/recorded-0": "89504e470d0a1a0a"
+      }
+    },
+    {
+      "body": {
+        "job": "src.images.imagen_service:_process_upload_upscale_in_background",
+        "kwargs": {
+          "aspect_ratio": null,
+          "asset_type": null,
+          "enhance_input_image": null,
+          "file_bytes": null,
+          "filename": null,
+          "gcs_uri": {
+            "__raw__": null
+          },
+          "image_preservation_factor": null,
+          "media_item_id": 3,
+          "media_item_id_existing": null,
+          "mime_type": null,
+          "scope": null,
+          "source_asset_id": {
+            "__raw__": 101
+          },
+          "upscale_factor": "x2",
+          "user": {
+            "createdAt": "2026-12-16T16:54:40.902465Z",
+            "deletedAt": null,
+            "deletedBy": null,
+            "email": "u@example.com",
+            "id": 3,
+            "name": "U",
+            "picture": "",
+            "roles": [
+              "user"
+            ],
+            "updatedAt": "2026-12-16T16:54:40.902470Z"
+          },
+          "workspace_id": 1
+        },
+        "media_item_id": 3
+      },
+      "case": "upscale existing source asset",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.images.imagen_service:_process_upload_upscale_in_background",
+        "kwargs": {
+          "aspect_ratio": null,
+          "asset_type": null,
+          "enhance_input_image": null,
+          "file_bytes": null,
+          "filename": null,
+          "gcs_uri": {
+            "__raw__": null
+          },
+          "image_preservation_factor": null,
+          "media_item_id": 3,
+          "media_item_id_existing": 55,
+          "mime_type": null,
+          "scope": null,
+          "source_asset_id": null,
+          "upscale_factor": "x2",
+          "user": {
+            "createdAt": "2026-12-16T16:54:40.902465Z",
+            "deletedAt": null,
+            "deletedBy": null,
+            "email": "u@example.com",
+            "id": 3,
+            "name": "U",
+            "picture": "",
+            "roles": [
+              "user"
+            ],
+            "updatedAt": "2026-12-16T16:54:40.902470Z"
+          },
+          "workspace_id": 1
+        },
+        "media_item_id": 3
+      },
+      "case": "upscale existing media item",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.images.imagen_service:_process_upload_upscale_in_background",
+        "kwargs": {
+          "aspect_ratio": null,
+          "asset_type": null,
+          "enhance_input_image": null,
+          "file_bytes": null,
+          "filename": null,
+          "gcs_uri": "gs://bucket/in.png",
+          "image_preservation_factor": null,
+          "media_item_id": 3,
+          "media_item_id_existing": null,
+          "mime_type": null,
+          "scope": null,
+          "source_asset_id": null,
+          "upscale_factor": "x2",
+          "user": {
+            "createdAt": "2026-12-16T16:54:40.902465Z",
+            "deletedAt": null,
+            "deletedBy": null,
+            "email": "u@example.com",
+            "id": 3,
+            "name": "U",
+            "picture": "",
+            "roles": [
+              "user"
+            ],
+            "updatedAt": "2026-12-16T16:54:40.902470Z"
+          },
+          "workspace_id": 1
+        },
+        "media_item_id": 3
+      },
+      "case": "upscale explicit gcsUri",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.videos.veo_service:_process_video_in_background",
+        "kwargs": {
+          "media_item_id": 4,
+          "request_dto": {
+            "aspectRatio": "16:9",
+            "colorAndTone": null,
+            "composition": null,
+            "durationSeconds": 8,
+            "endImageAssetId": null,
+            "enhancePrompt": false,
+            "generateAudio": false,
+            "generationModel": "veo-3.0-generate-001",
+            "lighting": null,
+            "negativePrompt": "",
+            "numberOfMedia": 1,
+            "parentMediaIndex": 0,
+            "parentMediaItemId": null,
+            "prompt": "Test",
+            "referenceAudio": null,
+            "referenceImages": null,
+            "referenceVideo": null,
+            "resolution": "1K",
+            "sourceMediaItems": null,
+            "sourceVideoAssetId": null,
+            "startImageAssetId": null,
+            "style": null,
+            "useBrandGuidelines": false,
+            "workspaceId": 1
+          },
+          "user_email": "u@example.com"
+        },
+        "media_item_id": 4
+      },
+      "case": "video",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.videos.veo_service:_process_video_concatenation_in_background",
+        "kwargs": {
+          "media_item_id": 5,
+          "request_dto": {
+            "aspectRatio": "16:9",
+            "inputs": [
+              {
+                "id": 1,
+                "type": "media_item"
+              },
+              {
+                "id": 2,
+                "type": "media_item"
+              }
+            ],
+            "name": "Concat Video",
+            "workspaceId": 1
+          }
+        },
+        "media_item_id": 5
+      },
+      "case": "video concatenation",
+      "staged_hex": {}
+    },
+    {
+      "body": {
+        "job": "src.audios.audio_service:_process_audio_in_background",
+        "kwargs": {
+          "media_item_id": 6,
+          "request_dto": {
+            "languageCode": "en-US",
+            "model": "lyria-002",
+            "negativePrompt": null,
+            "prompt": "A cute cat running",
+            "sampleCount": 1,
+            "seed": null,
+            "voiceName": "Puck",
+            "workspaceId": 1
+          },
+          "user_email": "u@example.com",
+          "user_id": 3
+        },
+        "media_item_id": 6
+      },
+      "case": "audio",
+      "staged_hex": {}
+    }
+  ],
+  "recorded_from": "8c09b52 (main, the API deployed before the v26.12.08 cutover), with that tree's tests/jobs/test_job_codec.py CASES and encode_call"
+}

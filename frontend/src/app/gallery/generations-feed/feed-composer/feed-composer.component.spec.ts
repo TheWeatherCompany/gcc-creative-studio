@@ -19,7 +19,6 @@ import {
   HttpTestingController,
   provideHttpClientTesting,
 } from '@angular/common/http/testing';
-import {Injector} from '@angular/core';
 import {
   ComponentFixture,
   TestBed,
@@ -32,7 +31,7 @@ import {By} from '@angular/platform-browser';
 import {NoopAnimationsModule} from '@angular/platform-browser/animations';
 import {of} from 'rxjs';
 import {environment} from '../../../../environments/environment';
-import {AppInjector, setAppInjector} from '../../../app-injector';
+import {stubAppInjectorGet} from '../../../testing/app-injector.testing';
 import {FlowPromptBoxComponent} from '../../../common/components/flow-prompt-box/flow-prompt-box.component';
 import {MediaItemSelection} from '../../../common/components/image-selector/image-selector.component';
 import {MediaItem} from '../../../common/models/media-item.model';
@@ -41,12 +40,12 @@ import {SourceAssetResponseDto} from '../../../common/services/source-asset.serv
 import {ImageStateService} from '../../../services/image-state.service';
 import {VideoStateService} from '../../../services/video-state.service';
 import {WorkspaceStateService} from '../../../services/workspace/workspace-state.service';
+import {ROUTING_CASES} from '../../../testing/workspace-routing.testing';
 import {findModel} from './composer-payload';
 import {FeedComposerComponent} from './feed-composer.component';
 
 const imagesUrl = `${environment.backendURL}/images/generate-images`;
 const videosUrl = `${environment.backendURL}/videos/generate-videos`;
-const rewriteUrl = `${environment.backendURL}/gemini/rewrite-prompt`;
 
 /** What the selector closes with for an uploaded or picked source asset. */
 function upload(id: number, presignedUrl = `https://s.test/${id}.png`) {
@@ -84,7 +83,6 @@ describe('FeedComposerComponent', () => {
   let component: FeedComposerComponent;
   let http: HttpTestingController;
   let notifications: jasmine.SpyObj<NotificationService>;
-  let previousInjector: Injector;
   let dialogOpen: jasmine.Spy;
   let dialogResult: unknown;
   let submitted: jasmine.Spy;
@@ -131,8 +129,7 @@ describe('FeedComposerComponent', () => {
     localStorage.removeItem('image_state');
     localStorage.removeItem('video_state');
     notifications = jasmine.createSpyObj('NotificationService', ['show']);
-    previousInjector = AppInjector;
-    setAppInjector({get: () => notifications} as unknown as Injector);
+    stubAppInjectorGet(notifications);
     dialogResult = undefined;
     dialogOpen = jasmine
       .createSpy('open')
@@ -156,7 +153,6 @@ describe('FeedComposerComponent', () => {
 
   afterEach(() => {
     http.verify();
-    setAppInjector(previousInjector);
     localStorage.removeItem('image_state');
     localStorage.removeItem('video_state');
   });
@@ -167,26 +163,32 @@ describe('FeedComposerComponent', () => {
       {mode: 'Text to Video', url: videosUrl, other: imagesUrl},
     ];
     for (const c of cases) {
-      it(`posts one ${c.mode} request in the active workspace, shows loading, and reports it`, () => {
-        create();
-        switchMode(c.mode);
-        type('a supercell');
-        generate();
+      for (const r of ROUTING_CASES) {
+        it(`posts one ${c.mode} request in the output workspace, shows loading, and reports it with ${r.name} active`, () => {
+          r.route(TestBed.inject(WorkspaceStateService));
+          create();
+          switchMode(c.mode);
+          type('a supercell');
+          generate();
 
-        const req = http.expectOne(c.url);
-        http.expectNone(c.other);
-        expect(req.request.body.prompt).toBe('a supercell');
-        expect(req.request.body.workspaceId).toBe(5);
-        expect(box().isLoading).toBeTrue();
-        expect(submitted).not.toHaveBeenCalled();
+          const req = http.expectOne(c.url);
+          http.expectNone(c.other);
+          expect(req.request.body.prompt).toBe('a supercell');
+          expect(req.request.body.workspaceId).toBe(r.workspaceId);
+          expect(req.request.body.contextWorkspaceId).toBe(
+            r.contextWorkspaceId,
+          );
+          expect(box().isLoading).toBeTrue();
+          expect(submitted).not.toHaveBeenCalled();
 
-        req.flush({id: 101});
-        fixture.detectChanges();
-        expect(box().isLoading).toBeFalse();
-        expect(submitted).toHaveBeenCalledOnceWith(
-          jasmine.objectContaining({id: 101}),
-        );
-      });
+          req.flush({id: 101});
+          fixture.detectChanges();
+          expect(box().isLoading).toBeFalse();
+          expect(submitted).toHaveBeenCalledOnceWith(
+            jasmine.objectContaining({id: 101}),
+          );
+        });
+      }
     }
 
     it('starts the same request when Enter is pressed in the prompt field', () => {
@@ -343,8 +345,11 @@ describe('FeedComposerComponent', () => {
       selectModel('gemini-3.1-flash-lite-image');
       expect(imageState().getState().aspectRatio).toBe('1:4');
 
+      // A ratio the model lacks falls to the first one it offers.
       selectModel('gemini-3-pro-image');
-      expect(imageState().getState().aspectRatio).toBe('1:1');
+      expect(imageState().getState().aspectRatio).toBe(
+        findModel('gemini-3-pro-image')!.capabilities.supportedAspectRatios[0],
+      );
     });
 
     it('turns Google Search off when the picked image model lacks it', () => {
@@ -576,119 +581,6 @@ describe('FeedComposerComponent', () => {
       const body = http.expectOne(imagesUrl).request.body;
       expect(body.sourceAssetIds).toBeUndefined();
       expect(body.sourceMediaItems).toBeUndefined();
-    });
-  });
-
-  describe('rewrite', () => {
-    const targets = [
-      {mode: 'Text to Image', targetType: 'image'},
-      {mode: 'Text to Video', targetType: 'video'},
-    ];
-    for (const c of targets) {
-      it(`replaces the ${c.mode} prompt with the rewritten one`, () => {
-        create();
-        switchMode(c.mode);
-        type('storm');
-        box().rewriteClicked.emit();
-        fixture.detectChanges();
-
-        const req = http.expectOne(rewriteUrl);
-        expect(req.request.body).toEqual({
-          targetType: c.targetType,
-          userPrompt: 'storm',
-        });
-        expect(box().isLoading).toBeTrue();
-        req.flush({prompt: 'a towering storm cell at dusk'});
-        fixture.detectChanges();
-
-        expect(box().prompt).toBe('a towering storm cell at dusk');
-        expect(box().isLoading).toBeFalse();
-      });
-    }
-
-    // The box is one text box, so the result goes to whichever media type is
-    // showing when it arrives, and only if the text is still what was sent.
-    const arrivals = [
-      {
-        name: 'the media type changed but the text did not',
-        act: () => switchMode('Text to Image'),
-        expected: 'thick fog at dawn',
-      },
-      {
-        name: 'the text was edited in place',
-        act: () => type('fog over the harbour'),
-        expected: 'fog over the harbour',
-      },
-      {
-        name: 'the media type changed and the text was edited',
-        act: () => {
-          switchMode('Text to Image');
-          type('a supercell');
-        },
-        expected: 'a supercell',
-      },
-    ];
-    for (const c of arrivals) {
-      it(`lands the rewrite as the box shows it when ${c.name}`, () => {
-        create();
-        switchMode('Text to Video');
-        type('fog');
-        box().rewriteClicked.emit();
-        c.act();
-        http.expectOne(rewriteUrl).flush({prompt: 'thick fog at dawn'});
-        fixture.detectChanges();
-
-        expect(box().prompt).toBe(c.expected);
-        const shown =
-          box().mode === 'Text to Video' ? videoState() : imageState();
-        expect(shown.getState().prompt).toBe(c.expected);
-      });
-    }
-
-    const keeps = [
-      {
-        name: 'the rewrite fails',
-        flush: () =>
-          http
-            .expectOne(rewriteUrl)
-            .flush({detail: 'Model busy'}, {status: 503, statusText: 'Busy'}),
-      },
-      {
-        name: 'the rewrite comes back empty',
-        flush: () => http.expectOne(rewriteUrl).flush({prompt: '  '}),
-      },
-    ];
-    for (const c of keeps) {
-      it(`keeps the prompt when ${c.name}`, () => {
-        create();
-        type('storm');
-        box().rewriteClicked.emit();
-        c.flush();
-        fixture.detectChanges();
-
-        expect(box().prompt).toBe('storm');
-        expect(box().isLoading).toBeFalse();
-      });
-    }
-
-    it('shows the server reason when the rewrite fails', () => {
-      create();
-      type('storm');
-      box().rewriteClicked.emit();
-      http
-        .expectOne(rewriteUrl)
-        .flush({detail: 'Model busy'}, {status: 503, statusText: 'Busy'});
-
-      expect(notice()).toEqual(['Model busy', 'error']);
-    });
-
-    it('sends nothing for a blank prompt', () => {
-      create();
-      type('  ');
-      box().rewriteClicked.emit();
-
-      // http.verify() in afterEach fails if a request went out.
-      expect(notifications.show).not.toHaveBeenCalled();
     });
   });
 });

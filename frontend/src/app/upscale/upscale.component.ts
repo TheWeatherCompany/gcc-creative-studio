@@ -33,6 +33,8 @@ import {
   handleRejectedFilesSnackbar,
 } from '../utils/handleMessageSnackbar';
 import {downloadMedia} from '../utils/download-media';
+import {WorkspaceStateService} from '../services/workspace/workspace-state.service';
+import {PromoteLauncherService} from '../common/services/promote-launcher.service';
 import {MatIconRegistry} from '@angular/material/icon';
 import {DomSanitizer, SafeResourceUrl} from '@angular/platform-browser';
 
@@ -70,6 +72,7 @@ export class UpscaleComponent implements OnInit, OnDestroy {
 
   selectedAsset: SourceAssetResponseDto | null = null;
   completedJobId: number | null = null; // Track completed job ID
+  completedJob: MediaItem | null = null;
 
   private destroy$ = new Subject<void>();
 
@@ -83,22 +86,33 @@ export class UpscaleComponent implements OnInit, OnDestroy {
     private galleryService: GalleryService,
     private _snackBar: MatSnackBar,
     private router: Router,
-    public matIconRegistry: MatIconRegistry,
-    private sanitizer: DomSanitizer,
+    private workspaceStateService: WorkspaceStateService,
+    private promoteLauncher: PromoteLauncherService,
   ) {
-    this.matIconRegistry.addSvgIcon(
-      'mobile-white-gemini-spark-icon',
-      this.setPath(`${this.path}/mobile-white-gemini-spark-icon.svg`),
-    );
-
     // Initialize the combined job stream
     this.activeUpscaleJob$ = this.sourceAssetService.activeUpscaleJob$;
   }
 
-  private path = '../../assets/images';
+  get isCompletedInPersonalWorkspace(): boolean {
+    return this.workspaceStateService.isPersonalItem(this.completedJob);
+  }
 
-  private setPath(url: string): SafeResourceUrl {
-    return this.sanitizer.bypassSecurityTrustResourceUrl(url);
+  get promoteButtonLabel(): string {
+    return this.promoteLauncher.getPromoteButtonLabel();
+  }
+
+  openPromoteDialog(): void {
+    const jobId = this.completedJob?.id ?? this.completedJobId;
+    if (!jobId) {
+      return;
+    }
+    this.promoteLauncher
+      .openPromoteDialog({
+        sourceWorkspaceId: this.completedJob?.workspaceId,
+        items: [{id: jobId, type: 'media_item'}],
+        itemLabel: this.completedJob?.prompt || 'Upscaled image',
+      })
+      .subscribe();
   }
 
   ngOnInit(): void {
@@ -123,6 +137,7 @@ export class UpscaleComponent implements OnInit, OnDestroy {
             // Reset error overlay for future jobs
             this.showErrorOverlay = true;
             this.completedJobId = activeJob.id; // Store job ID
+            this.completedJob = activeJob;
 
             const originalUrl =
               activeJob.originalPresignedUrls &&
@@ -151,6 +166,7 @@ export class UpscaleComponent implements OnInit, OnDestroy {
             this.isLoadingUpscale = false;
             this.showErrorOverlay = false;
             this.completedJobId = null;
+            this.completedJob = null;
 
             if (activeJob.errorMessage) {
               handleErrorSnackbar(
@@ -199,12 +215,66 @@ export class UpscaleComponent implements OnInit, OnDestroy {
 
     dialogRef.afterClosed().subscribe(result => {
       if (result) {
-        // Handle the result which could be a SourceAssetResponseDto or an object wrapper
+        // Handle the result which could be a SourceAssetResponseDto, MediaItemSelection, or object wrapper
         let asset: SourceAssetResponseDto | null = null;
 
         // Check if it's the object wrapper from ImageCropperDialogComponent
         if (result.asset) {
           asset = result.asset;
+        } else if (result.mediaItem) {
+          const mediaItem: MediaItem = result.mediaItem;
+          const index = result.selectedIndex || 0;
+          const gcsUri = mediaItem.gcsUris?.[index] || '';
+          const presignedUrl = mediaItem.presignedUrls?.[index] || gcsUri;
+          const presignedThumb =
+            mediaItem.presignedThumbnailUrls?.[index] || presignedUrl;
+
+          asset = {
+            id: mediaItem.id,
+            userId: mediaItem.userEmail || '',
+            gcsUri: gcsUri,
+            originalFilename:
+              mediaItem.titles?.[index] ||
+              mediaItem.prompt ||
+              'Generated Image',
+            mimeType: mediaItem.mimeType || 'image/png',
+            aspectRatio: mediaItem.aspectRatio || '1:1',
+            fileHash: '',
+            createdAt: mediaItem.createdAt || '',
+            updatedAt: mediaItem.updatedAt || '',
+            presignedUrl: presignedUrl,
+            presignedThumbnailUrl: presignedThumb,
+            presignedOriginalUrl:
+              mediaItem.originalPresignedUrls?.[index] || presignedUrl,
+          };
+          (asset as any).itemType = 'media_item';
+          (asset as any).mediaIndex = index;
+        } else if (result.gcsUris && result.gcsUris.length > 0) {
+          const mediaItem: MediaItem = result;
+          const index = 0;
+          const gcsUri = mediaItem.gcsUris?.[index] || '';
+          const presignedUrl = mediaItem.presignedUrls?.[index] || gcsUri;
+
+          asset = {
+            id: mediaItem.id,
+            userId: mediaItem.userEmail || '',
+            gcsUri: gcsUri,
+            originalFilename:
+              mediaItem.titles?.[index] ||
+              mediaItem.prompt ||
+              'Generated Image',
+            mimeType: mediaItem.mimeType || 'image/png',
+            aspectRatio: mediaItem.aspectRatio || '1:1',
+            fileHash: '',
+            createdAt: mediaItem.createdAt || '',
+            updatedAt: mediaItem.updatedAt || '',
+            presignedUrl: presignedUrl,
+            presignedThumbnailUrl:
+              mediaItem.presignedThumbnailUrls?.[index] || presignedUrl,
+            presignedOriginalUrl:
+              mediaItem.originalPresignedUrls?.[index] || presignedUrl,
+          };
+          (asset as any).itemType = 'media_item';
         } else if (result.id) {
           // It's likely the SourceAssetResponseDto directly
           asset = result as SourceAssetResponseDto;
@@ -220,12 +290,13 @@ export class UpscaleComponent implements OnInit, OnDestroy {
   private applySelectedAsset(asset: SourceAssetResponseDto): void {
     this.selectedAsset = asset;
     this.assetPair.original = {
-      name: asset.originalFilename,
+      name: asset.originalFilename || 'Original Image',
       url: asset.presignedUrl || asset.gcsUri,
     };
     this.assetPair.aspectRatio = asset.aspectRatio;
     this.assetPair.upscaled = null; // Reset upscaled
     this.completedJobId = null; // Reset previous job ID
+    this.completedJob = null;
     this.cdr.detectChanges();
   }
 
@@ -248,6 +319,15 @@ export class UpscaleComponent implements OnInit, OnDestroy {
   startUpscale(): void {
     if (!this.selectedAsset) return;
 
+    const {workspaceId} = this.workspaceStateService.getTargetWorkspaceParam();
+    const assetMeta = this.selectedAsset as SourceAssetResponseDto & {
+      itemType?: string;
+      isMediaItem?: boolean;
+    };
+    const parentMediaItemId =
+      assetMeta.itemType === 'media_item' || assetMeta.isMediaItem === true
+        ? assetMeta.id
+        : undefined;
     this.isLoadingUpscale = true;
     // Use the service to start the upscale job
     this.sourceAssetService
@@ -255,10 +335,11 @@ export class UpscaleComponent implements OnInit, OnDestroy {
         upscaleFactor: 'x' + this.upscaleFactor.replace('x', ''), // Ensure format "x2", "x4"
         enhance_input_image: this.enhanceInputImage,
         image_preservation_factor: this.imagePreservationFactor,
+        ...(workspaceId !== null ? {workspaceId} : {}),
+        ...(parentMediaItemId !== undefined ? {parentMediaItemId} : {}),
       })
       .subscribe({
-        next: job => {
-          console.log('Upscale job started:', job);
+        next: () => {
           // The subscription to activeUpscaleJob$ will handle the rest
         },
         error: err => {
@@ -301,6 +382,7 @@ export class UpscaleComponent implements OnInit, OnDestroy {
     this.isLoadingUpscale = false;
     this.selectedAsset = null;
     this.completedJobId = null;
+    this.completedJob = null;
     // Notify services to clear status to allow new uploads
     (this.sourceAssetService as any).activeUpscaleJob.next(null);
   }

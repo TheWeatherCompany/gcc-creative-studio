@@ -14,12 +14,59 @@
  * limitations under the License.
  */
 
+import {PromotionSummary} from './media-item.model';
 import {PaginatedResponse} from './paginated-response.model';
 import {TagModel} from '../services/tags.service';
+
+export type {PromotionSummary};
+
+export interface BulkCopyItem {
+  id: number;
+  type: string;
+}
+
+export interface PromoteTargetWorkspace {
+  workspaceId: number;
+  workspaceName: string;
+  scope: string;
+  currentUserRole?: string | null;
+  existingCount: number;
+  newCount: number;
+  existingPromotion?: PromotionSummary | null;
+}
+
+export interface PromoteItemsRequest {
+  items: BulkCopyItem[];
+  sourceWorkspaceId: number;
+  targetWorkspaceId: number;
+  targetFolderId?: number | null;
+  clearTargetFolder?: boolean;
+  mode?: 'update_or_create' | 'create_new';
+}
+
+export interface PromoteResultItem {
+  sourceId: number;
+  sourceType: string;
+  targetId: number;
+  targetWorkspaceId: number;
+  targetFolderId?: number | null;
+  action: string;
+}
+
+export interface PromoteResponse {
+  promotedCount: number;
+  updatedCount: number;
+  createdCount: number;
+  targetWorkspaceId: number;
+  targetFolderId?: number | null;
+  promotedItems: PromoteResultItem[];
+}
 
 export interface BaseGalleryItem {
   id: number;
   workspaceId: number;
+  workspaceName?: string;
+  workspaceScope?: string;
   folderId?: number;
   userId?: number;
   createdAt: string;
@@ -28,7 +75,18 @@ export interface BaseGalleryItem {
   isFavorite?: boolean;
   tags?: TagModel[];
 
-  // Display fields (optional fallbacks for backward compatibility)
+  revisionRootId?: number | null;
+  revisionParentId?: number | null;
+  revisionNumber?: number;
+  revisionCount?: number;
+  isLatestRevision?: boolean;
+  promotedFromMediaItemId?: number | null;
+  promotedFromRootId?: number | null;
+  promotions?: PromotionSummary[];
+
+  // Display fields
+  titles?: string[];
+  descriptions?: string[];
   mimeType?: string;
   aspectRatio?: string;
   prompt?: string;
@@ -43,6 +101,16 @@ export interface BaseGalleryItem {
   presignedUrls?: string[];
   originalPresignedUrls?: string[];
   presignedThumbnailUrls?: string[];
+  batchId?: string | null;
+  hasAlpha?: boolean | null;
+  backgroundMode?: string | null;
+  outputFormat?: string | null;
+  thinkingLevel?: string | null;
+  ultraHighReferenceDetail?: boolean | null;
+  imageSearch?: boolean | null;
+  urlContext?: boolean | null;
+  useBrandGuidelines?: boolean;
+  enhancePrompt?: boolean;
 
   errorMessage?: string;
 
@@ -80,6 +148,8 @@ export interface BaseGalleryItem {
 
 export interface MediaItemMetadata {
   tags?: string[];
+  titles?: string[];
+  descriptions?: string[];
   model?: string;
   style?: string;
   prompt?: string;
@@ -104,10 +174,22 @@ export interface MediaItemMetadata {
   rawData?: any;
   audioAnalysis?: any;
   addWatermark?: boolean;
+  hasAlpha?: boolean | null;
+  batchId?: string | null;
+  backgroundMode?: string | null;
+  outputFormat?: string | null;
+  thinkingLevel?: string | null;
+  ultraHighReferenceDetail?: boolean | null;
+  imageSearch?: boolean | null;
+  urlContext?: boolean | null;
+  useBrandGuidelines?: boolean;
+  enhancePrompt?: boolean;
 }
 
 export interface SourceAssetMetadata {
   tags?: string[];
+  titles?: string[];
+  descriptions?: string[];
   isAudio?: boolean;
   isVideo?: boolean;
   mimeType?: string;
@@ -129,3 +211,10 @@ export interface SourceAssetGallery extends BaseGalleryItem {
 
 export type GalleryItem = MediaItemGallery | SourceAssetGallery;
 export type PaginatedGalleryResponse = PaginatedResponse<GalleryItem>;
+
+export interface RevisionHistoryResponse {
+  rootId: number;
+  revisionCount: number;
+  takes: GalleryItem[];
+  promotions?: PromotionSummary[];
+}

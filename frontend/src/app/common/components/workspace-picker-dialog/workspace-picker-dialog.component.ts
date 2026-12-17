@@ -64,6 +64,27 @@ export const WORKSPACE_FILTER_THRESHOLD = 6;
  * one workspace every user shares in a fixed place. A workspace without a
  * date sorts last rather than breaking the order of the rest.
  */
+const SCOPE_TEXT: Record<
+  WorkspaceScope,
+  {icon: string; label: string; tooltip: string}
+> = {
+  [WorkspaceScope.PUBLIC]: {
+    icon: 'public',
+    label: 'Public',
+    tooltip: 'Public: everyone can see it',
+  },
+  [WorkspaceScope.PRIVATE]: {
+    icon: 'lock',
+    label: 'Private',
+    tooltip: 'Private: members only',
+  },
+  [WorkspaceScope.PERSONAL]: {
+    icon: 'person',
+    label: 'Personal',
+    tooltip: 'Personal: only you can see it',
+  },
+};
+
 export function orderWorkspaces(workspaces: Workspace[]): Workspace[] {
   const time = (w: Workspace) => {
     const t = w.createdAt ? Date.parse(w.createdAt) : NaN;
@@ -120,6 +141,18 @@ export class WorkspacePickerDialogComponent {
     const query = this.filterText.trim().toLowerCase();
     if (!query) return this.ordered;
     return this.ordered.filter(w => w.name.toLowerCase().includes(query));
+  }
+
+  scopeIcon(workspace: Workspace): string {
+    return SCOPE_TEXT[workspace.scope]?.icon ?? 'lock';
+  }
+
+  scopeLabel(workspace: Workspace): string {
+    return SCOPE_TEXT[workspace.scope]?.label ?? 'Private';
+  }
+
+  scopeTooltip(workspace: Workspace): string {
+    return SCOPE_TEXT[workspace.scope]?.tooltip ?? 'Members only';
   }
 
   isActive(workspace: Workspace): boolean {

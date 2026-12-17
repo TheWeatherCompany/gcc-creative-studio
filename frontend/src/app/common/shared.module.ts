@@ -53,6 +53,7 @@ import {GalleryViewToggleComponent} from './components/gallery-view-toggle/galle
 import {StudioDropdownComponent} from './components/studio-dropdown/studio-dropdown.component';
 import {StudioSearchFilterComponent} from './components/studio-search-filter/studio-search-filter.component';
 import {StudioDateRangeFilterComponent} from './components/studio-date-range-filter/studio-date-range-filter.component';
+import {UploadProgressWidgetComponent} from './components/upload-progress-widget/upload-progress-widget.component';
 import {TruncatePipe} from './pipes/truncate.pipe';
 import {FolderCardComponent} from './components/folder-card/folder-card.component';
 import {CreateFolderDialogComponent} from './components/create-folder-dialog/create-folder-dialog.component';
@@ -79,6 +80,7 @@ const DECLARATIONS = [
   StudioDropdownComponent,
   StudioSearchFilterComponent,
   StudioDateRangeFilterComponent,
+  UploadProgressWidgetComponent,
   TruncatePipe,
   TagsManagementDialogComponent,
   FolderCardComponent,

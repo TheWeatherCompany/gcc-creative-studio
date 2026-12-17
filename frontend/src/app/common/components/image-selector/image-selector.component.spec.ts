@@ -14,26 +14,604 @@
  * limitations under the License.
  */
 
-import {Injector, NO_ERRORS_SCHEMA} from '@angular/core';
+import {NO_ERRORS_SCHEMA} from '@angular/core';
 import {ComponentFixture, TestBed} from '@angular/core/testing';
+import {By} from '@angular/platform-browser';
 import {
   MAT_DIALOG_DATA,
   MatDialog,
   MatDialogRef,
 } from '@angular/material/dialog';
-import {MatSnackBar} from '@angular/material/snack-bar';
-import {Observable, Subject, of, throwError} from 'rxjs';
+import {HttpErrorResponse} from '@angular/common/http';
+import {of, throwError, Observable, Subject} from 'rxjs';
 import {AssetTypeEnum} from '../../../admin/source-assets-management/source-asset.model';
-import {AppInjector, setAppInjector} from '../../../app-injector';
-import {FileDropDirective} from '../../upload/file-drop.directive';
-import {FilePasteDirective} from '../../upload/file-paste.directive';
+import {
+  FolderSelectionResult,
+  GalleryFolderLocation,
+} from '../../models/folder.model';
+import {MediaItem} from '../../models/media-item.model';
 import {
   SourceAssetResponseDto,
   SourceAssetService,
 } from '../../services/source-asset.service';
+import {WorkspaceRole} from '../../models/workspace-member.model';
+import {WorkspaceScope} from '../../models/workspace.model';
 import {UserService} from '../../services/user.service';
+import {WorkspaceStateService} from '../../../services/workspace/workspace-state.service';
 import {ImageCropperDialogComponent} from '../image-cropper-dialog/image-cropper-dialog.component';
-import {ImageSelectorComponent} from './image-selector.component';
+import {StudioButtonComponent} from '../studio-button/studio-button.component';
+import {
+  ImageSelectorComponent,
+  ImageSelectorDialogData,
+  MediaItemSelection,
+} from './image-selector.component';
+import {MatSnackBar} from '@angular/material/snack-bar';
+import {stubAppInjectorGet} from '../../../testing/app-injector.testing';
+import {FileDropDirective} from '../../upload/file-drop.directive';
+import {FilePasteDirective} from '../../upload/file-paste.directive';
+const UPLOADED_ASSET: SourceAssetResponseDto = {
+  id: 11,
+  userId: '3',
+  gcsUri: 'gs://bucket/a.png',
+  originalFilename: 'a.png',
+  mimeType: 'image/png',
+  aspectRatio: '1:1',
+  fileHash: 'hash',
+  createdAt: '2026-01-01',
+  updatedAt: '2026-01-01',
+  presignedUrl: 'https://signed/a.png',
+  presignedOriginalUrl: 'https://signed/a-original.png',
+};
+
+const SUMMER_LOCATION: GalleryFolderLocation = {
+  folderId: 2,
+  breadcrumbs: [
+    {id: 1, name: 'Marketing', parentId: null},
+    {id: 2, name: 'Summer', parentId: 1},
+  ],
+};
+
+function buildSelection(
+  mediaItem: Partial<MediaItem> & {itemType?: string},
+): MediaItemSelection {
+  return {mediaItem: mediaItem as MediaItem, selectedIndex: 0};
+}
+
+describe('ImageSelectorComponent', () => {
+  let fixture: ComponentFixture<ImageSelectorComponent>;
+  let component: ImageSelectorComponent;
+  let dialogRefSpy: jasmine.SpyObj<MatDialogRef<ImageSelectorComponent>>;
+  let sourceAssetServiceSpy: jasmine.SpyObj<SourceAssetService>;
+
+  async function setup(data: ImageSelectorDialogData): Promise<void> {
+    dialogRefSpy = jasmine.createSpyObj<MatDialogRef<ImageSelectorComponent>>(
+      'MatDialogRef',
+      ['close', 'addPanelClass'],
+    );
+    sourceAssetServiceSpy = jasmine.createSpyObj<SourceAssetService>(
+      'SourceAssetService',
+      ['uploadAsset', 'downloadExternalAsset'],
+    );
+    sourceAssetServiceSpy.uploadAsset.and.returnValue(of(UPLOADED_ASSET));
+
+    await TestBed.configureTestingModule({
+      declarations: [ImageSelectorComponent, StudioButtonComponent],
+      providers: [
+        {provide: MatDialogRef, useValue: dialogRefSpy},
+        {provide: MAT_DIALOG_DATA, useValue: data},
+        {provide: SourceAssetService, useValue: sourceAssetServiceSpy},
+        {
+          provide: MatDialog,
+          useValue: jasmine.createSpyObj('MatDialog', ['open']),
+        },
+        {
+          provide: UserService,
+          useValue: {getUserDetails: () => ({email: 'me@example.com'})},
+        },
+      ],
+      schemas: [NO_ERRORS_SCHEMA],
+    }).compileComponents();
+
+    fixture = TestBed.createComponent(ImageSelectorComponent);
+    component = fixture.componentInstance;
+    fixture.detectChanges();
+  }
+
+  const query = (selector: string): HTMLElement | null =>
+    fixture.nativeElement.querySelector(selector);
+  const buttonById = (id: string): StudioButtonComponent =>
+    fixture.debugElement
+      .query(By.css(`#${id}`))
+      .injector.get(StudioButtonComponent);
+
+  describe('media mode', () => {
+    beforeEach(async () => {
+      await setup({
+        mimeType: 'image/*',
+        assetType: AssetTypeEnum.GENERIC_IMAGE,
+      });
+    });
+
+    it('keeps the upload controls, both tabs and the media title', () => {
+      expect(component.isFolderMode).toBeFalse();
+      expect(query('.selector-title')?.textContent).toContain('Select Media');
+      expect(query('#image-selector-upload-btn')).not.toBeNull();
+      expect(fixture.nativeElement.querySelectorAll('mat-tab').length).toBe(2);
+      expect(query('.folder-footer')).toBeNull();
+      expect(component.currentUserEmail).toBe('me@example.com');
+    });
+
+    it('closes with a mapped source asset on single selection', () => {
+      component.onMediaItemSelected(
+        buildSelection({
+          id: 5,
+          itemType: 'source_asset',
+          userId: 3,
+          gcsUris: ['gs://bucket/b.png'],
+          presignedUrls: ['https://signed/b.png'],
+          mimeType: 'image/png',
+        } as Partial<MediaItem>),
+      );
+      expect(dialogRefSpy.close).toHaveBeenCalledWith(
+        jasmine.objectContaining({
+          id: 5,
+          userId: '3',
+          gcsUri: 'gs://bucket/b.png',
+          presignedUrl: 'https://signed/b.png',
+        }),
+      );
+    });
+
+    it('closes with the raw selection for generated media', () => {
+      const selection = buildSelection({id: 9});
+      component.onMediaItemSelected(selection);
+      expect(dialogRefSpy.close).toHaveBeenCalledWith(selection);
+    });
+
+    it('closes with the uploaded asset when uploading an image', () => {
+      const file = new File(['x'], 'photo.png', {type: 'image/png'});
+      component.handleFileSelect(file);
+      expect(sourceAssetServiceSpy.uploadAsset).toHaveBeenCalledWith(
+        file,
+        {assetType: AssetTypeEnum.GENERIC_IMAGE},
+        null,
+        null,
+      );
+      expect(dialogRefSpy.close).toHaveBeenCalledWith(UPLOADED_ASSET);
+      expect(component.isUploading).toBeFalse();
+    });
+
+    it('opens the cropper before uploading when cropping is enabled', () => {
+      const cropSpy = spyOn(
+        ImageCropperDialogComponent,
+        'open',
+      ).and.returnValue(of(UPLOADED_ASSET));
+      component.shouldCrop = true;
+      component.handleFileSelect(
+        new File(['x'], 'photo.png', {type: 'image/png'}),
+      );
+      expect(cropSpy).toHaveBeenCalled();
+      expect(dialogRefSpy.close).toHaveBeenCalledWith(UPLOADED_ASSET);
+    });
+
+    it('uploads videos directly', () => {
+      const file = new File(['x'], 'clip.mp4', {type: 'video/mp4'});
+      component.handleFileSelect(file);
+      expect(sourceAssetServiceSpy.uploadAsset).toHaveBeenCalledWith(
+        file,
+        {},
+        null,
+        null,
+      );
+      expect(dialogRefSpy.close).toHaveBeenCalledWith(UPLOADED_ASSET);
+    });
+
+    it('rejects unsupported files', () => {
+      const errorSpy = spyOn(console, 'error');
+      component.handleFileSelect(
+        new File(['x'], 'notes.txt', {type: 'text/plain'}),
+      );
+      expect(errorSpy).toHaveBeenCalled();
+      expect(sourceAssetServiceSpy.uploadAsset).not.toHaveBeenCalled();
+    });
+
+    it('uploads the file picked from the file input', () => {
+      const handleSpy = spyOn(component, 'handleFileSelect');
+      const file = new File(['x'], 'photo.png', {type: 'image/png'});
+      component.onFileInputChange({
+        currentTarget: {files: [file], value: 'photo.png'},
+      } as unknown as Event);
+      expect(handleSpy).toHaveBeenCalledWith(file);
+    });
+
+    describe('dropping a link to an image from another page', () => {
+      it('downloads it through the backend and uploads it', () => {
+        const handleSpy = spyOn(component, 'handleFileSelect');
+        const blob = new Blob(['x'], {type: 'image/png'});
+        sourceAssetServiceSpy.downloadExternalAsset.and.returnValue(of(blob));
+
+        component.onUriDropped('https://example.com/cat.png');
+
+        expect(
+          sourceAssetServiceSpy.downloadExternalAsset,
+        ).toHaveBeenCalledWith('https://example.com/cat.png');
+        const uploaded = handleSpy.calls.mostRecent().args[0];
+        expect(uploaded.type).toBe('image/png');
+        expect(component.isUploading).toBeFalse();
+      });
+
+      it('stops uploading and uploads nothing when the image cannot be downloaded', () => {
+        spyOn(console, 'error');
+        sourceAssetServiceSpy.downloadExternalAsset.and.returnValue(
+          throwError(() => new Error('cors')),
+        );
+
+        component.onUriDropped('https://example.com/cat.png');
+
+        expect(component.isUploading).toBeFalse();
+        expect(sourceAssetServiceSpy.uploadAsset).not.toHaveBeenCalled();
+      });
+    });
+
+    it('keeps the dialog open when the cropper is dismissed', () => {
+      spyOn(ImageCropperDialogComponent, 'open').and.returnValue(of(undefined));
+      component.shouldCrop = true;
+      component.handleFileSelect(
+        new File(['x'], 'photo.png', {type: 'image/png'}),
+      );
+      expect(dialogRefSpy.close).not.toHaveBeenCalled();
+    });
+
+    it('returns the accepted file types for each media type', () => {
+      expect(component.getAcceptTypes()).toBe('image/*');
+      component.data.mimeType = 'audio/*';
+      expect(component.getAcceptTypes()).toContain('.mp3');
+      component.data.mimeType = 'video/*';
+      expect(component.getAcceptTypes()).toContain('.mp4');
+      component.data.mimeType = null;
+      expect(component.getAcceptTypes()).toContain('video/*');
+    });
+
+    it('closes with the picked asset', () => {
+      component.onAssetSelected(UPLOADED_ASSET);
+      expect(dialogRefSpy.close).toHaveBeenCalledWith(UPLOADED_ASSET);
+    });
+  });
+
+  describe('media mode with multi-select', () => {
+    beforeEach(async () => {
+      await setup({
+        mimeType: 'image/*',
+        assetType: AssetTypeEnum.GENERIC_IMAGE,
+        multiSelect: true,
+        maxSelection: 2,
+      });
+    });
+
+    it('keeps the dialog open on item click and closes with all selections', () => {
+      const generated = buildSelection({id: 1});
+      const uploaded = buildSelection({
+        id: 2,
+        itemType: 'source_asset',
+      } as Partial<MediaItem>);
+      const extra = buildSelection({id: 3});
+
+      component.onMediaItemSelected(generated);
+      expect(dialogRefSpy.close).not.toHaveBeenCalled();
+
+      component.onMediaSelected(generated);
+      component.onMediaSelected(uploaded);
+      component.onMediaSelected(extra);
+      expect(component.selectedMediaItems.size).toBe(2);
+      fixture.detectChanges();
+      expect(query('.selector-footer')).not.toBeNull();
+
+      component.closeWithSelection();
+      const closedWith = dialogRefSpy.close.calls.mostRecent().args[0];
+      expect(Array.isArray(closedWith)).toBeTrue();
+      expect((closedWith as unknown[]).length).toBe(2);
+    });
+
+    it('toggles a selected item off', () => {
+      const generated = buildSelection({id: 1});
+      component.onMediaSelected(generated);
+      component.onMediaSelected(generated);
+      expect(component.selectedMediaItems.size).toBe(0);
+      component.closeWithSelection();
+      expect(dialogRefSpy.close).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('folder mode', () => {
+    beforeEach(async () => {
+      await setup({
+        mimeType: 'video/*',
+        assetType: AssetTypeEnum.GENERIC_IMAGE,
+        selectionTarget: 'folder',
+        initialFolderId: 2,
+      });
+    });
+
+    it('hides the upload controls, drop overlay and second tab', () => {
+      fixture.detectChanges();
+
+      expect(component.isFolderMode).toBeTrue();
+      expect(component.initialFolderId).toBe(2);
+      expect(query('.selector-title')?.textContent).toContain(
+        'Select a Folder',
+      );
+      expect(query('#image-selector-upload-btn')).toBeNull();
+      expect(query('mat-slide-toggle')).toBeNull();
+      expect(query('.drop-overlay')).toBeNull();
+      expect(fixture.nativeElement.querySelectorAll('mat-tab').length).toBe(1);
+    });
+
+    it('ignores pasted and dropped files, since a folder pick uploads nothing', () => {
+      const select = spyOn(component, 'handleFileSelect');
+
+      component.onFilesAdded([new File(['x'], 'a.png', {type: 'image/png'})]);
+
+      expect(select).not.toHaveBeenCalled();
+      expect(sourceAssetServiceSpy.uploadAsset).not.toHaveBeenCalled();
+    });
+
+    it('disables "Use this folder" at the root', () => {
+      expect(component.canConfirmFolder()).toBeFalse();
+      expect(query('#folder-selector-location')?.textContent).toContain(
+        'All Media',
+      );
+      expect(buttonById('folder-selector-confirm-btn').disabled).toBeTrue();
+
+      component.confirmFolderSelection();
+      expect(dialogRefSpy.close).not.toHaveBeenCalled();
+    });
+
+    it('enables "Use this folder" once a folder is open', () => {
+      component.onCurrentFolderChange(SUMMER_LOCATION);
+      fixture.detectChanges();
+
+      expect(component.canConfirmFolder()).toBeTrue();
+      const location = query('#folder-selector-location');
+      expect(location?.textContent).toContain('Marketing / Summer');
+      expect(location?.title).toBe('Marketing / Summer');
+      expect(buttonById('folder-selector-confirm-btn').disabled).toBeFalse();
+    });
+
+    it('closes with the current folder on confirm', () => {
+      component.onCurrentFolderChange(SUMMER_LOCATION);
+      fixture.detectChanges();
+
+      query('#folder-selector-confirm-btn')?.click();
+
+      const expected: FolderSelectionResult = {
+        folderId: 2,
+        folderName: 'Summer',
+        path: 'Marketing / Summer',
+      };
+      expect(dialogRefSpy.close).toHaveBeenCalledWith(expected);
+    });
+
+    it('closes without a result on cancel', () => {
+      query('#folder-selector-cancel-btn')?.click();
+      expect(dialogRefSpy.close).toHaveBeenCalledWith();
+    });
+
+    it('ignores media clicks, selections, drops and uploads', () => {
+      const selection = buildSelection({id: 1});
+      component.onMediaItemSelected(selection);
+      component.onMediaSelected(selection);
+      component.handleFileSelect(
+        new File(['x'], 'photo.png', {type: 'image/png'}),
+      );
+      const handleSpy = spyOn(component, 'handleFileSelect');
+      component.onFilesAdded([new File(['x'], 'photo.png')]);
+
+      expect(dialogRefSpy.close).not.toHaveBeenCalled();
+      expect(component.selectedMediaItems.size).toBe(0);
+      expect(sourceAssetServiceSpy.uploadAsset).not.toHaveBeenCalled();
+      expect(handleSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('workspace browse and upload destination toggles', () => {
+    beforeEach(async () => {
+      await setup({
+        mimeType: 'image/*',
+        assetType: AssetTypeEnum.GENERIC_IMAGE,
+      });
+    });
+
+    it('defaults source and upload target to the active shared workspace and switches both cleanly', () => {
+      const workspaceState = TestBed.inject(WorkspaceStateService);
+      workspaceState.setWorkspaces([
+        {
+          id: 10,
+          name: 'My Private Space',
+          ownerId: 'user-1',
+          scope: WorkspaceScope.PERSONAL,
+          members: [],
+          memberIds: [],
+        },
+        {
+          id: 30,
+          name: 'Campaign Shared',
+          ownerId: 'user-2',
+          scope: WorkspaceScope.PRIVATE,
+          currentUserRole: WorkspaceRole.EDITOR,
+          members: [],
+          memberIds: [],
+        },
+      ]);
+      workspaceState.setActiveWorkspaceId(30);
+      fixture.detectChanges();
+
+      expect(component.canSwitchSource()).toBeTrue();
+      expect(component.canChooseUploadDestination()).toBeTrue();
+      expect(component.selectedSourceWorkspaceId()).toBe(30);
+      expect(component.uploadTargetWorkspaceId()).toBe(30);
+      expect(
+        query('#selector-upload-active-btn')?.getAttribute('aria-pressed'),
+      ).toBe('true');
+
+      const personalSrcBtn = query('#selector-source-personal-btn');
+      const activeSrcBtn = query('#selector-source-active-btn');
+      expect(personalSrcBtn?.getAttribute('aria-pressed')).toBe('false');
+      expect(activeSrcBtn?.getAttribute('aria-pressed')).toBe('true');
+
+      component.setSourceMode('personal');
+      fixture.detectChanges();
+      expect(component.selectedSourceWorkspaceId()).toBe(10);
+      expect(personalSrcBtn?.getAttribute('aria-pressed')).toBe('true');
+
+      component.setUploadTargetMode('personal');
+      fixture.detectChanges();
+      expect(component.uploadTargetWorkspaceId()).toBe(10);
+      expect(
+        query('#selector-upload-personal-btn')?.getAttribute('aria-pressed'),
+      ).toBe('true');
+
+      component.setUploadTargetMode('active');
+      fixture.detectChanges();
+      expect(component.uploadTargetWorkspaceId()).toBe(30);
+      expect(
+        query('#selector-upload-active-btn')?.getAttribute('aria-pressed'),
+      ).toBe('true');
+
+      const file = new File(['img'], 'team.png', {type: 'image/png'});
+      component.onFileInputChange({
+        currentTarget: {files: [file], value: 'team.png'},
+      } as unknown as Event);
+      expect(sourceAssetServiceSpy.uploadAsset).toHaveBeenCalledWith(
+        file,
+        {assetType: AssetTypeEnum.GENERIC_IMAGE},
+        30,
+        null,
+      );
+    });
+
+    it('hides team upload destination toggle when user is a VIEWER in a private workspace', () => {
+      const workspaceState = TestBed.inject(WorkspaceStateService);
+      workspaceState.setWorkspaces([
+        {
+          id: 10,
+          name: 'Personal',
+          ownerId: 'user-1',
+          scope: WorkspaceScope.PERSONAL,
+          members: [],
+          memberIds: [],
+        },
+        {
+          id: 31,
+          name: 'Read Only Team',
+          ownerId: 'user-2',
+          scope: WorkspaceScope.PRIVATE,
+          currentUserRole: WorkspaceRole.VIEWER,
+          members: [],
+          memberIds: [],
+        },
+      ]);
+      workspaceState.setActiveWorkspaceId(31);
+      fixture.detectChanges();
+
+      expect(component.canSwitchSource()).toBeTrue();
+      expect(component.canChooseUploadDestination()).toBeFalse();
+      expect(component.uploadTargetWorkspaceId()).toBe(10);
+      expect(query('#selector-upload-active-btn')).toBeNull();
+    });
+
+    it('keeps selectedKeysSet synchronized across source switches and clears on selectionCleared', () => {
+      const sel1 = buildSelection({id: 11, itemType: 'media_item'});
+      const sel2 = buildSelection({id: 22, itemType: 'source_asset'});
+
+      component.onMediaSelected(sel1);
+      component.setSourceMode('personal');
+      component.onMediaSelected(sel2);
+      component.setSourceMode('active');
+
+      expect(Array.from(component.selectedKeysSet)).toEqual([
+        'media_item:11',
+        'source_asset:22',
+      ]);
+
+      component.onSelectionCleared();
+      expect(component.selectedMediaItems.size).toBe(0);
+      expect(component.selectedKeysSet.size).toBe(0);
+    });
+
+    it('locks browse and upload toggles to personal workspace when lockToPersonalWorkspace is true and forwards targetWorkspaceId when cropping', async () => {
+      const workspaceState = TestBed.inject(WorkspaceStateService);
+      workspaceState.setWorkspaces([
+        {
+          id: 10,
+          name: 'My Workspace',
+          ownerId: 'user-1',
+          scope: WorkspaceScope.PERSONAL,
+          members: [],
+          memberIds: [],
+        },
+        {
+          id: 30,
+          name: 'Campaign Shared',
+          ownerId: 'user-2',
+          scope: WorkspaceScope.PRIVATE,
+          currentUserRole: WorkspaceRole.EDITOR,
+          members: [],
+          memberIds: [],
+        },
+      ]);
+      workspaceState.setActiveWorkspaceId(30);
+
+      component.setUploadTargetMode('active');
+      component.shouldCrop = true;
+      const matDialog = TestBed.inject(MatDialog) as jasmine.SpyObj<MatDialog>;
+      matDialog.open.and.returnValue({afterClosed: () => of(undefined)} as any);
+      const cropFile = new File(['img'], 'crop.png', {type: 'image/png'});
+      component.handleFileSelect(cropFile);
+      expect(matDialog.open).toHaveBeenCalledWith(
+        jasmine.anything(),
+        jasmine.objectContaining({
+          data: jasmine.objectContaining({targetWorkspaceId: 30}),
+        }),
+      );
+
+      TestBed.resetTestingModule();
+      await setup({
+        mimeType: 'image/*',
+        assetType: AssetTypeEnum.GENERIC_IMAGE,
+        lockToPersonalWorkspace: true,
+      });
+      const lockedState = TestBed.inject(WorkspaceStateService);
+      lockedState.setWorkspaces([
+        {
+          id: 10,
+          name: 'My Workspace',
+          ownerId: 'user-1',
+          scope: WorkspaceScope.PERSONAL,
+          members: [],
+          memberIds: [],
+        },
+        {
+          id: 30,
+          name: 'Campaign Shared',
+          ownerId: 'user-2',
+          scope: WorkspaceScope.PRIVATE,
+          currentUserRole: WorkspaceRole.EDITOR,
+          members: [],
+          memberIds: [],
+        },
+      ]);
+      lockedState.setActiveWorkspaceId(30);
+      fixture.detectChanges();
+
+      expect(component.canSwitchSource()).toBeFalse();
+      expect(component.canChooseUploadDestination()).toBeFalse();
+      expect(component.selectedSourceWorkspaceId()).toBe(10);
+      expect(component.uploadTargetWorkspaceId()).toBe(10);
+      expect(query('#selector-source-active-btn')).toBeNull();
+      expect(query('#selector-upload-active-btn')).toBeNull();
+    });
+  });
+});
 
 describe('ImageSelectorComponent file intake', () => {
   let fixture: ComponentFixture<ImageSelectorComponent>;
@@ -41,7 +619,6 @@ describe('ImageSelectorComponent file intake', () => {
   let dialogRef: jasmine.SpyObj<MatDialogRef<ImageSelectorComponent>>;
   let assets: jasmine.SpyObj<SourceAssetService>;
   let notifications: jasmine.SpyObj<{show: (...args: unknown[]) => void}>;
-  let previousInjector: Injector;
 
   /**
    * `realTemplate` renders the actual template so the directive bindings are
@@ -55,7 +632,10 @@ describe('ImageSelectorComponent file intake', () => {
       'close',
       'addPanelClass',
     ]);
-    assets = jasmine.createSpyObj('SourceAssetService', ['uploadAsset']);
+    assets = jasmine.createSpyObj('SourceAssetService', [
+      'uploadAsset',
+      'downloadExternalAsset',
+    ]);
     assets.uploadAsset.and.callFake((f: File) =>
       of({
         id: f.size,
@@ -99,11 +679,8 @@ describe('ImageSelectorComponent file intake', () => {
 
   beforeEach(() => {
     notifications = jasmine.createSpyObj('NotificationService', ['show']);
-    previousInjector = AppInjector;
-    setAppInjector({get: () => notifications} as unknown as Injector);
+    stubAppInjectorGet(notifications);
   });
-
-  afterEach(() => setAppInjector(previousInjector));
 
   const img = (name: string, size: number) =>
     new File(['x'.repeat(size)], name, {type: 'image/png'});
@@ -366,29 +943,28 @@ describe('ImageSelectorComponent file intake', () => {
     });
 
     describe('a URL dropped from another site', () => {
-      const fetchResults: {name: string; result: () => Promise<Response>}[] = [
+      const fetchResults: {name: string; result: () => Observable<Blob>}[] = [
         {
           name: 'the request is blocked',
-          result: () => Promise.reject(new TypeError('Failed to fetch')),
+          result: () => throwError(() => new TypeError('Failed to fetch')),
         },
         {
           name: 'the server answers with an error',
-          result: () => Promise.resolve(new Response('no', {status: 403})),
+          result: () => throwError(() => new HttpErrorResponse({status: 403})),
         },
       ];
       fetchResults.forEach(({name, result}) => {
         it(`shows a toast and frees the dialog when ${name}`, async () => {
           setup({});
-          spyOn(window, 'fetch').and.callFake(result);
+          assets.downloadExternalAsset.and.callFake(result);
           spyOn(console, 'error');
           component.onUriDropped('https://example.com/cat.png');
-          expect(component.isUploading).toBeTrue();
           await waitFor(() => !component.isUploading);
 
           expect(component.isUploading).toBeFalse();
           expect(assets.uploadAsset).not.toHaveBeenCalled();
           expect(toastText()).toEqual([
-            jasmine.stringMatching('allow its images to be downloaded'),
+            jasmine.stringMatching('couldn.t be downloaded'),
           ]);
         });
       });
@@ -396,15 +972,14 @@ describe('ImageSelectorComponent file intake', () => {
       it('does not fetch another URL while an upload is running', () => {
         setup({});
         component.isUploading = true;
-        const fetchSpy = spyOn(window, 'fetch');
         component.onUriDropped('https://example.com/cat.png');
-        expect(fetchSpy).not.toHaveBeenCalled();
+        expect(assets.downloadExternalAsset).not.toHaveBeenCalled();
       });
 
       it('uploads the fetched image like any other file', async () => {
         setup({});
-        spyOn(window, 'fetch').and.resolveTo(
-          new Response(new Blob(['x'], {type: 'image/png'})),
+        assets.downloadExternalAsset.and.returnValue(
+          of(new Blob(['x'], {type: 'image/png'})),
         );
         component.onUriDropped('https://example.com/cat.png');
         await waitFor(() => dialogRef.close.calls.count() > 0);

@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 
 from src.auth.auth_guard import RoleChecker, get_current_user
 from src.common.dto.pagination_response_dto import PaginationResponseDto
+from src.favorites.dto.favorite_response_dto import FavoriteResponseDto
 from src.galleries.dto.bulk_copy_dto import BulkCopyDto
 from src.galleries.dto.bulk_delete_dto import BulkDeleteDto
 from src.galleries.dto.bulk_download_dto import BulkDownloadDto
@@ -25,11 +26,22 @@ from src.galleries.dto.bulk_move_dto import (
 )
 from src.galleries.dto.gallery_response_dto import MediaItemResponse
 from src.galleries.dto.gallery_search_dto import GallerySearchDto
+from src.galleries.dto.promote_dto import (
+    PromoteItemsDto,
+    PromoteResponseDto,
+    PromoteTargetsRequestDto,
+    PromoteTargetWorkspaceDto,
+)
 from src.galleries.dto.unified_gallery_response import (
+    RevisionHistoryResponseDto,
     UnifiedGalleryItemResponse,
 )
-from src.favorites.dto.favorite_response_dto import FavoriteResponseDto
 from src.galleries.gallery_service import GalleryService
+from src.galleries.promotion_service import PromotionService
+from src.galleries.revision_service import RevisionService
+from src.lineage.dto.lineage_dto import ItemLineageResponseDto
+from src.lineage.lineage_service import LineageService
+from src.lineage.schema.item_lineage_model import LineageItemTypeEnum
 from src.users.user_model import UserModel, UserRoleEnum
 from src.workspaces.workspace_auth_guard import WorkspaceAuth
 
@@ -107,6 +119,52 @@ async def get_single_gallery_item(
             detail="Media item not found",
         )
     return item
+
+
+@router.get(
+    "/item/{item_id}/revisions",
+    response_model=RevisionHistoryResponseDto,
+)
+async def get_gallery_item_revisions(
+    item_id: int,
+    current_user: UserModel = Depends(get_current_user),
+    revision_service: RevisionService = Depends(),
+):
+    """Returns revision stack history for a media item."""
+    return await revision_service.get_revisions(
+        item_id=item_id, current_user=current_user
+    )
+
+
+@router.get(
+    "/lineage/{item_type}/{item_id}",
+    response_model=ItemLineageResponseDto,
+)
+async def get_gallery_item_lineage(
+    item_type: LineageItemTypeEnum,
+    item_id: int,
+    current_user: UserModel = Depends(get_current_user),
+    lineage_service: LineageService = Depends(),
+):
+    """Returns the primary ancestor spine and derived items for a gallery item or source asset."""
+    return await lineage_service.get_item_lineage(
+        item_type=item_type,
+        item_id=item_id,
+        current_user=current_user,
+    )
+
+
+@router.get("/item/{item_id}/audio-analysis")
+async def get_gallery_item_audio_analysis(
+    item_id: int,
+    current_user: UserModel = Depends(get_current_user),
+    service: GalleryService = Depends(),
+):
+    """Returns ``audioAnalysis`` for a single media item without signing URLs."""
+    audio_analysis = await service.get_media_audio_analysis(
+        item_id=item_id, current_user=current_user
+    )
+    return {"audioAnalysis": audio_analysis}
 
 
 @router.post("/item/{item_id}/favorite", response_model=FavoriteResponseDto)
@@ -204,5 +262,34 @@ async def bulk_move_items(
     """Bulk move media items, source assets, and folders to another workspace."""
     return await service.bulk_move(
         bulk_move_dto=bulk_move_dto,
+        current_user=current_user,
+    )
+
+
+@router.post(
+    "/promote-targets",
+    response_model=list[PromoteTargetWorkspaceDto],
+)
+async def list_promote_targets(
+    request_dto: PromoteTargetsRequestDto,
+    current_user: UserModel = Depends(get_current_user),
+    promotion_service: PromotionService = Depends(),
+):
+    """Lists shared workspaces the user can promote selected items into."""
+    return await promotion_service.get_promote_targets(
+        request_dto=request_dto,
+        current_user=current_user,
+    )
+
+
+@router.post("/promote", response_model=PromoteResponseDto)
+async def promote_items(
+    promote_dto: PromoteItemsDto,
+    current_user: UserModel = Depends(get_current_user),
+    promotion_service: PromotionService = Depends(),
+):
+    """Promotes curated personal creations and folders into a shared workspace."""
+    return await promotion_service.promote_items(
+        dto=promote_dto,
         current_user=current_user,
     )

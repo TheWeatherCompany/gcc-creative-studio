@@ -40,6 +40,7 @@ from src.users.user_model import User
 from src.source_assets.schema.source_asset_model import SourceAsset
 from src.media_templates.schema.media_template_model import MediaTemplate
 from src.common.schema.unified_gallery_view import UnifiedGalleryView
+from src.lineage.schema.item_lineage_model import ItemLineage
 from src.favorites.schema.favorite_model import MediaItemFavorite
 
 # this is the Alembic Config object, which provides
@@ -56,6 +57,8 @@ config.set_main_option("sqlalchemy.url", get_conn_string())
 
 # add your model's MetaData object here
 # for 'autogenerate' support
+import main
+
 target_metadata = Base.metadata
 
 

@@ -93,7 +93,9 @@ def _run_veo(gcs, thumbnail=_fake_thumbnail):
 
     with (
         patch("src.database.WorkerDatabase") as mock_worker_db_class,
-        patch("src.videos.veo_service.GenAIModelSetup.init") as mock_genai_init,
+        patch(
+            "src.videos.veo_service.GenAIModelSetup.get_regional_client"
+        ) as mock_genai_init,
         patch(
             "src.videos.veo_service.generate_thumbnail", side_effect=thumbnail
         ),

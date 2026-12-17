@@ -36,6 +36,14 @@ const IMAGE_STATE: ImageState = {
   enhancePrompt: true,
   temperature: 0.4,
   mode: 'Text to Image',
+  referenceVideo: null,
+  externalUrl: null,
+  imageSearch: false,
+  urlContext: false,
+  background: 'AUTO',
+  outputFormat: 'AUTO',
+  thinkingLevel: null,
+  ultraHighReferenceDetail: false,
 };
 
 const VIDEO_STATE: VideoState = {
@@ -56,8 +64,7 @@ const VIDEO_STATE: VideoState = {
   mode: 'Text to Video',
   referenceImages: [{previewUrl: 'x', sourceAssetId: 1}],
   referenceImagesType: 'STYLE',
-  referenceVideo: {id: 3, type: 'source_asset', previewUrl: 'v'},
-  referenceAudio: {id: 4, type: 'source_asset', name: 'a'},
+  referenceVideos: [{id: 3, type: 'source_asset', previewUrl: 'v'}],
 };
 
 describe('composer payloads', () => {
@@ -79,6 +86,12 @@ describe('composer payloads', () => {
       googleSearch: true,
       temperature: 0.4,
       resolution: '2K',
+      background: 'AUTO',
+      outputFormat: 'AUTO',
+      imageSearch: false,
+      urlContext: false,
+      thinkingLevel: null,
+      ultraHighReferenceDetail: false,
       sourceMediaItems: undefined,
       sourceAssetIds: undefined,
       workspaceId: 5,

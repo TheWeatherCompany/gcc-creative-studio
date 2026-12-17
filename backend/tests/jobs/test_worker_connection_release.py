@@ -59,6 +59,13 @@ USER = UserModel(
 )
 SOURCE = SimpleNamespace(
     id=7,
+    workspace_id=1,
+    deleted_at=None,
+    asset_type=None,
+    external_url=None,
+    titles=[],
+    descriptions=[],
+    original_filename=None,
     gcs_uri="gs://bucket/source.png",
     gcs_uris=["gs://bucket/source.mp4"],
     original_gcs_uris=None,
@@ -165,7 +172,8 @@ def test_image_job_releases_its_connection_during_generation(probe):
         patch("src.images.imagen_service.GeminiService"),
         patch("src.images.imagen_service.GcsService"),
         patch("src.images.imagen_service.IamSignerCredentials"),
-        patch("src.images.imagen_service.GenAIModelSetup.init"),
+        patch("src.images.imagen_service.GenAIModelSetup.get_global_client"),
+        patch("src.images.imagen_service.GenAIModelSetup.get_regional_client"),
         patch(
             "src.images.imagen_service.generate_image_thumbnail_from_gcs",
             return_value="gs://bucket/thumb.png",
@@ -211,7 +219,9 @@ def test_vto_job_releases_its_connection_during_generation(probe):
             "src.images.imagen_service.generate_image_thumbnail_from_gcs",
             return_value="gs://bucket/thumb.png",
         ),
-        patch("src.images.imagen_service.GenAIModelSetup.init") as init,
+        patch(
+            "src.images.imagen_service.GenAIModelSetup.get_regional_client"
+        ) as init,
     ):
         gcs_class.return_value.download_bytes_from_gcs.return_value = b"img"
         init.return_value.models.recontext_image.side_effect = probe.record(
@@ -274,7 +284,6 @@ def _run_video(probe, dto, client_patch, configure):
         patch("src.videos.veo_service.GeminiService"),
         patch("src.videos.veo_service.GcsService") as gcs_class,
         patch("src.videos.veo_service.generate_thumbnail", return_value=None),
-        patch("src.videos.veo_service.GenAIModelSetup.init"),
         patch(client_patch) as client_factory,
     ):
         gcs_class.return_value.upload_file_to_gcs.return_value = "gs://b/v.mp4"
@@ -303,7 +312,10 @@ def test_veo_job_releases_its_connection_while_veo_runs(probe):
         client.models.generate_videos.side_effect = probe.record(operation)
 
     _run_video(
-        probe, dto, "src.videos.veo_service.GenAIModelSetup.init", configure
+        probe,
+        dto,
+        "src.videos.veo_service.GenAIModelSetup.get_regional_client",
+        configure,
     )
 
     probe.assert_released_and_completed()
@@ -366,4 +378,77 @@ def test_concatenation_job_releases_its_connection_while_it_downloads(probe):
         )
 
     assert len(probe.held_during_call) == 2
+    probe.assert_released_and_completed()
+
+
+def test_uploaded_nb3_upscale_job_releases_its_connection_during_the_upscale(
+    probe, monkeypatch
+):
+    """The upload's own writes open a transaction; it is ended before the
+    upstream NB3 upscale call, which runs for minutes."""
+    monkeypatch.setattr(
+        "src.images.imagen_service.config_service.NANO_BANANA_3_MODEL_ID",
+        "gemini-nano-banana-3",
+    )
+
+    class _Uploader:
+        def __init__(self, **_):
+            pass
+
+        async def upload_asset(self, **_):
+            # Like the real upload, this reads and writes through the session.
+            await probe.sessions[0].execute(text("SELECT 1"))
+            assert probe.sessions[0].in_transaction()
+            return SimpleNamespace(
+                id=7,
+                gcs_uri="gs://bucket/source.png",
+                original_gcs_uri="gs://bucket/source.png",
+                titles=[],
+                descriptions=[],
+            )
+
+    async def nb3_upscale(*args, **kwargs):
+        return probe.record(("png", "image/png", "gs://bucket/up.png"))(
+            *args, **kwargs
+        )
+
+    with (
+        patch(
+            "src.images.imagen_service.WorkerDatabase",
+            probe.worker_database(),
+        ),
+        patch("src.images.imagen_service.MediaRepository", probe.repository()),
+        patch(
+            "src.images.imagen_service.SourceAssetRepository",
+            probe.repository(),
+        ),
+        patch("src.images.imagen_service.GcsService"),
+        patch("src.images.imagen_service.IamSignerCredentials"),
+        patch("src.images.imagen_service.GeminiService"),
+        patch("src.images.imagen_service.ImagenService"),
+        patch(
+            "src.source_assets.source_asset_service.SourceAssetService",
+            _Uploader,
+        ),
+        patch(
+            "src.images.imagen_service.upscale_bytes_via_nb3",
+            side_effect=nb3_upscale,
+        ),
+        patch(
+            "src.images.imagen_service.generate_image_thumbnail_from_gcs",
+            return_value="gs://bucket/thumb.png",
+        ),
+    ):
+        _process_upload_upscale_in_background(
+            media_item_id=1,
+            workspace_id=1,
+            user=USER,
+            gcs_uri="gs://bucket/source.png",
+            file_bytes=b"png",
+            filename="in.png",
+            upscale_factor="x2",
+            aspect_ratio=None,
+            source_asset_id=None,
+        )
+
     probe.assert_released_and_completed()

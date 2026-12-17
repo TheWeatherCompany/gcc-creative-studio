@@ -1,4 +1,4 @@
-import {trigger, state, style, transition, animate} from '@angular/animations';
+import {trigger, style, transition, animate} from '@angular/animations';
 /**
  * Copyright 2025 Google LLC
  *
@@ -22,32 +22,42 @@ import {
   EventEmitter,
   Input,
   NgZone,
+  OnChanges,
   OnDestroy,
   OnInit,
   Output,
-  ViewChild,
   Inject,
   PLATFORM_ID,
   HostListener,
+  SimpleChanges,
+  ViewChild,
 } from '@angular/core';
 import {isPlatformBrowser} from '@angular/common';
-import {MatCheckboxChange} from '@angular/material/checkbox';
 import {MatDialog} from '@angular/material/dialog';
 import {MatSnackBar} from '@angular/material/snack-bar';
 import {MatIconRegistry} from '@angular/material/icon';
-import {DomSanitizer, SafeResourceUrl} from '@angular/platform-browser';
+import {DomSanitizer} from '@angular/platform-browser';
 import {ActivatedRoute, Router} from '@angular/router';
-import {Subscription, fromEvent, forkJoin, of} from 'rxjs';
-import {debounceTime, map, switchMap} from 'rxjs/operators';
-import {MediaItemSelection} from '../../common/components/image-selector/image-selector.component';
+import {Subscription, forkJoin} from 'rxjs';
+import type {MediaItemSelection} from '../../common/components/image-selector/image-selector.component';
+import {AssetTypeEnum} from '../../admin/source-assets-management/source-asset.model';
+import {SourceAssetResponseDto} from '../../common/services/source-asset.service';
+import {PromoteLauncherService} from '../../common/services/promote-launcher.service';
 import {
   CopyToFolderDialogComponent,
   CopyToFolderDialogResult,
 } from '../../common/components/copy-to-folder-dialog/copy-to-folder-dialog.component';
 import {DropdownOption} from '../../common/components/studio-dropdown/studio-dropdown.component';
-import {MODEL_CONFIGS} from '../../common/config/model-config';
+import {
+  MODEL_CONFIGS,
+  isNanoBanana3Model,
+  normalizeImageModelId,
+} from '../../common/config/model-config';
 import {JobStatus, MediaItem} from '../../common/models/media-item.model';
-import {GalleryItem} from '../../common/models/gallery-item.model';
+import {
+  BulkCopyItem,
+  GalleryItem,
+} from '../../common/models/gallery-item.model';
 import {
   GalleryFiltersState,
   GallerySearchDto,
@@ -55,25 +65,27 @@ import {
 import {UserService} from '../../common/services/user.service';
 import {BULK_MOVE_FAILURE_TEXT, GalleryService} from '../gallery.service';
 import {WorkspaceStateService} from '../../services/workspace/workspace-state.service';
+import {WorkspaceService} from '../../services/workspace/workspace.service';
+import {Workspace, WorkspaceScope} from '../../common/models/workspace.model';
 import {TagsService, TagModel} from '../../common/services/tags.service';
 import {AssignTagsDialogComponent} from '../../common/components/assign-tags-dialog/assign-tags-dialog.component';
 import {UserRolesEnum} from '../../common/models/user.model';
 import {TagsManagementDialogComponent} from '../../common/components/tags-management-dialog/tags-management-dialog.component';
 import {ConfirmationDialogComponent} from '../../common/components/confirmation-dialog/confirmation-dialog.component';
+import {MediaUploadService} from '../../common/services/media-upload/media-upload.service';
+import {ACCEPTED_MEDIA_UPLOAD_FORMATS} from '../../common/services/media-upload/media-upload.constants';
+import {GoogleDriveService} from '../../common/services/google-drive/google-drive.service';
 import {
   BulkMoveFailureReason,
   BulkMoveResponse,
   ConflictStrategy,
   Folder,
   FolderBreadcrumb,
-  FolderConflict,
   GalleryDragPayload,
+  GalleryFolderLocation,
 } from '../../common/models/folder.model';
-import {
-  FolderService,
-  folderErrorMessage,
-  getFolderCollisions,
-} from '../../common/services/folder.service';
+import {FEATURE_FLAGS, FeatureFlags} from '../../common/config/feature-flags';
+import {FolderService} from '../../common/services/folder.service';
 import {CreateFolderDialogComponent} from '../../common/components/create-folder-dialog/create-folder-dialog.component';
 import {
   MoveToFolderDialogComponent,
@@ -83,8 +95,6 @@ import {
   FolderConflictChoice,
   FolderConflictDialogComponent,
 } from '../../common/components/folder-conflict-dialog/folder-conflict-dialog.component';
-
-type ItemRef = {id: number; type: string};
 
 @Component({
   selector: 'app-media-gallery',
@@ -109,7 +119,9 @@ type ItemRef = {id: number; type: string};
   ],
   standalone: false,
 })
-export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
+export class MediaGalleryComponent
+  implements OnInit, OnChanges, OnDestroy, AfterViewInit
+{
   @Output() mediaItemSelected = new EventEmitter<MediaItemSelection>();
   @Input() filterByType:
     | 'image/png'
@@ -127,9 +139,29 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
   @Input() maxSelection: number | null = null;
   @Input() filterByUserEmail: string | null = null;
   @Input() showFiltersInSelector = false;
+  @Input() includeExternal = false;
+  /** Restrict picks to the first image of each media item (see GalleryCard). */
+  @Input() firstIndexOnly = false;
+  /** Folder opened first in selector/selection mode (null = root). */
+  @Input() initialFolderId: number | null = null;
+  /** Optional explicit workspace to browse without mutating WorkspaceStateService. */
+  @Input() workspaceIdOverride: number | null = null;
+  /** Optional externally managed selection keys (used by ImageSelectorComponent). */
+  @Input() selectedKeys: ReadonlySet<string> | null = null;
+  /** Emits the current folder location once its breadcrumbs are resolved. */
+  @Output() currentFolderChange = new EventEmitter<GalleryFolderLocation>();
+  /** Emits when the user clears all selections (e.g. Escape key). */
+  @Output() selectionCleared = new EventEmitter<void>();
   private isInitialized = false;
+  private searchOverrideSub: Subscription | undefined;
+  private overrideCurrentPage = 0;
+  private overrideLastFilters: GallerySearchDto | null = null;
+  private readonly overridePageSize = 40;
 
   @Input() set itemType(value: string) {
+    if (this.assetTypeFilter === value) {
+      return;
+    }
     this.assetTypeFilter = value;
     if (this.isInitialized) {
       this.searchTerm();
@@ -140,6 +172,7 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
   images: GalleryItem[] = [];
   filteredImages: GalleryItem[] = [];
   groups: {title: string; items: GalleryItem[]}[] = [];
+  readonly acceptedMediaUploadFormats = ACCEPTED_MEDIA_UPLOAD_FORMATS;
 
   folders: Folder[] = [];
   currentFolderId: number | null = null;
@@ -169,6 +202,7 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
   private allImagesLoadedSubscription: Subscription | undefined;
   private loadingSubscription: Subscription | undefined;
   private resizeSubscription: Subscription | undefined;
+  private uploadBatchSubscription: Subscription | undefined;
   private foldersSub?: Subscription;
   private _hostVisibilityObserver!: IntersectionObserver;
   private _scrollObserver!: IntersectionObserver;
@@ -194,22 +228,32 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
   favoritesOnly = false;
   userId: number | undefined;
 
-  // Whole-string match for a bare, full email address. Used to decide whether a
-  // search term should be scoped to a user's email rather than a text search.
-  private static readonly EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-  @ViewChild('scrollSentinel') scrollSentinel?: ElementRef<HTMLElement>;
-
   get displayedTagOptions(): DropdownOption[] {
-    const options = [
+    const options: DropdownOption[] = [
       {value: '', label: 'All Tags', deletable: false},
       ...this.availableTags.map(t => ({
         value: t.name,
         label: t.name,
         color: t.color,
+        deletable: this.canManageTag(t),
       })),
     ];
     return options.slice(0, 1 + this.tagsCurrentPage * this.tagsPageSize);
+  }
+
+  canManageTag(tag: TagModel): boolean {
+    const wsId = this.workspaceStateService.getActiveWorkspaceId();
+    const workspace = this.findWorkspace(wsId);
+    if (
+      workspace &&
+      this.workspaceStateService.canManageWorkspace(
+        workspace,
+        this.permissionUser(),
+      )
+    ) {
+      return true;
+    }
+    return this.userId !== undefined && tag.userId === this.userId;
   }
 
   loadMoreTags(): void {
@@ -263,36 +307,15 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
     this.searchTerm(); // Trigger search
   }
 
-  private autoSlideIntervals: {[id: string]: any} = {};
-
   get folderMaxDepth(): number {
     return this.folderService.maxDepth;
   }
 
-  /**
-   * "Favorites only", "Only my media" and the image selector's "my uploads"
-   * email filter match items in every folder at the gallery root, the way
-   * Drive's Starred view does, rather than only the root-level ones. Inside
-   * a folder they stay scoped to that folder.
-   */
-  get isCrossFolderFilterActive(): boolean {
-    return (
-      this.currentFolderId === null &&
-      (this.favoritesOnly || this.onlyMyMedia || !!this.filterByUserEmail)
-    );
-  }
-
-  /**
-   * Folders cannot be favorited or owned, so the grid is hidden while a
-   * cross-folder filter is on. It is deliberately not tied to isLoading:
-   * every infinite-scroll page sets it, and hiding the grid then would make
-   * it flicker and move the scroll sentinel.
-   */
-  get showFolderGrid(): boolean {
-    return this.folders.length > 0 && !this.isCrossFolderFilterActive;
-  }
-
   isBrowser: boolean;
+  /** Workspaces visible to the user; used to resolve scope/owner for folder permissions. */
+  private workspaces: Workspace[] = [];
+  private waitingForInitialWorkspace = false;
+  private isGalleryServiceLoading = false;
 
   constructor(
     private galleryService: GalleryService,
@@ -302,49 +325,240 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
     private elementRef: ElementRef,
     private ngZone: NgZone,
     private workspaceStateService: WorkspaceStateService,
+    private workspaceService: WorkspaceService,
     private snackBar: MatSnackBar,
     public dialog: MatDialog,
     private tagsService: TagsService,
+    public uploadService: MediaUploadService,
+    private googleDriveService: GoogleDriveService,
     private folderService: FolderService,
     private route: ActivatedRoute,
     private router: Router,
+    private promoteLauncher: PromoteLauncherService,
+    @Inject(FEATURE_FLAGS) public features: FeatureFlags,
     @Inject(PLATFORM_ID) platformId: Object,
   ) {
     this.isBrowser = isPlatformBrowser(platformId);
-    this.matIconRegistry
-      .addSvgIcon(
-        'mobile-white-gemini-spark-icon',
-        this.setPath(`${this.path}/mobile-white-gemini-spark-icon.svg`),
-      )
-      .addSvgIcon(
-        'gemini-spark-icon',
-        this.setPath(`${this.path}/gemini-spark-icon.svg`),
-      );
     const user = this.userService.getUserDetails();
     this.userId = user?.id as number;
   }
 
-  private path = '../../assets/images';
+  @ViewChild('fileInput') fileInputRef?: ElementRef<HTMLInputElement>;
 
-  private setPath(url: string): SafeResourceUrl {
-    return this.sanitizer.bypassSecurityTrustResourceUrl(url);
+  private get effectiveWorkspaceId(): number | null {
+    return (
+      this.workspaceIdOverride ??
+      this.workspaceStateService.getActiveWorkspaceId()
+    );
+  }
+
+  private resetSelectionFromExternal(): void {
+    this.selectedItems = this.selectedKeys
+      ? new Set(this.selectedKeys)
+      : new Set();
+    this.lastSelectedIndex = null;
+  }
+
+  get personalWorkspaceId(): number | null {
+    return this.workspaceStateService.personalWorkspaceId();
+  }
+
+  get isPersonalEffectiveWorkspace(): boolean {
+    const workspaceId = this.effectiveWorkspaceId;
+    if (!workspaceId) {
+      return false;
+    }
+    const workspace = this.findWorkspace(workspaceId);
+    if (workspace) {
+      return workspace.scope === WorkspaceScope.PERSONAL;
+    }
+    return (
+      this.personalWorkspaceId !== null &&
+      workspaceId === this.personalWorkspaceId
+    );
+  }
+
+  get hasActiveSearchFilter(): boolean {
+    return !!(
+      this.queryFilter.trim() ||
+      this.startDateFilter ||
+      this.endDateFilter ||
+      this.mediaTypeFilter ||
+      this.generationModelFilter ||
+      this.assetTypeFilter ||
+      this.tagsFilter.length > 0 ||
+      this.onlyMyMedia ||
+      this.favoritesOnly ||
+      this.currentFolderId !== null
+    );
+  }
+
+  triggerUploadPicker(): void {
+    this.fileInputRef?.nativeElement?.click();
+  }
+
+  onCardPromoted(): void {
+    this.searchTerm();
+  }
+
+  openBulkPromoteDialog(): void {
+    const sourceWorkspaceId = this.effectiveWorkspaceId;
+    if (
+      this.isSelectorMode ||
+      !sourceWorkspaceId ||
+      this.selectedItems.size === 0
+    ) {
+      return;
+    }
+    const items: BulkCopyItem[] = [];
+    for (const key of Array.from(this.selectedItems)) {
+      const [type, rawId] = key.split(':');
+      const id = Number(rawId);
+      if (
+        !Number.isNaN(id) &&
+        (type === 'media_item' || type === 'source_asset')
+      ) {
+        items.push({id, type});
+      }
+    }
+    if (items.length === 0) {
+      return;
+    }
+    this.promoteLauncher
+      .openPromoteDialog({
+        sourceWorkspaceId,
+        items,
+        itemLabel: `${items.length} selected item${items.length === 1 ? '' : 's'}`,
+      })
+      .subscribe(() => {
+        this.deselectAll();
+        if (!this.isSelectorMode) {
+          this.isSelectionMode = false;
+        }
+        this.searchTerm();
+      });
+  }
+
+  openPromoteFolderDialog(folder: Folder): void {
+    const sourceWorkspaceId = folder.workspaceId || this.effectiveWorkspaceId;
+    if (!sourceWorkspaceId) {
+      return;
+    }
+    this.promoteLauncher
+      .openPromoteDialog({
+        sourceWorkspaceId,
+        items: [{id: folder.id, type: 'folder'}],
+        itemLabel: `Folder "${folder.name}"`,
+        successPrefix: 'Promoted folder',
+      })
+      .subscribe(() => this.reload());
+  }
+
+  promoteFromPersonalWorkspace(): void {
+    const sourceWorkspaceId = this.personalWorkspaceId;
+    const targetWorkspaceId = this.effectiveWorkspaceId;
+    if (!sourceWorkspaceId || !targetWorkspaceId) {
+      return;
+    }
+    void import(
+      '../../common/components/image-selector/image-selector.component'
+    ).then(({ImageSelectorComponent}) => {
+      const selectorRef = this.dialog.open(ImageSelectorComponent, {
+        width: '90vw',
+        height: '85vh',
+        data: {
+          mimeType: null,
+          assetType: AssetTypeEnum.GENERIC_IMAGE,
+          multiSelect: true,
+          showFooter: true,
+          defaultSourceMode: 'personal',
+          lockToPersonalWorkspace: true,
+          titleOverride: 'Select Items from My Workspace to Promote',
+        },
+      });
+      selectorRef
+        .afterClosed()
+        .subscribe(
+          (
+            picked:
+              | Array<MediaItemSelection | SourceAssetResponseDto>
+              | MediaItemSelection
+              | SourceAssetResponseDto
+              | undefined,
+          ) => {
+            if (!picked) {
+              return;
+            }
+            const pickedList = Array.isArray(picked) ? picked : [picked];
+            const items: BulkCopyItem[] = [];
+            for (const entry of pickedList) {
+              if ('gcsUri' in entry) {
+                items.push({id: entry.id, type: 'source_asset'});
+              } else if (entry.mediaItem?.id) {
+                const galleryItem = entry.mediaItem as unknown as GalleryItem;
+                items.push({
+                  id: entry.mediaItem.id,
+                  type: galleryItem.itemType || 'media_item',
+                });
+              }
+            }
+            if (items.length === 0) {
+              return;
+            }
+            this.promoteLauncher
+              .openPromoteDialog({
+                sourceWorkspaceId,
+                items,
+                defaultTargetWorkspaceId: targetWorkspaceId,
+                itemLabel: `${items.length} item${items.length === 1 ? '' : 's'} from My Workspace`,
+              })
+              .subscribe(() => this.reload());
+          },
+        );
+    });
+  }
+
+  ngOnChanges(changes: SimpleChanges): void {
+    if (changes['selectedKeys']) {
+      this.selectedItems = this.selectedKeys
+        ? new Set(this.selectedKeys)
+        : new Set();
+    }
+    if (changes['workspaceIdOverride'] && this.isInitialized) {
+      this.searchOverrideSub?.unsubscribe();
+      this.currentFolderId = null;
+      this.breadcrumbs = [];
+      this.currentFolderChange.emit({folderId: null, breadcrumbs: []});
+      this.reload();
+    }
   }
 
   ngOnInit(): void {
     this.isInitialized = true;
+    this.resetSelectionFromExternal();
+    this.waitingForInitialWorkspace =
+      this.isBrowser &&
+      this.workspaceIdOverride === null &&
+      !this.workspaceStateService.getActiveWorkspaceId();
     const userDetails = this.userService.getUserDetails();
+    this.workspaceStateService.syncUser(userDetails);
     this.isAdmin = userDetails?.roles?.includes(UserRolesEnum.ADMIN) || false;
+    this.loadWorkspaces();
 
     this.mediaTypeFilter = this.filterByType || '';
 
     if (!this.isSelectionMode && !this.isSelectorMode) {
+      this.includeExternal = true;
       const savedState = this.galleryService.filtersState;
       if (savedState) {
         this.queryFilter = savedState.query;
         this.startDateFilter = savedState.startDate;
         this.endDateFilter = savedState.endDate;
         this.mediaTypeFilter = savedState.mimeType;
-        this.generationModelFilter = savedState.model;
+        this.generationModelFilter =
+          savedState.model && isNanoBanana3Model(savedState.model)
+            ? normalizeImageModelId(savedState.model)
+            : savedState.model;
         this.assetTypeFilter = savedState.itemType;
         this.tagsFilter = savedState.tags;
         this.onlyMyMedia = savedState.onlyMyMedia;
@@ -352,10 +566,13 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
       }
     }
 
-    this.searchTerm(); // Initial search with stored filters
     this.loadingSubscription = this.galleryService.isLoading$.subscribe(
       loading => {
-        this.isLoading = loading;
+        if (this.workspaceIdOverride !== null) {
+          return;
+        }
+        this.isGalleryServiceLoading = loading;
+        this.isLoading = loading || this.waitingForInitialWorkspace;
         if (!loading && this.isBrowser) {
           // Re-check loading finishes
           setTimeout(() => {
@@ -366,10 +583,13 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
     );
 
     this.imagesSubscription = this.galleryService.images$.subscribe(images => {
+      if (this.workspaceIdOverride !== null) {
+        return;
+      }
       if (images) {
         // Find only the new images that have been added
         const newImages = images.slice(this.images.length);
-        newImages.forEach(image => {
+        newImages.forEach(() => {
           // Intervals now handled by child component
         });
         this.images = images as GalleryItem[]; // Cast to GalleryItem[]
@@ -379,7 +599,15 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
 
     this.allImagesLoadedSubscription =
       this.galleryService.allImagesLoaded.subscribe(loaded => {
+        if (this.workspaceIdOverride !== null) {
+          return;
+        }
         this.allImagesLoaded = loaded;
+      });
+
+    this.uploadBatchSubscription =
+      this.uploadService.uploadBatchComplete$.subscribe(() => {
+        this.searchTerm();
       });
 
     // Guard against SSR - do not load folders and breadcrumbs on server
@@ -389,9 +617,17 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
 
     this.showFeaturesHint();
 
-    let lastWorkspaceId = this.workspaceStateService.getActiveWorkspaceId();
+    let lastWorkspaceId = this.effectiveWorkspaceId;
 
     if (this.isSelectionMode || this.isSelectorMode) {
+      const initialFolderId = this.initialFolderId;
+      if (
+        initialFolderId !== null &&
+        Number.isInteger(initialFolderId) &&
+        initialFolderId > 0
+      ) {
+        this.currentFolderId = initialFolderId;
+      }
       this.reload();
     } else {
       this.routeSub = this.route.paramMap.subscribe(params => {
@@ -423,9 +659,10 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
 
     this.workspaceSub = this.workspaceStateService.activeWorkspaceId$.subscribe(
       workspaceId => {
-        if (!workspaceId) {
+        if (this.workspaceIdOverride !== null || !workspaceId) {
           return;
         }
+        this.waitingForInitialWorkspace = false;
 
         if (lastWorkspaceId !== workspaceId) {
           if (lastWorkspaceId !== null && this.currentFolderId !== null) {
@@ -455,11 +692,13 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
     this.loadTags();
     this.loadFolders();
     this.loadBreadcrumbs();
-    this.searchTerm();
+    if (this.effectiveWorkspaceId) {
+      this.searchTerm();
+    }
   }
 
   private loadTags(search?: string): void {
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
+    const workspaceId = this.effectiveWorkspaceId;
     if (workspaceId) {
       const filterUserId = this.onlyMyTags ? this.userId : undefined;
       this.tagsService
@@ -486,13 +725,13 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
     this.loadTags();
   }
 
-  toggleOnlyMyMedia(checked: boolean): void {
-    this.onlyMyMedia = checked;
+  toggleFavoritesOnly(checked: boolean): void {
+    this.favoritesOnly = checked;
     this.searchTerm();
   }
 
-  toggleFavoritesOnly(checked: boolean): void {
-    this.favoritesOnly = checked;
+  toggleOnlyMyMedia(checked: boolean): void {
+    this.onlyMyMedia = checked;
     this.searchTerm();
   }
 
@@ -502,6 +741,10 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
   }
 
   onTagDelete(option: DropdownOption): void {
+    const tag = this.availableTags.find(t => t.name === option.value);
+    if (!this.canEditActiveWorkspace || (tag && !this.canManageTag(tag))) {
+      return;
+    }
     const dialogRef = this.dialog.open(ConfirmationDialogComponent, {
       data: {
         title: 'Delete Tag',
@@ -511,14 +754,19 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
 
     dialogRef.afterClosed().subscribe(result => {
       if (result) {
-        const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
-        const tag = this.availableTags.find(t => t.name === option.value);
+        const workspaceId = this.effectiveWorkspaceId;
         if (workspaceId && tag) {
-          this.tagsService.deleteTag(workspaceId, tag.id).subscribe(() => {
-            this.snackBar.open(`Tag "${option.label}" deleted.`, 'Close', {
-              duration: 3000,
-            });
-            this.loadTags(); // Reload
+          this.tagsService.deleteTag(workspaceId, tag.id).subscribe({
+            next: () => {
+              this.snackBar.open(`Tag "${option.label}" deleted.`, 'Close', {
+                duration: 3000,
+              });
+              this.loadTags(); // Reload
+            },
+            error: err => {
+              const detail = err?.error?.detail || 'Failed to delete tag.';
+              this.snackBar.open(detail, 'Close', {duration: 4000});
+            },
           });
         }
       }
@@ -538,37 +786,6 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
 
   ngAfterViewInit(): void {
     if (!this.isBrowser) return;
-    this.setupInfiniteScroll();
-  }
-
-  /**
-   * Wires an IntersectionObserver to a sentinel element at the end of the grid.
-   * When the sentinel scrolls into view we trigger loadMore(). loadMore() itself
-   * guards against firing while a load is in flight or once all pages are loaded
-   * (currentPage >= totalPages), so no extra debounce is needed here.
-   */
-  private setupInfiniteScroll(): void {
-    if (
-      !this.scrollSentinel ||
-      typeof IntersectionObserver === 'undefined' ||
-      this._scrollObserver
-    ) {
-      return;
-    }
-
-    this._scrollObserver = new IntersectionObserver(
-      entries => {
-        const entry = entries[0];
-        if (entry?.isIntersecting && !this.isLoading && !this.allImagesLoaded) {
-          // IntersectionObserver callbacks can fire outside Angular's zone;
-          // run inside so change detection picks up the loaded items.
-          this.ngZone.run(() => this.loadMore());
-        }
-      },
-      {root: null, rootMargin: '200px', threshold: 0},
-    );
-
-    this._scrollObserver.observe(this.scrollSentinel.nativeElement);
   }
 
   ngOnDestroy(): void {
@@ -587,9 +804,41 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
     this.loadingSubscription?.unsubscribe();
     this.allImagesLoadedSubscription?.unsubscribe();
     this.resizeSubscription?.unsubscribe();
+    this.uploadBatchSubscription?.unsubscribe();
+    this.searchOverrideSub?.unsubscribe();
     this.foldersSub?.unsubscribe();
     this._hostVisibilityObserver?.disconnect();
     this._scrollObserver?.disconnect();
+  }
+
+  onFilesSelected(event: Event): void {
+    const input = event.target as HTMLInputElement;
+    if (input.files && input.files.length > 0) {
+      const workspaceId = this.effectiveWorkspaceId;
+      if (workspaceId !== null) {
+        this.uploadService.uploadFiles(
+          workspaceId,
+          Array.from(input.files),
+          this.currentFolderId,
+        );
+      }
+      input.value = '';
+    }
+  }
+
+  openGoogleDrivePicker(): void {
+    const workspaceId = this.effectiveWorkspaceId;
+    if (workspaceId === null) return;
+
+    this.googleDriveService.openPicker().subscribe(files => {
+      if (files && files.length > 0) {
+        this.uploadService.uploadFiles(
+          workspaceId,
+          files,
+          this.currentFolderId,
+        );
+      }
+    });
   }
 
   public trackByImage(index: number, image: GalleryItem): number | string {
@@ -602,12 +851,16 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
 
   public loadMore(): void {
     if (!this.isLoading && !this.allImagesLoaded) {
-      this.galleryService.loadGallery();
+      if (this.workspaceIdOverride !== null) {
+        this.fetchOverrideGalleryPage(true);
+      } else {
+        this.galleryService.loadGallery();
+      }
     }
   }
 
   @HostListener('window:keydown.escape', ['$event'])
-  onEscapePressed(event: Event): void {
+  onEscapePressed(_event: Event): void {
     this.deselectAll();
   }
 
@@ -620,6 +873,7 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
       event.preventDefault();
       event.stopPropagation();
     }
+    if (this.firstIndexOnly) selectedIndex = 0;
 
     const currentIndex = this.images.findIndex(
       img => img.id === item.id && img.itemType === item.itemType,
@@ -678,6 +932,7 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
   deselectAll(): void {
     this.selectedItems.clear();
     this.lastSelectedIndex = null;
+    this.selectionCleared.emit();
   }
 
   toggleSelectAll(): void {
@@ -706,13 +961,10 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
     });
 
     if (
-      confirm(
-        `Are you sure you want to delete ${itemsToDelete.length} ${itemsToDelete.length === 1 ? 'item' : 'items'}?`,
-      )
+      confirm(`Are you sure you want to delete ${itemsToDelete.length} items?`)
     ) {
       this.isDeleting = true;
-      const workspaceId =
-        this.workspaceStateService.getActiveWorkspaceId() || 0;
+      const workspaceId = this.effectiveWorkspaceId || 0;
       this.galleryService.bulkDelete(itemsToDelete, workspaceId).subscribe({
         next: () => {
           // Remove deleted items from local state
@@ -732,18 +984,16 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
   }
 
   copySelected(): void {
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
+    const workspaceId = this.effectiveWorkspaceId;
     if (!workspaceId || this.selectedItems.size === 0) return;
 
-    // Captured once, so a retry after the conflict dialog copies what was
-    // selected when the user asked, not whatever is selected by then.
-    const itemsToCopy = this.selectedItemRefs();
-    const mediaItemIds = itemsToCopy
-      .filter(item => item.type === 'media_item')
-      .map(item => item.id);
-    const sourceAssetIds = itemsToCopy
-      .filter(item => item.type === 'source_asset')
-      .map(item => item.id);
+    const selected = Array.from(this.selectedItems);
+    const mediaItemIds = selected
+      .filter(id => id.startsWith('media_item:'))
+      .map(id => parseInt(id.split(':')[1]));
+    const sourceAssetIds = selected
+      .filter(id => id.startsWith('source_asset:'))
+      .map(id => parseInt(id.split(':')[1]));
 
     const dialogRef = this.dialog.open(CopyToFolderDialogComponent, {
       width: '480px',
@@ -775,36 +1025,30 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
           );
         } else if (result.destinationWorkspaceId !== undefined) {
           const destName = result.destinationName || 'target workspace';
-          this.performCopy(
-            itemsToCopy,
-            result.destinationWorkspaceId,
-            null,
-            destName,
-          );
+          this.performCopy(result.destinationWorkspaceId, null, destName);
         }
       });
   }
 
   private performCopy(
-    itemsToCopy: ItemRef[],
     targetWorkspaceId: number,
     conflictStrategy?: ConflictStrategy | null,
     destinationName = 'target workspace',
   ): void {
+    const itemsToCopy = Array.from(this.selectedItems).map(id => {
+      const [type, itemId] = id.split(':');
+      return {id: parseInt(itemId), type};
+    });
+
     this.isCopying = true;
     this.galleryService
       .bulkCopy(itemsToCopy, targetWorkspaceId, conflictStrategy)
       .subscribe({
         next: result => {
           this.snackBar.open(
-            this.copyOutcomeMessage(
-              result.copied_count,
-              itemsToCopy.length,
-              false,
-              destinationName,
-            ),
+            `${result.copied_count} item${result.copied_count === 1 ? '' : 's'} copied to "${destinationName}"`,
             'Close',
-            {duration: 4000},
+            {duration: 3000},
           );
           this.selectedItems.clear();
           this.isCopying = false;
@@ -812,19 +1056,33 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
         error: err => {
           console.error('Error copying items:', err);
           this.isCopying = false;
-          if (
-            this.openConflictDialog(err, destinationName, false, choice =>
-              this.performCopy(
-                itemsToCopy,
-                targetWorkspaceId,
-                choice,
+          const detail = err.error?.detail;
+          if (err.status === 409 && detail?.code === 'FOLDER_COLLISION') {
+            const conflicts: Array<{folder_name?: string; name?: string}> =
+              detail.conflicts || [];
+            const folderNames = conflicts.map(
+              c => c.folder_name || c.name || 'Folder',
+            );
+
+            const dialogRef = this.dialog.open(FolderConflictDialogComponent, {
+              data: {
+                folderNames,
                 destinationName,
-              ),
-            )
-          ) {
+                isMove: false,
+              },
+            });
+
+            dialogRef
+              .afterClosed()
+              .subscribe((choice: FolderConflictChoice | null | undefined) => {
+                if (choice === 'keep_both' || choice === 'merge') {
+                  this.performCopy(targetWorkspaceId, choice, destinationName);
+                }
+              });
             return;
           }
-          this.reportFolderError(err, 'Failed to copy items');
+
+          this.snackBar.open('Failed to copy items', 'Close', {duration: 3000});
         },
       });
   }
@@ -837,7 +1095,7 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
     destinationName: string,
     conflictStrategy?: ConflictStrategy | null,
   ): void {
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
+    const workspaceId = this.effectiveWorkspaceId;
     if (!workspaceId) return;
 
     const totalCount =
@@ -858,14 +1116,9 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
       .subscribe({
         next: res => {
           this.snackBar.open(
-            this.copyOutcomeMessage(
-              res.media_items_copied + res.source_assets_copied,
-              mediaItemIds.length + sourceAssetIds.length,
-              folderIds.length > 0,
-              destinationName,
-            ),
+            `${res.total_copied} item${res.total_copied === 1 ? '' : 's'} copied to "${destinationName}"`,
             'Close',
-            {duration: 4000},
+            {duration: 3000},
           );
           this.isCopying = false;
           this.selectedItems.clear();
@@ -875,44 +1128,47 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
         error: err => {
           console.error('Error copying items:', err);
           this.isCopying = false;
-          if (
-            this.openConflictDialog(err, destinationName, false, choice =>
-              this.executeCopy(
-                mediaItemIds,
-                sourceAssetIds,
-                folderIds,
-                destinationFolderId,
+
+          const detail = err.error?.detail;
+          if (err.status === 409 && detail?.code === 'FOLDER_COLLISION') {
+            const conflicts: Array<{folder_name?: string; name?: string}> =
+              detail.conflicts || [];
+            const folderNames = conflicts.map(
+              c => c.folder_name || c.name || 'Folder',
+            );
+
+            const dialogRef = this.dialog.open(FolderConflictDialogComponent, {
+              data: {
+                folderNames,
                 destinationName,
-                choice,
-              ),
-            )
-          ) {
+                isMove: false,
+              },
+            });
+
+            dialogRef
+              .afterClosed()
+              .subscribe((choice: FolderConflictChoice | null | undefined) => {
+                if (choice === 'keep_both' || choice === 'merge') {
+                  this.executeCopy(
+                    mediaItemIds,
+                    sourceAssetIds,
+                    folderIds,
+                    destinationFolderId,
+                    destinationName,
+                    choice,
+                  );
+                }
+              });
             return;
           }
-          this.reportFolderError(err, 'Failed to copy items');
+
+          const message =
+            typeof detail === 'string' ? detail : 'Failed to copy items';
+          this.snackBar.open(message, 'Close', {
+            duration: 3000,
+          });
         },
       });
-  }
-
-  /**
-   * Copy counts are database rows: a copied folder counts everything inside
-   * it, so no number is shown when folders were part of the copy. The backend
-   * skips items that no longer exist without an error, so a short count for
-   * plain items is reported rather than read as success.
-   */
-  private copyOutcomeMessage(
-    copied: number,
-    requested: number,
-    includesFolders: boolean,
-    destinationName: string,
-  ): string {
-    if (includesFolders) {
-      return `Copied to "${destinationName}"`;
-    }
-    if (copied < requested) {
-      return `${copied} of ${requested} ${requested === 1 ? 'item' : 'items'} copied to "${destinationName}"; some items no longer exist`;
-    }
-    return `${copied} item${copied === 1 ? '' : 's'} copied to "${destinationName}"`;
   }
 
   downloadSelected(): void {
@@ -923,7 +1179,7 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
       return {id: parseInt(itemId), type};
     });
 
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId() || 0;
+    const workspaceId = this.effectiveWorkspaceId || 0;
     this.galleryService.bulkDownload(itemsToDownload, workspaceId).subscribe({
       next: blob => {
         const url = window.URL.createObjectURL(blob);
@@ -966,6 +1222,7 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
         assetId: 0,
         assetType: '',
         existingTags: this.getCombinedTags(),
+        workspaceId: this.effectiveWorkspaceId,
       },
     });
 
@@ -977,7 +1234,7 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
   }
 
   private performBulkTag(selectedTags: string[]): void {
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
+    const workspaceId = this.effectiveWorkspaceId;
     if (!workspaceId) return;
 
     const selected = Array.from(this.selectedItems);
@@ -1164,18 +1421,17 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
   public searchTerm(): void {
     // Reset local component state for a new search to show the main loader
     this.images = [];
-    this.selectedItems.clear();
+    this.filterImages();
+    this.resetSelectionFromExternal();
     this.tagsCurrentPage = 1; // Reset tags pagination on search
 
-    const filters: GallerySearchDto = {limit: 40};
+    const filters: GallerySearchDto = {
+      limit: 40,
+      includeExternal: this.includeExternal,
+    };
     if (this.queryFilter.trim()) {
       const term = this.queryFilter.trim();
-      // Only treat the query as an email lookup when it is a bare, full email
-      // address (whole-string match). Previously any query merely *containing*
-      // an "@" was routed to the email filter, which silently hijacked normal
-      // prompt searches like "cat @ the beach". A whole-string email match is
-      // the least-surprising signal that the user actually wants email scoping.
-      if (MediaGalleryComponent.EMAIL_REGEX.test(term)) {
+      if (term.includes('@')) {
         filters['userEmail'] = term;
       } else {
         filters['query'] = term;
@@ -1192,6 +1448,9 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
       if (user?.email) {
         filters['userEmail'] = user.email;
       }
+    }
+    if (this.favoritesOnly) {
+      filters['favoritesOnly'] = true;
     }
     if (this.endDateFilter) {
       filters['endDate'] = this.endDateFilter.toISOString();
@@ -1218,19 +1477,21 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
     if (this.tagsFilter.length > 0) {
       filters['tags'] = this.tagsFilter;
     }
-    if (this.favoritesOnly) {
-      filters['favoritesOnly'] = true;
-    }
 
-    // Folder scoping. A free-text search spans every folder, as upstream's
-    // does. Without one, a folder shows its own items and the root shows
-    // root-level items, unless a cross-folder filter is on.
+    // Folder filtering: when browsing without freeform query, filter by folder or root
     if (!this.queryFilter.trim()) {
       if (this.currentFolderId !== null) {
         filters['folderId'] = this.currentFolderId;
-      } else if (!this.isCrossFolderFilterActive) {
+      } else {
         filters['isRoot'] = true;
       }
+    }
+
+    if (this.workspaceIdOverride !== null) {
+      this.overrideCurrentPage = 0;
+      this.overrideLastFilters = filters;
+      this.fetchOverrideGalleryPage(false);
+      return;
     }
 
     if (!this.isSelectionMode && !this.isSelectorMode) {
@@ -1250,13 +1511,46 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
     this.galleryService.setFilters(filters);
   }
 
+  private fetchOverrideGalleryPage(append: boolean): void {
+    const workspaceId = this.workspaceIdOverride;
+    if (workspaceId === null || !this.overrideLastFilters) {
+      return;
+    }
+    this.isLoading = true;
+    this.searchOverrideSub?.unsubscribe();
+    const request: GallerySearchDto = {
+      ...this.overrideLastFilters,
+      offset: this.overrideCurrentPage * this.overridePageSize,
+      limit: this.overrideLastFilters.limit ?? this.overridePageSize,
+    };
+    this.searchOverrideSub = this.galleryService
+      .searchGalleryPage(request, workspaceId)
+      .subscribe({
+        next: response => {
+          const pageItems = response.data || [];
+          this.images = append ? [...this.images, ...pageItems] : pageItems;
+          this.overrideCurrentPage++;
+          this.allImagesLoaded =
+            response.totalPages <= this.overrideCurrentPage ||
+            pageItems.length === 0;
+          this.filterImages();
+          this.isLoading = false;
+        },
+        error: err => {
+          console.error('Error loading workspace gallery page:', err);
+          this.allImagesLoaded = true;
+          this.isLoading = false;
+        },
+      });
+  }
+
   public onTagChange(tags: string[]): void {
     this.tagsFilter = tags;
     this.searchTerm();
   }
 
   loadFolders(): void {
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
+    const workspaceId = this.effectiveWorkspaceId;
     if (!workspaceId) {
       this.folders = [];
       return;
@@ -1278,62 +1572,65 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
   }
 
   loadBreadcrumbs(): void {
-    if (this.currentFolderId === null) {
+    const requestedFolderId = this.currentFolderId;
+    if (requestedFolderId === null) {
       this.breadcrumbs = [];
+      this.currentFolderChange.emit({folderId: null, breadcrumbs: []});
       return;
     }
 
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
+    const workspaceId = this.effectiveWorkspaceId;
     this.folderService
-      .getBreadcrumbs(this.currentFolderId, workspaceId ?? undefined)
+      .getBreadcrumbs(requestedFolderId, workspaceId ?? undefined)
       .subscribe({
         next: crumbs => {
+          // Ignore responses for a folder the user already navigated away from.
+          if (this.currentFolderId !== requestedFolderId) {
+            return;
+          }
           this.breadcrumbs = crumbs;
+          this.currentFolderChange.emit({
+            folderId: requestedFolderId,
+            breadcrumbs: crumbs,
+          });
         },
         error: err => {
           console.error('Error loading breadcrumbs:', err);
+          if (this.currentFolderId !== requestedFolderId) {
+            return;
+          }
           if (!this.isSelectionMode && !this.isSelectorMode) {
             this.handleFolderLoadError(err);
+            return;
           }
+          // In selector mode an unreachable folder falls back to the root.
+          this.currentFolderId = null;
+          this.reload();
         },
       });
   }
 
-  private static stringDetail(err: unknown): string | undefined {
-    const detail = (err as {error?: {detail?: unknown}})?.error?.detail;
-    return typeof detail === 'string' && detail.trim() ? detail : undefined;
-  }
-
-  private static statusOf(err: unknown): number | undefined {
-    return (err as {status?: number})?.status;
-  }
-
-  private handleFolderLoadError(err: unknown): void {
+  private handleFolderLoadError(err: any): void {
     if (this.isSelectionMode || this.isSelectorMode) {
       return;
     }
 
-    const status = MediaGalleryComponent.statusOf(err);
-    if (status === 404 && this.currentFolderId !== null) {
+    if (err?.status === 404 && this.currentFolderId !== null) {
       const requestedFolderId = this.currentFolderId;
       this.folderService.getFolderById(requestedFolderId).subscribe({
         next: folder => {
           if (this.currentFolderId !== requestedFolderId) {
             return;
           }
-          const currentWorkspaceId =
-            this.workspaceStateService.getActiveWorkspaceId();
+          const currentWorkspaceId = this.effectiveWorkspaceId;
           if (folder.workspaceId && folder.workspaceId !== currentWorkspaceId) {
             this.isProgrammaticWorkspaceSwitch = true;
-            if (typeof window !== 'undefined' && window.localStorage) {
-              localStorage.setItem(
-                'activeWorkspaceId',
-                folder.workspaceId.toString(),
-              );
-            }
             this.snackBar.open("Switched to folder's workspace.", 'Close', {
               duration: 3000,
             });
+            this.workspaceStateService.syncUser(
+              this.userService.getUserDetails(),
+            );
             this.workspaceStateService.setActiveWorkspaceId(folder.workspaceId);
             return;
           }
@@ -1343,24 +1640,31 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
           void this.router.navigate(['/gallery']);
         },
         error: folderErr => {
-          const fallback =
-            MediaGalleryComponent.statusOf(folderErr) === 403
-              ? 'You do not have permission to access this folder.'
-              : 'Folder not found.';
-          const message =
-            MediaGalleryComponent.stringDetail(folderErr) || fallback;
-          this.snackBar.open(message, 'Close', {duration: 3000});
+          if (folderErr?.status === 403) {
+            const message =
+              folderErr?.error?.detail ||
+              'You do not have permission to access this folder.';
+            this.snackBar.open(message, 'Close', {duration: 3000});
+          } else {
+            const message = folderErr?.error?.detail || 'Folder not found.';
+            this.snackBar.open(message, 'Close', {duration: 3000});
+          }
           void this.router.navigate(['/gallery']);
         },
       });
       return;
     }
 
-    const fallback =
-      status === 403
-        ? 'You do not have permission to access this folder.'
-        : 'Folder not found in this workspace.';
-    const message = MediaGalleryComponent.stringDetail(err) || fallback;
+    if (err?.status === 403) {
+      const message =
+        err?.error?.detail ||
+        'You do not have permission to access this folder.';
+      this.snackBar.open(message, 'Close', {duration: 3000});
+      void this.router.navigate(['/gallery']);
+      return;
+    }
+
+    const message = err?.error?.detail || 'Folder not found in this workspace.';
     this.snackBar.open(message, 'Close', {duration: 3000});
     void this.router.navigate(['/gallery']);
   }
@@ -1391,66 +1695,8 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
     }
   }
 
-  /**
-   * Re-reads folders, breadcrumbs and items. loadBreadcrumbs leaves the
-   * folder, through handleFolderLoadError, if the one on screen is gone.
-   */
-  private refreshView(): void {
-    this.loadFolders();
-    this.loadBreadcrumbs();
-    this.searchTerm();
-  }
-
-  /**
-   * Shows why a folder request failed. Folder structure changes are
-   * serialized per workspace, so a request that waited behind another can
-   * find its folder moved or trashed (404) or its move now invalid (400);
-   * the view is then stale, so it is refreshed. Any other 409 (a nested too
-   * deeply walk, a name clash) leaves the folder list suspect.
-   */
-  private reportFolderError(err: unknown, fallback: string): void {
-    this.snackBar.open(folderErrorMessage(err, fallback), 'Close', {
-      duration: 5000,
-    });
-    const status = MediaGalleryComponent.statusOf(err);
-    if (status === 404 || status === 400) {
-      this.refreshView();
-    } else if (status === 409) {
-      this.loadFolders();
-    }
-  }
-
-  /**
-   * Opens the conflict dialog when, and only when, `err` is the
-   * FOLDER_COLLISION 409, and calls `retry` with the user's choice. Returns
-   * false for every other error so the caller can report it.
-   */
-  private openConflictDialog(
-    err: unknown,
-    destinationName: string,
-    isMove: boolean,
-    retry: (choice: ConflictStrategy) => void,
-  ): boolean {
-    const conflicts: FolderConflict[] | null = getFolderCollisions(err);
-    if (!conflicts) {
-      return false;
-    }
-    const folderNames = conflicts.map(c => c.folder_name || 'Folder');
-    const dialogRef = this.dialog.open(FolderConflictDialogComponent, {
-      data: {folderNames, destinationName, isMove},
-    });
-    dialogRef
-      .afterClosed()
-      .subscribe((choice: FolderConflictChoice | null | undefined) => {
-        if (choice === 'keep_both' || choice === 'merge') {
-          retry(choice);
-        }
-      });
-    return true;
-  }
-
   openCreateFolderDialog(): void {
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
+    const workspaceId = this.effectiveWorkspaceId;
     if (!workspaceId) return;
 
     if (this.breadcrumbs.length >= this.folderService.maxDepth) {
@@ -1488,7 +1734,10 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
             },
             error: err => {
               console.error('Error creating folder:', err);
-              this.reportFolderError(err, 'Failed to create folder');
+              const message = err.error?.detail || 'Failed to create folder';
+              this.snackBar.open(message, 'Close', {
+                duration: 4000,
+              });
             },
           });
       }
@@ -1496,7 +1745,7 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
   }
 
   openEditFolderDialog(folder: Folder): void {
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
+    const workspaceId = this.effectiveWorkspaceId;
     if (!workspaceId) return;
 
     const dialogRef = this.dialog.open(CreateFolderDialogComponent, {
@@ -1510,7 +1759,6 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
 
     dialogRef.afterClosed().subscribe(result => {
       if (result) {
-        // No parentId key: the backend reads a parentId in a PATCH as a move.
         this.folderService
           .updateFolder(folder.id, {
             name: result.name,
@@ -1528,7 +1776,10 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
             },
             error: err => {
               console.error('Error updating folder:', err);
-              this.reportFolderError(err, 'Failed to rename folder');
+              const message = err.error?.detail || 'Failed to rename folder';
+              this.snackBar.open(message, 'Close', {
+                duration: 4000,
+              });
             },
           });
       }
@@ -1536,28 +1787,17 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
   }
 
   openDeleteFolderDialog(folder: Folder): void {
-    // The backend trashes everything in the folder's subtree along with it,
-    // and only an admin can restore trashed items, so the prompt says both.
     const dialogRef = this.dialog.open(ConfirmationDialogComponent, {
       data: {
         title: 'Delete Folder',
-        message: `Delete folder "${folder.name}"? Its subfolders and all the media in them will be moved to trash too. Only an admin can restore trashed items.`,
+        message: `Are you sure you want to delete folder "${folder.name}" and all its subfolders?`,
       },
     });
 
     dialogRef.afterClosed().subscribe(confirmed => {
       if (confirmed) {
         this.folderService.deleteFolder(folder.id).subscribe({
-          next: res => {
-            if (!res.success) {
-              this.snackBar.open(
-                `Folder "${folder.name}" was already deleted`,
-                'Close',
-                {duration: 3000},
-              );
-              this.loadFolders();
-              return;
-            }
+          next: () => {
             this.snackBar.open(`Folder "${folder.name}" deleted`, 'Close', {
               duration: 3000,
             });
@@ -1566,15 +1806,114 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
           },
           error: err => {
             console.error('Error deleting folder:', err);
-            this.reportFolderError(err, 'Failed to delete folder');
+            const detail = err?.error?.detail;
+            const message =
+              typeof detail === 'string' ? detail : 'Failed to delete folder';
+            this.snackBar.open(message, 'Close', {
+              duration: 4000,
+            });
           },
         });
       }
     });
   }
 
+  private loadWorkspaces(): void {
+    this.workspaceService.getWorkspaces().subscribe({
+      next: workspaces => {
+        this.workspaces = workspaces;
+        if (workspaces.length === 0) {
+          this.waitingForInitialWorkspace = false;
+          this.isLoading = this.isGalleryServiceLoading;
+        }
+      },
+      error: err => {
+        // Non-fatal: without workspace metadata we fall back to the
+        // stricter creator-only rule and let the backend decide.
+        console.error('Error loading workspaces for folder permissions:', err);
+        this.waitingForInitialWorkspace = false;
+        this.isLoading = this.isGalleryServiceLoading;
+      },
+    });
+  }
+
+  private findWorkspace(workspaceId: number | null): Workspace | undefined {
+    if (!workspaceId) {
+      return undefined;
+    }
+    return (
+      this.workspaceStateService.workspaces().find(w => w.id === workspaceId) ??
+      this.workspaces.find(w => w.id === workspaceId)
+    );
+  }
+
+  private permissionUser(): {id?: number | string; roles?: UserRolesEnum[]} {
+    const details = this.userService.getUserDetails();
+    return {
+      id: this.userId ?? details?.id,
+      roles: this.isAdmin
+        ? [UserRolesEnum.ADMIN]
+        : (details?.roles ?? []).filter(r => r !== UserRolesEnum.ADMIN),
+    };
+  }
+
+  get newFolderTooltip(): string {
+    if (this.breadcrumbs.length >= this.folderMaxDepth) {
+      return `Maximum folder depth of ${this.folderMaxDepth} reached`;
+    }
+    return 'Create a new folder';
+  }
+
+  get canEditActiveWorkspace(): boolean {
+    const workspaceId = this.effectiveWorkspaceId;
+    if (!workspaceId) {
+      return false;
+    }
+    const workspace = this.findWorkspace(workspaceId);
+    if (!workspace) {
+      return false;
+    }
+    return this.workspaceStateService.canEditWorkspace(
+      workspace,
+      this.permissionUser(),
+    );
+  }
+
+  /**
+   * Client-side mirror of the backend folder policy
+   * (`FolderService.ensure_can_manage_folder`): workspace managers (admins and
+   * private-workspace OWNER/ADMIN members) manage every folder; other editors
+   * manage only the folders they created; viewers cannot manage folders.
+   */
+  canManageFolder(folder: Folder): boolean {
+    const workspace = this.findWorkspace(folder.workspaceId);
+    if (this.isAdmin) {
+      if (workspace?.scope === WorkspaceScope.PERSONAL) {
+        return Number(workspace.ownerId) === Number(this.userId);
+      }
+      return true;
+    }
+    if (this.userId === undefined || this.userId === null) {
+      return false;
+    }
+    const user = this.permissionUser();
+    if (
+      workspace &&
+      this.workspaceStateService.canManageWorkspace(workspace, user)
+    ) {
+      return true;
+    }
+    if (
+      workspace &&
+      !this.workspaceStateService.canEditWorkspace(workspace, user)
+    ) {
+      return false;
+    }
+    return folder.userId === this.userId;
+  }
+
   openCopyFolderDialog(folder: Folder): void {
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
+    const workspaceId = this.effectiveWorkspaceId;
     if (!workspaceId) return;
 
     const dialogRef = this.dialog.open(CopyToFolderDialogComponent, {
@@ -1640,25 +1979,47 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
         error: err => {
           console.error('Error copying folder to workspace:', err);
           this.isCopying = false;
-          if (
-            this.openConflictDialog(err, destinationName, false, choice =>
-              this.executeCopyFolderToWorkspace(
-                folder,
-                targetWorkspaceId,
-                choice,
+          const detail = err.error?.detail;
+          if (err.status === 409 && detail?.code === 'FOLDER_COLLISION') {
+            const conflicts: Array<{folder_name?: string; name?: string}> =
+              detail.conflicts || [];
+            const folderNames =
+              conflicts.length > 0
+                ? conflicts.map(c => c.folder_name || c.name || folder.name)
+                : [folder.name];
+
+            const dialogRef = this.dialog.open(FolderConflictDialogComponent, {
+              data: {
+                folderNames,
                 destinationName,
-              ),
-            )
-          ) {
+                isMove: false,
+              },
+            });
+
+            dialogRef
+              .afterClosed()
+              .subscribe((choice: FolderConflictChoice | null | undefined) => {
+                if (choice === 'keep_both' || choice === 'merge') {
+                  this.executeCopyFolderToWorkspace(
+                    folder,
+                    targetWorkspaceId,
+                    choice,
+                    destinationName,
+                  );
+                }
+              });
             return;
           }
-          this.reportFolderError(err, 'Failed to copy folder');
+
+          this.snackBar.open('Failed to copy folder', 'Close', {
+            duration: 3000,
+          });
         },
       });
   }
 
   openMoveFolderDialog(folder: Folder): void {
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
+    const workspaceId = this.effectiveWorkspaceId;
     if (!workspaceId) return;
 
     const dialogRef = this.dialog.open(MoveToFolderDialogComponent, {
@@ -1703,16 +2064,16 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
   }
 
   openBatchMoveDialog(): void {
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
+    const workspaceId = this.effectiveWorkspaceId;
     if (!workspaceId || this.selectedItems.size === 0) return;
 
-    const selected = this.selectedItemRefs();
+    const selected = Array.from(this.selectedItems);
     const mediaItemIds = selected
-      .filter(item => item.type === 'media_item')
-      .map(item => item.id);
+      .filter(id => id.startsWith('media_item:'))
+      .map(id => parseInt(id.split(':')[1]));
     const sourceAssetIds = selected
-      .filter(item => item.type === 'source_asset')
-      .map(item => item.id);
+      .filter(id => id.startsWith('source_asset:'))
+      .map(id => parseInt(id.split(':')[1]));
 
     const dialogRef = this.dialog.open(MoveToFolderDialogComponent, {
       data: {
@@ -1754,7 +2115,7 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
   }
 
   onBreadcrumbDragOver(event: DragEvent, folderId: number | null): void {
-    if (this.isSelectorMode || this.currentFolderId === folderId) {
+    if (!this.canEditActiveWorkspace || this.currentFolderId === folderId) {
       return;
     }
     if (event.dataTransfer?.types.includes('application/json')) {
@@ -1780,7 +2141,10 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
   onBreadcrumbDrop(event: DragEvent, targetFolderId: number | null): void {
     event.preventDefault();
     this.dragOverBreadcrumbId = null;
-    if (this.isSelectorMode || this.currentFolderId === targetFolderId) {
+    if (
+      !this.canEditActiveWorkspace ||
+      this.currentFolderId === targetFolderId
+    ) {
       return;
     }
     const data = event.dataTransfer?.getData('application/json');
@@ -1809,7 +2173,10 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
     targetFolder: Folder,
     payload: GalleryDragPayload,
   ): void {
-    if (this.isSelectorMode || this.currentFolderId === targetFolder.id) {
+    if (
+      !this.canEditActiveWorkspace ||
+      this.currentFolderId === targetFolder.id
+    ) {
       return;
     }
     this.executeMove(
@@ -1821,60 +2188,6 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
     );
   }
 
-  private selectedItemRefs(): ItemRef[] {
-    return Array.from(this.selectedItems).map(key => {
-      const [type, itemId] = key.split(':');
-      return {id: parseInt(itemId), type};
-    });
-  }
-
-  /**
-   * Takes the moving items off the view before the request returns, and
-   * hands back the state to restore if it fails.
-   */
-  private removeOptimistically(
-    mediaItemIds: number[],
-    sourceAssetIds: number[],
-    folderIds: number[],
-  ): {images: GalleryItem[]; folders: Folder[]; selectedItems: Set<string>} {
-    const movedKeys = new Set([
-      ...mediaItemIds.map(id => `media_item:${id}`),
-      ...sourceAssetIds.map(id => `source_asset:${id}`),
-    ]);
-    const movedFolderSet = new Set(folderIds);
-
-    const snapshot = {
-      images: [...this.images],
-      folders: [...this.folders],
-      selectedItems: new Set(this.selectedItems),
-    };
-
-    this.images = this.images.filter(
-      img => !movedKeys.has(`${img.itemType}:${img.id}`),
-    );
-    this.folders = this.folders.filter(f => !movedFolderSet.has(f.id));
-    this.updateGroups();
-
-    for (const key of movedKeys) {
-      this.selectedItems.delete(key);
-    }
-    if (this.selectedItems.size === 0) {
-      this.lastSelectedIndex = null;
-    }
-    return snapshot;
-  }
-
-  private restoreSnapshot(snapshot: {
-    images: GalleryItem[];
-    folders: Folder[];
-    selectedItems: Set<string>;
-  }): void {
-    this.images = snapshot.images;
-    this.folders = snapshot.folders;
-    this.selectedItems = snapshot.selectedItems;
-    this.updateGroups();
-  }
-
   private executeMove(
     mediaItemIds: number[],
     sourceAssetIds: number[],
@@ -1883,18 +2196,43 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
     destinationName: string,
     conflictStrategy?: ConflictStrategy | null,
   ): void {
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
+    const workspaceId = this.effectiveWorkspaceId;
     if (!workspaceId) return;
 
     const totalCount =
       mediaItemIds.length + sourceAssetIds.length + folderIds.length;
     if (totalCount === 0) return;
 
-    const snapshot = this.removeOptimistically(
-      mediaItemIds,
-      sourceAssetIds,
-      folderIds,
+    // Optimistic UI update: remove moved items from current view
+    const movedMediaSet = new Set(mediaItemIds.map(id => `media_item:${id}`));
+    const movedAssetSet = new Set(
+      sourceAssetIds.map(id => `source_asset:${id}`),
     );
+    const movedFolderSet = new Set(folderIds);
+
+    const prevImages = [...this.images];
+    const prevFolders = [...this.folders];
+    const prevSelectedItems = new Set(this.selectedItems);
+
+    this.images = this.images.filter(
+      img =>
+        !movedMediaSet.has(`${img.itemType}:${img.id}`) &&
+        !movedAssetSet.has(`${img.itemType}:${img.id}`),
+    );
+    this.folders = this.folders.filter(f => !movedFolderSet.has(f.id));
+    this.updateGroups();
+
+    // Clear selection for moved items
+    for (const key of movedMediaSet) {
+      this.selectedItems.delete(key);
+    }
+    for (const key of movedAssetSet) {
+      this.selectedItems.delete(key);
+    }
+    if (this.selectedItems.size === 0) {
+      this.lastSelectedIndex = null;
+    }
+
     this.isMoving = true;
 
     this.folderService
@@ -1908,45 +2246,61 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
       })
       .subscribe({
         next: res => {
-          this.isMoving = false;
-          if (res.total_moved < totalCount) {
-            // The backend skips, without an error, anything another change
-            // already moved out of this workspace or deleted.
-            this.snackBar.open(
-              `${res.total_moved} of ${totalCount} items moved to "${destinationName}"; the rest were moved or deleted elsewhere`,
-              'Close',
-              {duration: 6000},
-            );
-            this.loadFolders();
-            this.searchTerm();
-            return;
-          }
           this.snackBar.open(
             `${res.total_moved} item${res.total_moved === 1 ? '' : 's'} moved to "${destinationName}"`,
             'Close',
             {duration: 3000},
           );
+          this.isMoving = false;
           this.loadFolders();
         },
         error: err => {
-          console.error('Error moving items:', err);
-          this.restoreSnapshot(snapshot);
+          console.error('Error moving items via drag and drop:', err);
+          // Rollback optimistic update
+          this.images = prevImages;
+          this.folders = prevFolders;
+          this.selectedItems = prevSelectedItems;
+          this.updateGroups();
           this.isMoving = false;
-          if (
-            this.openConflictDialog(err, destinationName, true, choice =>
-              this.executeMove(
-                mediaItemIds,
-                sourceAssetIds,
-                folderIds,
-                destinationFolderId,
+
+          const detail = err.error?.detail;
+          if (err.status === 409 && detail?.code === 'FOLDER_COLLISION') {
+            const conflicts: Array<{folder_name?: string; name?: string}> =
+              detail.conflicts || [];
+            const folderNames = conflicts.map(
+              c => c.folder_name || c.name || 'Folder',
+            );
+
+            const dialogRef = this.dialog.open(FolderConflictDialogComponent, {
+              data: {
+                folderNames,
                 destinationName,
-                choice,
-              ),
-            )
-          ) {
+                isMove: true,
+              },
+            });
+
+            dialogRef
+              .afterClosed()
+              .subscribe((choice: FolderConflictChoice | null | undefined) => {
+                if (choice === 'keep_both' || choice === 'merge') {
+                  this.executeMove(
+                    mediaItemIds,
+                    sourceAssetIds,
+                    folderIds,
+                    destinationFolderId,
+                    destinationName,
+                    choice,
+                  );
+                }
+              });
             return;
           }
-          this.reportFolderError(err, 'Failed to move items');
+
+          const message =
+            typeof detail === 'string' ? detail : 'Failed to move items';
+          this.snackBar.open(message, 'Close', {
+            duration: 3000,
+          });
         },
       });
   }
@@ -1963,11 +2317,35 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
       mediaItemIds.length + sourceAssetIds.length + folderIds.length;
     if (totalCount === 0) return;
 
-    const snapshot = this.removeOptimistically(
-      mediaItemIds,
-      sourceAssetIds,
-      folderIds,
+    // Optimistic UI update: remove moved items from current view
+    const movedMediaSet = new Set(mediaItemIds.map(id => `media_item:${id}`));
+    const movedAssetSet = new Set(
+      sourceAssetIds.map(id => `source_asset:${id}`),
     );
+    const movedFolderSet = new Set(folderIds);
+
+    const prevImages = [...this.images];
+    const prevFolders = [...this.folders];
+    const prevSelectedItems = new Set(this.selectedItems);
+
+    this.images = this.images.filter(
+      img =>
+        !movedMediaSet.has(`${img.itemType}:${img.id}`) &&
+        !movedAssetSet.has(`${img.itemType}:${img.id}`),
+    );
+    this.folders = this.folders.filter(f => !movedFolderSet.has(f.id));
+    this.updateGroups();
+
+    // Clear selection for moved items
+    for (const key of movedMediaSet) {
+      this.selectedItems.delete(key);
+    }
+    for (const key of movedAssetSet) {
+      this.selectedItems.delete(key);
+    }
+    if (this.selectedItems.size === 0) {
+      this.lastSelectedIndex = null;
+    }
 
     const itemsToMove = [
       ...mediaItemIds.map(id => ({id, type: 'media_item'})),
@@ -1982,10 +2360,10 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
       .subscribe({
         next: res => {
           this.isMoving = false;
-          if (res.failed.length > 0) {
+          if (res.failed?.length) {
             this.reportPartialWorkspaceMove(
               res,
-              snapshot,
+              {images: prevImages, folders: prevFolders},
               itemsToMove.length,
               destinationName,
             );
@@ -1993,7 +2371,7 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
           }
           // moved_count counts rows (a folder counts what it carried), so
           // the toast counts the requested items that moved instead.
-          const moved = res.moved.length;
+          const moved = res.moved?.length ?? res.moved_count;
           this.snackBar.open(
             `${moved} item${moved === 1 ? '' : 's'} moved to "${destinationName}"`,
             'Close',
@@ -2004,23 +2382,51 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
         },
         error: err => {
           console.error('Error moving items to workspace:', err);
-          this.restoreSnapshot(snapshot);
+          // Rollback optimistic update
+          this.images = prevImages;
+          this.folders = prevFolders;
+          this.selectedItems = prevSelectedItems;
+          this.updateGroups();
           this.isMoving = false;
-          if (
-            this.openConflictDialog(err, destinationName, true, choice =>
-              this.executeMoveToWorkspace(
-                mediaItemIds,
-                sourceAssetIds,
-                folderIds,
-                destinationWorkspaceId,
+
+          const detail = err.error?.detail;
+          if (err.status === 409 && detail?.code === 'FOLDER_COLLISION') {
+            const conflicts: Array<{folder_name?: string; name?: string}> =
+              detail.conflicts || [];
+            const folderNames = conflicts.map(
+              c => c.folder_name || c.name || 'Folder',
+            );
+
+            const dialogRef = this.dialog.open(FolderConflictDialogComponent, {
+              data: {
+                folderNames,
                 destinationName,
-                choice,
-              ),
-            )
-          ) {
+                isMove: true,
+              },
+            });
+
+            dialogRef
+              .afterClosed()
+              .subscribe((choice: FolderConflictChoice | null | undefined) => {
+                if (choice === 'keep_both' || choice === 'merge') {
+                  this.executeMoveToWorkspace(
+                    mediaItemIds,
+                    sourceAssetIds,
+                    folderIds,
+                    destinationWorkspaceId,
+                    destinationName,
+                    choice,
+                  );
+                }
+              });
             return;
           }
-          this.reportFolderError(err, 'Failed to move items');
+
+          const message =
+            typeof detail === 'string' ? detail : 'Failed to move items';
+          this.snackBar.open(message, 'Close', {
+            duration: 3000,
+          });
         },
       });
   }
@@ -2037,12 +2443,16 @@ export class MediaGalleryComponent implements OnInit, OnDestroy, AfterViewInit {
     requested: number,
     destinationName: string,
   ): void {
-    const gone = new Set([
-      ...res.moved.map(item => `${item.type}:${item.id}`),
-      ...res.failed
-        .filter(item => item.reason === 'NOT_FOUND')
-        .map(item => `${item.type}:${item.id}`),
-    ]);
+    const leftSource = [
+      ...res.moved,
+      ...res.failed.filter(item => item.reason === 'NOT_FOUND'),
+    ];
+    const gone = new Set(leftSource.map(item => `${item.type}:${item.id}`));
+    // The service keeps its own list and paging offset; without this the next
+    // page skips as many items as left, and the moved ones come back with it.
+    this.galleryService.removeLoadedItems(
+      leftSource.filter(item => item.type !== 'folder'),
+    );
     this.images = snapshot.images.filter(
       img => !gone.has(`${img.itemType}:${img.id}`),
     );

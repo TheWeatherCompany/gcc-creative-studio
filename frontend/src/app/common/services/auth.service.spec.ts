@@ -20,6 +20,7 @@ import {TestBed, fakeAsync, tick} from '@angular/core/testing';
 import {Router} from '@angular/router';
 import {environment} from '../../../environments/environment';
 import {UserRolesEnum} from '../models/user.model';
+import {AuthRenewalError} from './auth-token.utils';
 import {AuthService} from './auth.service';
 import {OKTA_AUTH} from './okta-auth.provider';
 import {UserService} from './user.service';
@@ -104,8 +105,9 @@ describe('AuthService', () => {
   beforeEach(() => {
     okta = new FakeOktaAuth();
     userDetails = null;
-    router = jasmine.createSpyObj('Router', ['navigateByUrl']);
+    router = jasmine.createSpyObj('Router', ['navigateByUrl', 'navigate']);
     router.navigateByUrl.and.returnValue(Promise.resolve(true));
+    router.navigate.and.returnValue(Promise.resolve(true));
 
     TestBed.configureTestingModule({
       imports: [HttpClientTestingModule],
@@ -483,6 +485,126 @@ describe('AuthService', () => {
       service.isLoggedIn();
 
       expect(router.navigateByUrl).not.toHaveBeenCalled();
+    });
+  });
+
+  // Upstream's interceptor, guards and agent chat call these, through the
+  // interfaces in auth-token.utils.ts.
+  describe('upstream session interfaces', () => {
+    describe('getValidIdentityPlatformToken$', () => {
+      it('emits the API token for a live session', fakeAsync(() => {
+        let token: string | undefined;
+        service.getValidIdentityPlatformToken$().subscribe(t => (token = t));
+        tick();
+
+        expect(token).toBe('id-token-abc');
+      }));
+
+      it('completes empty and sends the browser to /login with no session', fakeAsync(() => {
+        okta.idToken = undefined;
+        const emitted = jasmine.createSpy('emitted');
+        const completed = jasmine.createSpy('completed');
+
+        service
+          .getValidIdentityPlatformToken$()
+          .subscribe({next: emitted, complete: completed});
+        tick();
+
+        expect(emitted).not.toHaveBeenCalled();
+        expect(completed).toHaveBeenCalled();
+        expect(router.navigate.calls.mostRecent().args[0]).toEqual(['/login']);
+      }));
+
+      it('does not navigate away while Okta is landing a sign-in', fakeAsync(() => {
+        // The code exchange is still writing the tokens. Navigating to
+        // /login now would abandon it, and the user would never sign in.
+        okta.idToken = undefined;
+        okta.loginRedirect = true;
+
+        service.getValidIdentityPlatformToken$().subscribe();
+        tick();
+
+        expect(router.navigate).not.toHaveBeenCalled();
+      }));
+
+      it('errors with AuthRenewalError when the session cannot be renewed', fakeAsync(() => {
+        spyOn(console, 'error');
+        okta.expired = true;
+        okta.refreshToken = {refreshToken: 'refresh'};
+        okta.tokenManager.renew.and.returnValue(
+          Promise.reject(new Error('login_required')),
+        );
+        let error: unknown;
+
+        service.getValidIdentityPlatformToken$().subscribe({
+          error: e => (error = e),
+        });
+        tick();
+
+        expect(error).toEqual(jasmine.any(AuthRenewalError));
+      }));
+    });
+
+    describe('renewAfterUnauthorized$', () => {
+      it('forces a renewal when the stored token is the one rejected', fakeAsync(() => {
+        let token: string | undefined;
+
+        service
+          .renewAfterUnauthorized$('id-token-abc')
+          .subscribe(t => (token = t));
+        tick();
+
+        expect(token).toBe('renewed-id-token');
+        expect(okta.tokenManager.renew).toHaveBeenCalledOnceWith('idToken');
+      }));
+
+      it('reuses a newer stored token without renewing', fakeAsync(() => {
+        let token: string | undefined;
+
+        service
+          .renewAfterUnauthorized$('older-token')
+          .subscribe(t => (token = t));
+        tick();
+
+        expect(token).toBe('id-token-abc');
+        expect(okta.tokenManager.renew).not.toHaveBeenCalled();
+      }));
+
+      it('refuses to renew into a token the backend already rejected', fakeAsync(() => {
+        // Without this, a token the server will never accept (a wrong
+        // audience, say) is renewed and retried on every single request.
+        service.recordRejectedRenewedToken('id-token-abc');
+        let error: unknown;
+
+        service
+          .renewAfterUnauthorized$('id-token-abc')
+          .subscribe({error: e => (error = e)});
+        tick();
+
+        expect(error).toEqual(jasmine.any(AuthRenewalError));
+        expect(okta.tokenManager.renew).not.toHaveBeenCalled();
+      }));
+    });
+
+    describe('onSessionRenewalFailed', () => {
+      it('starts one Okta sign-in for a burst of failures, keeping the URL', fakeAsync(() => {
+        service.onSessionRenewalFailed('/gallery?page=2');
+        service.onSessionRenewalFailed('/gallery?page=2');
+        service.onSessionRenewalFailed();
+        tick();
+
+        expect(okta.signInWithRedirect).toHaveBeenCalledTimes(1);
+        expect(okta.setOriginalUri).toHaveBeenCalledOnceWith('/gallery?page=2');
+      }));
+
+      it('does nothing while Okta is landing a sign-in', fakeAsync(() => {
+        okta.loginRedirect = true;
+
+        service.onSessionRenewalFailed('/gallery');
+        tick();
+
+        expect(okta.signInWithRedirect).not.toHaveBeenCalled();
+      }));
     });
   });
 

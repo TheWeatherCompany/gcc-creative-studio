@@ -18,10 +18,17 @@ import {isPlatformBrowser} from '@angular/common';
 import {HttpClient, HttpErrorResponse, HttpHeaders} from '@angular/common/http';
 import {Injectable, PLATFORM_ID, inject} from '@angular/core';
 import {Router} from '@angular/router';
-import {BehaviorSubject, Observable, from, of, throwError} from 'rxjs';
+import {BehaviorSubject, EMPTY, Observable, from, of, throwError} from 'rxjs';
 import {catchError, map, switchMap, tap} from 'rxjs/operators';
 import {environment} from '../../../environments/environment';
 import {UserModel, UserRolesEnum} from '../models/user.model';
+import {
+  AuthRenewalError,
+  SessionSupersededError,
+  isLoginPath,
+  sanitizeReturnUrl,
+  toAuthRenewalError,
+} from './auth-token.utils';
 import {OKTA_AUTH} from './okta-auth.provider';
 import {SearchService} from '../../services/search/search.service';
 import {UserService} from './user.service';
@@ -40,6 +47,18 @@ export class AuthService {
 
   private started = false;
 
+  /**
+   * Set once a re-authentication redirect is under way. Lives only as long
+   * as the page: signing in again leaves it.
+   */
+  private reauthenticating = false;
+
+  /**
+   * Renewed tokens the backend still answered with a 401. Also lives only as
+   * long as the page.
+   */
+  private readonly rejectedRenewedTokens = new Set<string>();
+
   private readonly sessionReady = new BehaviorSubject<boolean>(false);
 
   /**
@@ -47,10 +66,11 @@ export class AuthService {
    *
    * Components that fetch on init need this. Angular builds the app shell
    * while `handleCallback()` is still exchanging the code, so a component
-   * that calls the API from `ngOnInit` races the token write and loses: the
-   * interceptor finds nothing in the token manager, sends the request bare,
-   * and the API answers 401. Worse, the interceptor treats that 401 as an
-   * expired session and starts another redirect to Okta.
+   * that calls the API from `ngOnInit` races the token write and loses. With
+   * nothing stored yet, the interceptor drops the request. With the previous
+   * session's tokens still stored, it sends the outgoing token, which the
+   * backend can refuse, and the 401 handling then starts another renewal or
+   * sign-in.
    *
    * A BehaviorSubject rather than an event, so a late subscriber on a plain
    * page reload (tokens already in storage, no callback to wait for) gets the
@@ -128,6 +148,165 @@ export class AuthService {
     );
   }
 
+  // Upstream's guards, interceptor and agent chat are written against the
+  // session interfaces in auth-token.utils.ts. The methods below satisfy them
+  // with the Okta session, so those files stay as upstream ships them.
+
+  /**
+   * The API token for upstream's interceptor and guards.
+   *
+   * With no session this completes without a value and sends the browser to
+   * /login, except while a login redirect is being completed: then the code
+   * exchange is still writing the tokens, and navigating away would abandon
+   * it. A session whose renewal fails errors with AuthRenewalError, which the
+   * callers hand to onSessionRenewalFailed.
+   */
+  getValidIdentityPlatformToken$(): Observable<string> {
+    if (!this.oktaAuth || !isPlatformBrowser(this.platformId)) {
+      return EMPTY;
+    }
+    if (!this.isLoggedIn()) {
+      if (!this.isCompletingLogin()) {
+        this.redirectToLogin(this.currentUrl());
+      }
+      return EMPTY;
+    }
+    return this.getApiToken$().pipe(
+      switchMap(token =>
+        token
+          ? of(token)
+          : throwError(
+              () =>
+                new AuthRenewalError('The Okta session could not be renewed.'),
+            ),
+      ),
+    );
+  }
+
+  /** An expired token counts as long as a refresh token can renew it. */
+  hasRenewableSession(): boolean {
+    return this.isLoggedIn();
+  }
+
+  /**
+   * A fresh token after the backend answered `rejectedToken` with a 401.
+   *
+   * Reuses a newer stored token when another request already renewed;
+   * otherwise forces one renewal. Refuses to hand back a token the backend
+   * has already rejected after renewal, so a token the server will never
+   * accept (a misconfigured audience, say) ends in a sign-in instead of a
+   * renewal on every request.
+   */
+  renewAfterUnauthorized$(rejectedToken: string): Observable<string> {
+    if (!this.oktaAuth || !isPlatformBrowser(this.platformId)) {
+      return throwError(
+        () =>
+          new AuthRenewalError(
+            'Okta is not available outside the browser.',
+            rejectedToken,
+          ),
+      );
+    }
+    if (this.rejectedRenewedTokens.has(rejectedToken)) {
+      return throwError(
+        () =>
+          new AuthRenewalError(
+            'The server rejected a renewed token.',
+            rejectedToken,
+          ),
+      );
+    }
+    const current = this.getAccessToken();
+    if (
+      current &&
+      current !== rejectedToken &&
+      !this.rejectedRenewedTokens.has(current)
+    ) {
+      return of(current);
+    }
+
+    const oktaAuth = this.oktaAuth;
+    this.ensureStarted();
+    const key =
+      environment.okta.tokenForApi === 'access' ? 'accessToken' : 'idToken';
+    return from(oktaAuth.tokenManager.renew(key)).pipe(
+      map(renewed => {
+        const fields = renewed as {accessToken?: string; idToken?: string};
+        const token =
+          key === 'accessToken' ? fields?.accessToken : fields?.idToken;
+        if (!token || token === rejectedToken) {
+          throw new AuthRenewalError(
+            'Okta returned no new token.',
+            rejectedToken,
+          );
+        }
+        return token;
+      }),
+      catchError(error =>
+        throwError(() => toAuthRenewalError(error, rejectedToken)),
+      ),
+    );
+  }
+
+  /** Remembers a renewed token that the backend still rejected. */
+  recordRejectedRenewedToken(token: string): void {
+    this.rejectedRenewedTokens.add(token);
+  }
+
+  /**
+   * The session could not be renewed: sign in again through Okta.
+   *
+   * Straight to Okta rather than to the login page, so a user whose Okta
+   * session is still alive comes back to where they were without a click.
+   * Many requests fail together when a session lapses, so only the first
+   * starts the redirect; none does on the login routes, where a redirect
+   * would fight the page.
+   */
+  onSessionRenewalFailed(targetUrl?: string, error?: Error): void {
+    if (error instanceof SessionSupersededError) return;
+    if (!isPlatformBrowser(this.platformId) || this.isCompletingLogin()) {
+      return;
+    }
+    if (this.reauthenticating) return;
+    this.reauthenticating = true;
+
+    const returnUrl =
+      sanitizeReturnUrl(targetUrl ?? this.currentUrl()) ?? HOME_ROUTE;
+    this.login(returnUrl).catch(loginError => {
+      this.reauthenticating = false;
+      console.error('Could not start the Okta sign-in.', loginError);
+    });
+  }
+
+  /** Sends the browser to the login page, keeping an internal return URL. */
+  redirectToLogin(returnUrl?: string | null): void {
+    const safeReturnUrl = sanitizeReturnUrl(returnUrl);
+    if (safeReturnUrl && safeReturnUrl !== HOME_ROUTE) {
+      void this.router.navigate([LOGIN_ROUTE], {
+        queryParams: {returnUrl: safeReturnUrl},
+      });
+      return;
+    }
+    void this.router.navigate([LOGIN_ROUTE]);
+  }
+
+  /** The stored API token, unrenewed; upstream's name for getAccessToken. */
+  getToken(): string | null {
+    return this.getAccessToken();
+  }
+
+  /** True on /login and /login/callback, or while Okta's redirect lands. */
+  private isCompletingLogin(): boolean {
+    return (
+      !!this.oktaAuth?.isLoginRedirect() ||
+      isLoginPath(window.location.pathname)
+    );
+  }
+
+  private currentUrl(): string {
+    return `${window.location.pathname}${window.location.search}`;
+  }
+
   /**
    * The token to put in the Authorization header, renewing it if needed.
    *
@@ -169,9 +348,10 @@ export class AuthService {
   /**
    * Reports a token failure as "no session", but noisily.
    *
-   * Returning null is right: the interceptor sends the request unauthorized,
-   * the API answers 401, and the user is sent back through Okta. Swallowing
-   * the cause silently is not. An expired refresh token, an Okta outage and a
+   * Returning null is right: getValidIdentityPlatformToken$ turns it into an
+   * AuthRenewalError, the interceptor hands that to onSessionRenewalFailed,
+   * and the user is sent back through Okta. Swallowing the cause silently is
+   * not. An expired refresh token, an Okta outage and a
    * missing CORS Trusted Origin all land here and are otherwise
    * indistinguishable from simply being signed out, which makes the
    * silent-renewal failures the hardest thing here to diagnose in production.
@@ -312,8 +492,10 @@ export class AuthService {
     // Generation jobs are tracked in a root-scoped service, so without this the
     // outgoing user's cards and their polling would survive into the next
     // sign-in in the same tab.
-    this.searchService.clearActiveVideoJobs();
-    this.searchService.clearActiveImageJobs();
+    this.searchService.clearActiveImageJob();
+    this.searchService.clearActiveVideoJob();
+    this.searchService.clearActiveVtoJob();
+    this.searchService.clearActiveAudioJob();
   }
 
   /**

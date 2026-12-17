@@ -47,13 +47,11 @@ ALL_OPTIONS = {
     "color_and_tone": ColorAndToneEnum.WARM,
     "composition": CompositionEnum.CLOSEUP,
     "negative_prompt": "blurry, text",
-    "use_brand_guidelines": True,
 }
 CHIPS = (
     "Style: Vintage. Lighting: Golden Hour. Colour and tone: Warm. "
     "Composition: Closeup."
 )
-BRAND = "Brand visual style: Clean and bright.\nBrand tone of voice: Friendly."
 AVOID = "Avoid: blurry, text."
 
 PATHS = ["gemini_image", "gemini_edit", "veo", "omni"]
@@ -82,36 +80,20 @@ def _dto(path: str, **options):
     )
 
 
-def _brand_repo_class():
-    guideline = SimpleNamespace(
-        visual_style_summary="Clean and bright",
-        tone_of_voice_summary="Friendly.",
-    )
-    repo_class = MagicMock()
-    repo_class.return_value.query = AsyncMock(
-        return_value=SimpleNamespace(data=[guideline])
-    )
-    return repo_class
-
-
 def _run_image_worker(dto, rewrite):
     """Returns (prompt sent to Gemini, native negative prompt, DB update)."""
     result = MagicMock()
     result.image.gcs_uri = "gs://bucket/out.png"
     with (
         patch("src.images.imagen_service.WorkerDatabase") as db,
-        patch("src.images.imagen_service.GenAIModelSetup.init"),
+        patch("src.images.imagen_service.GenAIModelSetup.get_global_client"),
+        patch("src.images.imagen_service.GenAIModelSetup.get_regional_client"),
         patch("src.images.imagen_service.MediaRepository") as media_repo,
         patch("src.images.imagen_service.SourceAssetRepository") as assets,
         patch("src.images.imagen_service.GeminiService") as gemini,
         patch("src.images.imagen_service.GcsService"),
         patch("src.images.imagen_service.IamSignerCredentials"),
         patch("src.images.imagen_service.generate_image_thumbnail_from_gcs"),
-        patch(
-            "src.brand_guidelines.repository.brand_guideline_repository."
-            "BrandGuidelineRepository",
-            _brand_repo_class(),
-        ),
         patch(
             "src.images.imagen_service.gemini_generate_image",
             return_value=(result, None),
@@ -121,7 +103,12 @@ def _run_image_worker(dto, rewrite):
         media_repo.return_value = AsyncMock()
         assets.return_value.get_by_id = AsyncMock(
             return_value=SimpleNamespace(
-                gcs_uri="gs://bucket/source.png", mime_type="image/png"
+                workspace_id=1,
+                deleted_at=None,
+                asset_type=None,
+                external_url=None,
+                gcs_uri="gs://bucket/source.png",
+                mime_type="image/png",
             )
         )
         gemini.return_value.enhance_prompt_from_dto = AsyncMock(
@@ -143,7 +130,9 @@ def _run_video_worker(dto, rewrite):
     """Returns (prompt sent to Veo or Omni, native negative prompt, update)."""
     with (
         patch("src.database.WorkerDatabase") as db,
-        patch("src.videos.veo_service.GenAIModelSetup.init") as veo_client,
+        patch(
+            "src.videos.veo_service.GenAIModelSetup.get_regional_client"
+        ) as veo_client,
         patch(
             "src.videos.veo_service.GenAIModelSetup.get_omni_client"
         ) as omni_client,
@@ -152,11 +141,6 @@ def _run_video_worker(dto, rewrite):
         patch("src.videos.veo_service.GeminiService") as gemini,
         patch("src.videos.veo_service.GcsService") as gcs,
         patch("src.videos.veo_service.generate_thumbnail", return_value=None),
-        patch(
-            "src.brand_guidelines.repository.brand_guideline_repository."
-            "BrandGuidelineRepository",
-            _brand_repo_class(),
-        ),
     ):
         db.return_value.__aenter__.return_value = MagicMock()
         media_repo.return_value = AsyncMock()
@@ -183,7 +167,7 @@ def _run_video_worker(dto, rewrite):
         )
     update = media_repo.return_value.update.call_args[0][1]
     assert update["status"] == JobStatusEnum.COMPLETED, update
-    if dto.generation_model.is_omni:
+    if dto.generation_model.is_gemini_omni_model:
         call = omni_client.return_value.interactions.create.call_args
         return call.kwargs["input"][0]["text"], None, update
     call = veo_client.return_value.models.generate_videos.call_args
@@ -219,7 +203,7 @@ def test_enhance_off_sends_every_option_to_the_model(path, options, additions):
     if additions is None:
         # Veo takes the negative prompt natively; the others need it in text.
         avoid = "" if path == "veo" else f"\n{AVOID}"
-        additions = f"\n\n{CHIPS}\n{BRAND}{avoid}"
+        additions = f"\n\n{CHIPS}{avoid}"
     assert sent == PROMPT + additions + _omni_aspect_suffix(path)
     if path == "veo":
         assert native_negative == options.get("negative_prompt", "")
@@ -261,7 +245,7 @@ def _json_rewrite(negative_prompts):
         (
             "gemini_edit",
             "EDIT BLOCK",
-            f"EDIT BLOCK\n\n{CHIPS}\n{BRAND}\n{AVOID}",
+            f"EDIT BLOCK\n\n{CHIPS}\n{AVOID}",
         ),
     ],
     ids=["gemini_image", "omni", "veo", "gemini_edit"],

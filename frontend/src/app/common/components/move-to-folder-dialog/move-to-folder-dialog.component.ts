@@ -17,7 +17,8 @@
 import {Component, Inject, OnInit} from '@angular/core';
 import {MAT_DIALOG_DATA, MatDialogRef} from '@angular/material/dialog';
 import {FolderTreeNode} from '../../models/folder.model';
-import {FolderService, folderErrorMessage} from '../../services/folder.service';
+import {FolderService} from '../../services/folder.service';
+import {WorkspaceStateService} from '../../../services/workspace/workspace-state.service';
 import {WorkspaceService} from '../../../services/workspace/workspace.service';
 import {forkJoin} from 'rxjs';
 import {WorkspaceScope} from '../../models/workspace.model';
@@ -63,15 +64,16 @@ export class MoveToFolderDialogComponent implements OnInit {
   workspaceOptions: FlattenedWorkspaceOption[] = [];
   selectedDestinationId?: number | null;
   isLoading = true;
-  loadError: string | null = null;
   searchQuery = '';
   selectedTabIndex = 0;
+  hideWorkspaceTab = false;
 
   constructor(
     public dialogRef: MatDialogRef<MoveToFolderDialogComponent>,
     @Inject(MAT_DIALOG_DATA) public data: MoveToFolderDialogData,
     private folderService: FolderService,
     private workspaceService: WorkspaceService,
+    private workspaceState: WorkspaceStateService,
   ) {}
 
   ngOnInit(): void {
@@ -80,20 +82,34 @@ export class MoveToFolderDialogComponent implements OnInit {
 
   loadFolders(): void {
     this.isLoading = true;
-    this.loadError = null;
     forkJoin([
       this.folderService.getFolderTree(this.data.workspaceId),
       this.workspaceService.getWorkspaces(),
     ]).subscribe({
       next: ([tree, workspaceList]) => {
-        // process workspaces
-        this.workspaceOptions = workspaceList.map(workspace => ({
-          id: workspace.id,
-          name: workspace.name,
-          scope:
-            workspace.scope === WorkspaceScope.PUBLIC ? 'public' : 'private',
-          disabled: workspace.id === this.data.workspaceId,
-        }));
+        const sourceWorkspace = workspaceList.find(
+          w => w.id === this.data.workspaceId,
+        );
+        this.hideWorkspaceTab =
+          sourceWorkspace?.scope === WorkspaceScope.PERSONAL;
+        if (this.hideWorkspaceTab && this.selectedTabIndex === 1) {
+          this.selectedTabIndex = 0;
+        }
+        // Filter out PERSONAL and non-editable workspaces so only writable shared
+        // targets can be selected for cross-workspace moves.
+        this.workspaceOptions = workspaceList
+          .filter(
+            workspace =>
+              workspace.scope !== WorkspaceScope.PERSONAL &&
+              this.workspaceState.canEditWorkspace(workspace),
+          )
+          .map(workspace => ({
+            id: workspace.id,
+            name: workspace.name,
+            scope:
+              workspace.scope === WorkspaceScope.PUBLIC ? 'public' : 'private',
+            disabled: workspace.id === this.data.workspaceId,
+          }));
 
         // Helper functions to calculate subtree depth and enforce max depth
         const getSubtreeHeight = (node: FolderTreeNode): number => {
@@ -195,12 +211,6 @@ export class MoveToFolderDialogComponent implements OnInit {
       },
       error: err => {
         console.error('Failed to load folder tree', err);
-        // Without this the dialog shows an empty list and reads as "no
-        // folders" rather than as a failed request.
-        this.loadError = folderErrorMessage(
-          err,
-          'Could not load destinations. Close this dialog and try again.',
-        );
         this.isLoading = false;
       },
     });

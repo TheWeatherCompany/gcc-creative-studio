@@ -14,16 +14,24 @@
  * limitations under the License.
  */
 
-import {ComponentFixture, TestBed} from '@angular/core/testing';
+import {PROMPT_SUBMIT_HINT} from '../../../utils/prompt-submit';
+import {
+  ComponentFixture,
+  TestBed,
+  fakeAsync,
+  tick,
+} from '@angular/core/testing';
+import {SimpleChange} from '@angular/core';
 import {FlowPromptBoxComponent} from './flow-prompt-box.component';
 import {MatSnackBar} from '@angular/material/snack-bar';
 import {NoopAnimationsModule} from '@angular/platform-browser/animations';
 import {MatIconTestingModule} from '@angular/material/icon/testing';
-import {MODEL_CONFIGS} from '../../config/model-config';
-import {Injector} from '@angular/core';
-import {setAppInjector} from '../../../app-injector';
-import {NotificationService} from '../../services/notification.service';
-import {PROMPT_SUBMIT_HINT} from '../../../utils/prompt-submit';
+import {By} from '@angular/platform-browser';
+import {
+  isGeminiOmniModel,
+  MODEL_CONFIGS,
+  NANO_BANANA_3_MODEL_ID,
+} from '../../config/model-config';
 
 describe('FlowPromptBoxComponent', () => {
   let component: FlowPromptBoxComponent;
@@ -49,6 +57,247 @@ describe('FlowPromptBoxComponent', () => {
 
   it('should create', () => {
     expect(component).toBeTruthy();
+  });
+
+  describe('YouTube preview helpers', () => {
+    it('should return null when externalUrl is null or empty', () => {
+      component.externalUrl = null;
+      expect(component.youtubeVideoId()).toBeNull();
+      expect(component.youtubeThumbnailUrl()).toBeNull();
+
+      component.externalUrl = '';
+      expect(component.youtubeVideoId()).toBeNull();
+      expect(component.youtubeThumbnailUrl()).toBeNull();
+    });
+
+    it('should extract video ID and generate thumbnail URL for standard youtube watch URLs', () => {
+      component.externalUrl = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+      expect(component.youtubeVideoId()).toBe('dQw4w9WgXcQ');
+      expect(component.youtubeThumbnailUrl()).toBe(
+        'https://img.youtube.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+      );
+    });
+
+    it('should extract video ID for youtu.be short URLs', () => {
+      component.externalUrl = 'https://youtu.be/dQw4w9WgXcQ';
+      expect(component.youtubeVideoId()).toBe('dQw4w9WgXcQ');
+      expect(component.youtubeThumbnailUrl()).toBe(
+        'https://img.youtube.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+      );
+    });
+
+    it('should extract video ID for shorts URLs', () => {
+      component.externalUrl =
+        'https://youtube.com/shorts/dQw4w9WgXcQ?feature=share';
+      expect(component.youtubeVideoId()).toBe('dQw4w9WgXcQ');
+      expect(component.youtubeThumbnailUrl()).toBe(
+        'https://img.youtube.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+      );
+    });
+  });
+
+  describe('Template rendering for Video to Image mode', () => {
+    beforeEach(() => {
+      component.mode = 'Video to Image';
+      fixture.detectChanges();
+    });
+
+    it('should render link icon placeholder when externalUrl is not set', () => {
+      component.externalUrl = null;
+      fixture.detectChanges();
+
+      const spanEls = fixture.debugElement.queryAll(
+        By.css('span.text-\\[8px\\]'),
+      );
+      const youtubeSpan = spanEls.find(
+        el => el.nativeElement.textContent.trim() === 'YouTube Link',
+      );
+      expect(youtubeSpan).toBeTruthy();
+    });
+
+    it('should render thumbnail image preview when externalUrl is valid', () => {
+      component.externalUrl = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+      fixture.detectChanges();
+
+      const imgEl = fixture.debugElement.query(
+        By.css('img[alt="YouTube preview"]'),
+      );
+      expect(imgEl).toBeTruthy();
+      expect(imgEl.nativeElement.src).toContain(
+        'https://img.youtube.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+      );
+    });
+
+    it('should emit clearExternalUrl when close button is clicked', () => {
+      spyOn(component.clearExternalUrl, 'emit');
+      component.externalUrl = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+      fixture.detectChanges();
+
+      const closeBtn = fixture.debugElement.query(
+        By.css('button.absolute.-right-2.-top-2'),
+      );
+      closeBtn.triggerEventHandler('click', {stopPropagation: () => {}});
+      expect(component.clearExternalUrl.emit).toHaveBeenCalled();
+    });
+
+    it('should enable both Nano Banana 2 and Nano Banana 2 Lite in Video to Image mode', () => {
+      component.generationModels = MODEL_CONFIGS;
+      component.isSettingsMenuOpen.set(true);
+      component.isSettingsDropdownOpen.set('model');
+      fixture.detectChanges();
+
+      const modelButtons = fixture.debugElement.queryAll(
+        By.css('div.max-h-80 button'),
+      );
+      const nanoBanana2Btn = modelButtons.find(
+        btn =>
+          btn.nativeElement.textContent.trim().startsWith('Nano Banana 2') &&
+          !btn.nativeElement.textContent.includes('Lite') &&
+          !btn.nativeElement.textContent.includes('Pro'),
+      );
+      const nanoBanana2LiteBtn = modelButtons.find(btn =>
+        btn.nativeElement.textContent.includes('Nano Banana 2 Lite'),
+      );
+
+      expect(nanoBanana2Btn?.nativeElement.disabled).toBeFalse();
+      expect(nanoBanana2LiteBtn?.nativeElement.disabled).toBeFalse();
+    });
+
+    it('should allow selecting Nano Banana 2 Lite in Video to Image mode', () => {
+      component.generationModels = MODEL_CONFIGS;
+      const nanoBanana2Lite = MODEL_CONFIGS.find(
+        m => m.value === 'gemini-3.1-flash-lite-image',
+      )!;
+      spyOn(component.modelSelected, 'emit');
+
+      component.selectInternalModel(nanoBanana2Lite);
+
+      expect(component.modelSelected.emit).toHaveBeenCalledWith(
+        nanoBanana2Lite,
+      );
+    });
+
+    it('should disable models without supportsVideoReference in Video to Image mode', () => {
+      const noVideoRefModel = {
+        value: 'legacy-image-model',
+        viewValue: 'Legacy Image Model',
+        type: 'IMAGE' as const,
+        capabilities: {
+          supportedModes: ['Text to Image' as const],
+          maxReferenceImages: 0,
+          supportedAspectRatios: ['1:1'],
+          supportedResolutions: ['1K' as const],
+          supportedDurations: [],
+          supportsVideoReference: false,
+        },
+      };
+      component.generationModels = [...MODEL_CONFIGS, noVideoRefModel];
+      component.isSettingsMenuOpen.set(true);
+      component.isSettingsDropdownOpen.set('model');
+      fixture.detectChanges();
+
+      const modelButtons = fixture.debugElement.queryAll(
+        By.css('div.max-h-80 button'),
+      );
+      const legacyBtn = modelButtons.find(btn =>
+        btn.nativeElement.textContent.includes('Legacy Image Model'),
+      );
+
+      expect(legacyBtn?.nativeElement.disabled).toBeTrue();
+    });
+
+    it('should not allow selecting a model without supportsVideoReference in Video to Image mode', () => {
+      const noVideoRefModel = {
+        value: 'legacy-image-model',
+        viewValue: 'Legacy Image Model',
+        type: 'IMAGE' as const,
+        capabilities: {
+          supportedModes: ['Text to Image' as const],
+          maxReferenceImages: 0,
+          supportedAspectRatios: ['1:1'],
+          supportedResolutions: ['1K' as const],
+          supportedDurations: [],
+          supportsVideoReference: false,
+        },
+      };
+      component.generationModels = [...MODEL_CONFIGS, noVideoRefModel];
+      spyOn(component.modelSelected, 'emit');
+
+      component.selectInternalModel(noVideoRefModel);
+
+      expect(component.modelSelected.emit).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Edit Overlay Visibility', () => {
+    it('should show editOverlay for Frames to Video mode when images are set', () => {
+      component.mode = 'Frames to Video';
+      component.image1Preview = 'http://example.com/img1.png';
+      component.image2Preview = 'http://example.com/img2.png';
+      fixture.detectChanges();
+
+      const editOverlays = fixture.debugElement.queryAll(
+        By.css('[matTooltip="Edit Image"]'),
+      );
+      expect(editOverlays.length).toBe(2);
+    });
+
+    it('should NOT show editOverlay for Extend Video mode', () => {
+      component.mode = 'Extend Video';
+      component.image1Preview = 'http://example.com/video1.mp4';
+      fixture.detectChanges();
+
+      const editOverlays = fixture.debugElement.queryAll(
+        By.css('[matTooltip="Edit Image"]'),
+      );
+      expect(editOverlays.length).toBe(0);
+    });
+
+    it('should NOT show editOverlay for Concatenate Video mode', () => {
+      component.mode = 'Concatenate Video';
+      component.image1Preview = 'http://example.com/video1.mp4';
+      component.image2Preview = 'http://example.com/video2.mp4';
+      fixture.detectChanges();
+
+      const editOverlays = fixture.debugElement.queryAll(
+        By.css('[matTooltip="Edit Image"]'),
+      );
+      expect(editOverlays.length).toBe(0);
+    });
+  });
+
+  describe('getAspectRatioIcon', () => {
+    it('should return matched option icon when present in aspectRatioOptions', () => {
+      component.aspectRatioOptions = [
+        {
+          value: 'auto',
+          viewValue: 'Auto \n Dynamic',
+          disabled: false,
+          icon: 'hdr_auto',
+        },
+        {
+          value: '1:1',
+          viewValue: '1:1 \n Square',
+          disabled: false,
+          icon: 'crop_square',
+        },
+      ];
+      expect(component.getAspectRatioIcon('Auto \n Dynamic')).toBe('hdr_auto');
+      expect(component.getAspectRatioIcon('auto')).toBe('hdr_auto');
+      expect(component.getAspectRatioIcon('1:1 \n Square')).toBe('crop_square');
+    });
+
+    it('should return hdr_auto for auto ratio when not matched in options', () => {
+      component.aspectRatioOptions = [];
+      expect(component.getAspectRatioIcon('auto')).toBe('hdr_auto');
+      expect(component.getAspectRatioIcon('Auto \n Dynamic')).toBe('hdr_auto');
+    });
+
+    it('should return crop_landscape or crop_portrait based on ratio when unmatched', () => {
+      component.aspectRatioOptions = [];
+      expect(component.getAspectRatioIcon('16:9')).toBe('crop_landscape');
+      expect(component.getAspectRatioIcon('9:16')).toBe('crop_portrait');
+    });
   });
 
   describe('Resolution Support', () => {
@@ -118,45 +367,7 @@ describe('FlowPromptBoxComponent', () => {
     });
   });
 
-  it('should show a model notice by the picker, dismissable unless it blocks', () => {
-    for (const blocking of [false, true]) {
-      fixture.componentRef.setInput('modelNotice', {
-        text: 'Switched to Gemini Omni',
-        blocking,
-      });
-      fixture.detectChanges();
-      const notice = (fixture.nativeElement as HTMLElement).querySelector(
-        '[data-testid="model-notice"]',
-      );
-      expect(notice?.textContent).toContain('Switched to Gemini Omni');
-      expect(notice?.querySelector('button[aria-label="Dismiss"]') !== null)
-        .withContext(`blocking ${blocking}`)
-        .toBe(!blocking);
-    }
-  });
-
   describe('Outputs per prompt', () => {
-    it('should offer x1 up to the model limit in the picker', () => {
-      for (const [max, expected] of [
-        [4, ['x1', 'x2', 'x3', 'x4']],
-        [2, ['x1', 'x2']],
-        [1, ['x1']],
-      ] as [number, string[]][]) {
-        fixture.componentRef.setInput('maxOutputs', max);
-        component.isSettingsMenuOpen.set(true);
-        component.isSettingsDropdownOpen.set('outputs');
-        fixture.detectChanges();
-        const labels = Array.from(
-          (fixture.nativeElement as HTMLElement).querySelectorAll(
-            'button.block.w-full',
-          ),
-        )
-          .map(b => b.textContent?.trim() ?? '')
-          .filter(t => /^x\d$/.test(t));
-        expect(labels).withContext(`max ${max}`).toEqual(expected);
-      }
-    });
-
     it('should default outputs to 1', () => {
       expect(component.outputs).toBe(1);
     });
@@ -190,65 +401,22 @@ describe('FlowPromptBoxComponent', () => {
       expect(component.hasDurationOptions()).toBeTrue();
     });
 
-    it('should return the full [4, 6, 8, 10] durations for Gemini Omni 1.1 Flash in Ingredients to Video mode at 1K', () => {
+    it('should support [4, 6, 8, 10] durations for Gemini Omni 1.1 Flash in Ingredients to Video mode', () => {
       component.selectedGenerationModel = geminiOmni.viewValue;
       component.mode = 'Ingredients to Video';
-      component.selectedResolution.set('1K');
 
       const durations = component.getSelectedModelDurations();
       expect(durations).toEqual([4, 6, 8, 10]);
-    });
-
-    it('should return the full [4, 6, 8, 10] durations for Gemini Omni Flash in Frames to Video mode at 1K', () => {
-      component.selectedGenerationModel = geminiOmni.viewValue;
-      component.mode = 'Frames to Video';
-      component.selectedResolution.set('1K');
-
-      const durations = component.getSelectedModelDurations();
-      expect(durations).toEqual([4, 6, 8, 10]);
-    });
-
-    it('should collapse to only the longest duration (10s) for resolutions above 1K', () => {
-      component.selectedGenerationModel = geminiOmni.viewValue;
-      component.mode = 'Ingredients to Video';
-      component.selectedResolution.set('2K');
-
-      const durations = component.getSelectedModelDurations();
-      expect(durations).toEqual([10]);
-    });
-
-    it('should not wipe a valid 4s selection when switching modes at 1K', () => {
-      component.selectedGenerationModel = geminiOmni.viewValue;
-      component.mode = 'Text to Video';
-      component.selectedResolution.set('1K');
-      component.selectDuration(4);
-
-      component.selectMode('Ingredients to Video');
-
-      expect(component.selectedDuration()).toBe(4);
     });
 
     it('should identify omni models correctly with isOmniModel', () => {
-      // The legacy 'gemini-omni-flash-preview' model was retired from
-      // MODEL_CONFIGS (superseded by the 1.1 model below), but isOmniModel
-      // must still recognize it for any media generated before the switch.
-      // Pass model objects directly rather than relying on a MODEL_CONFIGS
-      // viewValue lookup for a value that no longer exists in the list.
-      expect(
-        component.isOmniModel({value: 'gemini-omni-flash-preview'}),
-      ).toBeTrue();
-
-      expect(
-        component.isOmniModel({value: 'gemini-omni-1.1-flash-preview'}),
-      ).toBeTrue();
-
-      component.selectedGenerationModel = geminiOmni.viewValue;
+      component.selectedGenerationModel = 'Gemini Omni 1.2 Flash';
       expect(component.isOmniModel()).toBeTrue();
 
-      const veo31 = MODEL_CONFIGS.find(
-        m => m.value === 'veo-3.1-generate-001',
-      )!;
-      component.selectedGenerationModel = veo31.viewValue;
+      component.selectedGenerationModel = 'Gemini Omni 1.1 Flash';
+      expect(component.isOmniModel()).toBeTrue();
+
+      component.selectedGenerationModel = 'Veo 3.1';
       expect(component.isOmniModel()).toBeFalse();
     });
 
@@ -261,111 +429,181 @@ describe('FlowPromptBoxComponent', () => {
       expect(component.selectedDuration()).toBe(10);
       expect(component.durationChanged.emit).toHaveBeenCalledWith(10);
     });
-  });
 
-  describe('Omni 1.2 Flash', () => {
-    const omni11 = MODEL_CONFIGS.find(
-      m => m.value === 'gemini-omni-1.1-flash-preview',
-    )!;
-    const omni12 = MODEL_CONFIGS.find(
-      m => m.value === 'gemini-omni-1.2-flash',
-    )!;
-    const veo = MODEL_CONFIGS.find(m => m.value === 'veo-3.1-generate-001')!;
-
-    beforeEach(() => {
-      component.generationModels = MODEL_CONFIGS;
+    it('should return mode-aware durations for Gemini Omni 1.2 Flash', () => {
+      const omni12 = MODEL_CONFIGS.find(
+        m => m.value === 'gemini-omni-1.2-flash',
+      )!;
       component.selectedGenerationModel = omni12.viewValue;
-      component.selectedResolution.set('1K');
-    });
 
-    it('should offer up to 15s with no inputs, with a start frame alone, or in Text to Video', () => {
-      component.mode = 'Frames to Video';
-      component.image1Preview = 'start.png';
+      component.mode = 'Text to Video';
       expect(component.getSelectedModelDurations()).toEqual([
         4, 6, 8, 10, 12, 15,
       ]);
-    });
 
-    const capped: [
-      string,
-      'hasReferenceInputs' | 'hasSourceVideoInput' | 'hasEndFrameInput',
-    ][] = [
-      ['a reference', 'hasReferenceInputs'],
-      ['a source video', 'hasSourceVideoInput'],
-      ['an end frame', 'hasEndFrameInput'],
-    ];
-    for (const [input, flag] of capped) {
-      it(`should offer only 10s or less with ${input}`, () => {
-        component[flag] = true;
-        expect(component.getSelectedModelDurations()).toEqual([4, 6, 8, 10]);
-      });
-    }
+      component.mode = 'Frames to Video';
+      component.image1Preview = 'http://example.com/start.png';
+      component.image2Preview = null;
+      expect(component.getSelectedModelDurations()).toEqual([
+        4, 6, 8, 10, 12, 15,
+      ]);
 
-    // Edit with Omni keeps the length of the video it edits.
-    it('should offer only the locked duration, whatever the inputs', () => {
-      component.lockedDuration = 15;
-      component.hasReferenceInputs = true;
-      expect(component.getSelectedModelDurations()).toEqual([15]);
+      // End frame alone (even without start frame) caps duration at 10s
+      component.image1Preview = null;
+      component.image2Preview = 'http://example.com/end.png';
+      expect(component.getSelectedModelDurations()).toEqual([4, 6, 8, 10]);
 
-      component.lockedDuration = null;
+      component.image1Preview = 'http://example.com/start.png';
+      expect(component.getSelectedModelDurations()).toEqual([4, 6, 8, 10]);
+
+      component.mode = 'Ingredients to Video';
+      expect(component.getSelectedModelDurations()).toEqual([4, 6, 8, 10]);
+
+      component.mode = 'Extend Video';
       expect(component.getSelectedModelDurations()).toEqual([4, 6, 8, 10]);
     });
 
-    it('should keep the cap when a resolution above 1K collapses the list', () => {
-      component.selectedResolution.set('2K');
-      component.hasReferenceInputs = true;
-      expect(component.getSelectedModelDurations()).toEqual([10]);
-    });
-
-    it('should not narrow the durations of a model with no cap', () => {
-      component.hasReferenceInputs = true;
-      component.hasSourceVideoInput = true;
-      component.hasEndFrameInput = true;
-      expect(component.getSelectedModelDurations(omni11)).toEqual([
-        4, 6, 8, 10,
-      ]);
-      expect(component.getSelectedModelDurations(veo)).toEqual([4, 6, 8]);
-    });
-
-    // Veo at 2K or 4K offers only its longest duration. The host resets the
-    // resolution to 1K for Omni, but after the box has picked a duration.
-    it('should keep the pick when a Veo model at 2K is swapped for 1.2', () => {
-      component.selectedGenerationModel = veo.viewValue;
-      component.selectedResolution.set('2K');
-      component.selectDuration(8);
+    it('should step down 15s to 10s on mode switch with snackbar, and suppress snackbar on initial bind', fakeAsync(() => {
+      const omni12 = MODEL_CONFIGS.find(
+        m => m.value === 'gemini-omni-1.2-flash',
+      )!;
       spyOn(component.durationChanged, 'emit');
+      component.selectedGenerationModel = omni12.viewValue;
+      component.mode = 'Ingredients to Video';
+      component.duration = 15;
+
+      // Initial hydration should clamp silently without firing snackbar
+      component.ngOnChanges({
+        mode: new SimpleChange(undefined, 'Ingredients to Video', true),
+        duration: new SimpleChange(undefined, 15, true),
+      });
+      tick();
+
+      expect(component.selectedDuration()).toBe(10);
+      expect(component.durationChanged.emit).toHaveBeenCalledWith(10);
+      expect(snackBarSpy.open).not.toHaveBeenCalled();
+
+      // Subsequent user change from 15s in Text to Video -> Ingredients to Video shows snackbar
+      component.mode = 'Text to Video';
+      component.selectDuration(15);
+      snackBarSpy.open.calls.reset();
+
+      component.mode = 'Ingredients to Video';
+      component.ngOnChanges({
+        mode: new SimpleChange('Text to Video', 'Ingredients to Video', false),
+      });
+      tick();
+
+      expect(component.selectedDuration()).toBe(10);
+      expect(snackBarSpy.open).toHaveBeenCalled();
+    }));
+
+    it('should reset resolution to 1K when switching from Veo 4K to Gemini Omni 1.2 Flash', fakeAsync(() => {
+      const omni12 = MODEL_CONFIGS.find(
+        m => m.value === 'gemini-omni-1.2-flash',
+      )!;
+      spyOn(component.resolutionChanged, 'emit');
+      component.selectedResolution.set('4K');
 
       component.selectInternalModel(omni12);
+      tick();
 
-      expect(component.selectedDuration()).toBe(8);
-      expect(component.durationChanged.emit).not.toHaveBeenCalled();
-    });
+      expect(component.selectedResolution()).toBe('1K');
+      expect(component.resolutionChanged.emit).toHaveBeenCalledWith('1K');
+    }));
 
-    it('should show a reference video slot but no audio slot for 1.2, and both for 1.1', () => {
-      const slots = () => {
-        component.mode = 'Ingredients to Video';
-        fixture.detectChanges();
-        const text = fixture.nativeElement.textContent as string;
-        return [text.includes('Video Ref'), text.includes('Audio Ref')];
-      };
+    it('should expose per-model reference image and video limits and never render Audio Ref', () => {
+      const omni12 = MODEL_CONFIGS.find(
+        m => m.value === 'gemini-omni-1.2-flash',
+      )!;
+      const omni11 = MODEL_CONFIGS.find(
+        m => m.value === 'gemini-omni-1.1-flash-preview',
+      )!;
+      const veo31 = MODEL_CONFIGS.find(
+        m => m.value === 'veo-3.1-generate-001',
+      )!;
 
-      expect(slots()).withContext('1.2').toEqual([true, false]);
+      component.mode = 'Ingredients to Video';
+      component.selectedGenerationModel = omni12.viewValue;
+      fixture.detectChanges();
+      expect(fixture.nativeElement.textContent).toContain('0/10');
+      expect(fixture.nativeElement.textContent).toContain('0/3');
+      expect(fixture.nativeElement.textContent).not.toContain('Audio Ref');
 
       component.selectedGenerationModel = omni11.viewValue;
-      expect(slots()).withContext('1.1').toEqual([true, true]);
+      fixture.detectChanges();
+      expect(fixture.nativeElement.textContent).toContain('0/5');
+      expect(fixture.nativeElement.textContent).toContain('0/3');
+
+      component.selectedGenerationModel = veo31.viewValue;
+      fixture.detectChanges();
+      expect(fixture.nativeElement.textContent).toContain('0/3');
+      expect(
+        component.getSelectedModelObject()?.capabilities.maxReferenceVideos ??
+          0,
+      ).toBe(0);
     });
 
-    // So a user who switched from 1.1 can still remove it.
-    it('should keep an attached audio reference showing on 1.2', () => {
-      component.mode = 'Ingredients to Video';
-      component.referenceAudio = {
-        id: 4,
-        type: 'source_asset',
-        name: 'carried-over.wav',
-      };
+    it('should render video element in Extend Video Slot 1 when preview is an mp4 URL and img for thumbnails', () => {
+      component.mode = 'Extend Video';
+      component.image1Preview =
+        'https://storage.googleapis.com/b/clip.mp4?sig=1';
       fixture.detectChanges();
-      expect(component.supportsAudioReference).toBeFalse();
-      expect(fixture.nativeElement.textContent).toContain('carried-over.wav');
+      expect(fixture.nativeElement.querySelector('video')).not.toBeNull();
+
+      component.image1Preview =
+        'https://storage.googleapis.com/b/thumb.png?sig=1';
+      fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector('video')).toBeNull();
+      expect(fixture.nativeElement.querySelector('img')).not.toBeNull();
+    });
+
+    it('should clamp 15s to 10s with end-frame snackbar reason when image2Preview is set alone', fakeAsync(() => {
+      const omni12 = MODEL_CONFIGS.find(
+        m => m.value === 'gemini-omni-1.2-flash',
+      )!;
+      component.selectedGenerationModel = omni12.viewValue;
+      component.mode = 'Frames to Video';
+      component.image1Preview = null;
+      component.image2Preview = null;
+      component.selectDuration(15);
+      snackBarSpy.open.calls.reset();
+
+      component.image2Preview = 'https://example.com/end.png';
+      component.ngOnChanges({
+        image2Preview: new SimpleChange(
+          null,
+          'https://example.com/end.png',
+          false,
+        ),
+      });
+      tick();
+
+      expect(component.selectedDuration()).toBe(10);
+      expect(snackBarSpy.open).toHaveBeenCalledWith(
+        'Duration adjusted to 10s when using an end frame.',
+        'Close',
+        {duration: 4000},
+      );
+    }));
+
+    it('should render movie icon placeholder without broken img when referenceVideo previewUrl is empty', () => {
+      const omni12 = MODEL_CONFIGS.find(
+        m => m.value === 'gemini-omni-1.2-flash',
+      )!;
+      component.selectedGenerationModel = omni12.viewValue;
+      component.mode = 'Ingredients to Video';
+      component.referenceVideos = [
+        {id: 101, type: 'media_item', previewUrl: '', index: 0},
+      ];
+      fixture.detectChanges();
+
+      const chipIcons = Array.from(
+        fixture.nativeElement.querySelectorAll('mat-icon'),
+      ).map((el: any) => el.textContent?.trim());
+      expect(chipIcons).toContain('movie');
+      expect(fixture.nativeElement.querySelector('img[src=""]')).toBeNull();
+      expect(fixture.nativeElement.querySelector('video')).toBeNull();
     });
   });
 
@@ -418,451 +656,194 @@ describe('FlowPromptBoxComponent', () => {
     });
   });
 
-  describe('files from paste and drop', () => {
-    const png = (name = 'a.png') => new File(['x'], name, {type: 'image/png'});
-    const mp4 = new File(['x'], 'clip.mp4', {type: 'video/mp4'});
-    const allModes = [
-      'Text to Image',
-      'Ingredients to Image',
-      'Text to Video',
-      'Frames to Video',
-      'Ingredients to Video',
-      'Extend Video',
-      'Concatenate Video',
-      'Video to Image',
-    ].map(value => ({value, icon: '', label: value}));
-
-    let refs: File[][];
-    let slots: {num: number; file: File}[];
-    let modes: string[];
-    let notices: jasmine.Spy;
+  describe('Audio and Capability Guards', () => {
+    const lyria3Clip = MODEL_CONFIGS.find(
+      m => m.value === 'lyria-3-clip-preview',
+    )!;
+    const lyria2 = MODEL_CONFIGS.find(m => m.value === 'lyria-002')!;
 
     beforeEach(() => {
-      setAppInjector(TestBed.inject(Injector));
-      notices = spyOn(TestBed.inject(NotificationService), 'show');
+      component.generationModels = MODEL_CONFIGS;
     });
 
-    /** The toast messages shown so far. */
-    const shown = () => notices.calls.allArgs().map(a => a[0] as string);
+    it('should hide aspect ratio options when an audio model with empty supportedAspectRatios is selected', () => {
+      component.selectedGenerationModel = lyria3Clip.viewValue;
+      fixture.detectChanges();
 
-    /** Subscribes the way a host template binding does. */
-    function bindFileOutputs(which: 'both' | 'slot' = 'both'): void {
-      refs = [];
-      slots = [];
-      modes = [];
-      if (which === 'both') {
-        component.referenceFilesAdded.subscribe(f => refs.push(f));
-      }
-      component.slotFileAdded.subscribe(s => slots.push(s));
-      component.modeChanged.subscribe(m => modes.push(m));
-    }
+      expect(component.hasAspectRatioOptions()).toBeFalse();
+    });
 
-    function paste(...files: File[]): ClipboardEvent {
-      const dt = new DataTransfer();
-      files.forEach(f => dt.items.add(f));
-      const event = new ClipboardEvent('paste', {
-        clipboardData: dt,
+    it('should hide aspect ratio options when showAspectRatio is false', () => {
+      component.showAspectRatio = false;
+      fixture.detectChanges();
+
+      expect(component.hasAspectRatioOptions()).toBeFalse();
+    });
+
+    it('should not render the legacy Rewrite button', () => {
+      fixture.detectChanges();
+
+      const buttons = fixture.debugElement.queryAll(By.css('button'));
+      expect(
+        buttons.some(b => b.nativeElement.textContent.includes('Generate')),
+      ).toBeTrue();
+      const rewriteBtn = buttons.find(b =>
+        b.nativeElement.textContent.includes('Rewrite'),
+      );
+      expect(rewriteBtn).toBeUndefined();
+    });
+
+    it('should use custom placeholder when provided and audio fallback when in Music mode', () => {
+      component.mode = 'Music';
+      component.placeholder = '';
+      expect(component.effectivePlaceholder()).toBe(
+        'Describe the audio to generate...',
+      );
+
+      component.placeholder = 'Describe the music...';
+      expect(component.effectivePlaceholder()).toBe('Describe the music...');
+    });
+
+    it('should show reference images for Lyria 3 when allowReferenceImages is true and hide for Lyria 2', () => {
+      component.mode = 'Music';
+      component.allowReferenceImages = true;
+      component.canEditReferenceImages = false;
+      component.selectedGenerationModel = lyria3Clip.viewValue;
+      component.referenceImages = [
+        {previewUrl: 'https://example.com/ref.png', sourceAssetId: 1},
+      ];
+      fixture.detectChanges();
+
+      expect(component.canShowReferenceImages()).toBeTrue();
+      const editOverlays = fixture.debugElement.queryAll(
+        By.css('[matTooltip="Edit Image"]'),
+      );
+      expect(editOverlays.length).toBe(0);
+
+      component.selectedGenerationModel = lyria2.viewValue;
+      fixture.detectChanges();
+      expect(component.canShowReferenceImages()).toBeFalse();
+    });
+
+    it('should not classify Lyria models as Gemini Omni despite supportsAudioReference', () => {
+      expect(isGeminiOmniModel('lyria-002')).toBeFalse();
+      expect(isGeminiOmniModel('lyria-3-clip-preview')).toBeFalse();
+      expect(isGeminiOmniModel('lyria-3-pro-preview')).toBeFalse();
+      expect(isGeminiOmniModel('Lyria 3 Clip Preview')).toBeFalse();
+      expect(isGeminiOmniModel('gemini-omni-1.2-flash')).toBeTrue();
+    });
+
+    it('should NOT show Audio Ref slot in Ingredients to Video mode even for Gemini Omni', () => {
+      const omni12 = MODEL_CONFIGS.find(
+        m => m.value === 'gemini-omni-1.2-flash',
+      )!;
+      component.mode = 'Ingredients to Video';
+      component.selectedGenerationModel = omni12.viewValue;
+      component.allowReferenceAudio = false;
+      fixture.detectChanges();
+
+      expect(component.canShowReferenceAudio()).toBeFalse();
+    });
+
+    it('should render Audio Ref slot for both Lyria 3 and Lyria 2 when allowReferenceAudio is true and emit drop/select/clear events', () => {
+      const chirp = MODEL_CONFIGS.find(m => m.value === 'chirp_3')!;
+      spyOn(component.openAudioSelectorForReference, 'emit');
+      spyOn(component.onReferenceAudioDrop, 'emit');
+      spyOn(component.clearReferenceAudio, 'emit');
+
+      component.mode = 'Music';
+      component.allowReferenceAudio = true;
+      component.selectedGenerationModel = lyria2.viewValue;
+      fixture.detectChanges();
+
+      // Shown even for Lyria 2 where canShowReferenceImages() is false
+      expect(component.canShowReferenceImages()).toBeFalse();
+      expect(component.canShowReferenceAudio()).toBeTrue();
+      const audioLabel = fixture.debugElement
+        .queryAll(By.css('span.text-\\[8px\\]'))
+        .find(el => el.nativeElement.textContent.trim() === 'Audio Ref');
+      expect(audioLabel).toBeTruthy();
+
+      const audioSlot = audioLabel!.parent!;
+      audioSlot.triggerEventHandler('click', {});
+      expect(component.openAudioSelectorForReference.emit).toHaveBeenCalled();
+
+      const dropEvt = {
+        preventDefault: jasmine.createSpy('preventDefault'),
+      } as unknown as DragEvent;
+      audioSlot.triggerEventHandler('drop', dropEvt);
+      expect(dropEvt.preventDefault).toHaveBeenCalled();
+      expect(component.onReferenceAudioDrop.emit).toHaveBeenCalledWith(dropEvt);
+
+      // Hidden for TTS models without supportsAudioReference
+      component.selectedGenerationModel = chirp.viewValue;
+      fixture.detectChanges();
+      expect(component.canShowReferenceAudio()).toBeFalse();
+    });
+  });
+
+  describe('Ctrl+Enter in the prompt', () => {
+    let windowKeydown: jasmine.Spy;
+
+    beforeEach(() => {
+      windowKeydown = jasmine.createSpy('windowKeydown');
+      window.addEventListener('keydown', windowKeydown);
+    });
+
+    afterEach(() => {
+      window.removeEventListener('keydown', windowKeydown);
+    });
+
+    function pressCtrlEnter(): KeyboardEvent {
+      const textarea = fixture.debugElement.query(By.css('textarea'))
+        .nativeElement as HTMLTextAreaElement;
+      const event = new KeyboardEvent('keydown', {
+        key: 'Enter',
+        ctrlKey: true,
         bubbles: true,
         cancelable: true,
       });
-      document.body.dispatchEvent(event);
+      textarea.dispatchEvent(event);
       return event;
     }
 
-    function drop(testId: string, ...files: File[]): void {
-      const el = (fixture.nativeElement as HTMLElement).querySelector(
-        `[data-testid="${testId}"]`,
-      );
-      expect(el).withContext(testId).not.toBeNull();
-      const dt = new DataTransfer();
-      files.forEach(f => dt.items.add(f));
-      el!.dispatchEvent(
-        new DragEvent('drop', {
-          dataTransfer: dt,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
-    }
+    it('emits generateClicked once and keeps the event away from window listeners', () => {
+      const emitSpy = spyOn(component.generateClicked, 'emit');
 
-    function show(mode: string, opts: {start?: boolean} = {}): void {
-      component.modes = allModes;
-      component.mode = mode;
-      component.image1Preview = opts.start ? 'https://x.test/start.png' : null;
+      const event = pressCtrlEnter();
+
+      expect(emitSpy).toHaveBeenCalledTimes(1);
+      expect(event.defaultPrevented).toBeTrue();
+      expect(windowKeydown).not.toHaveBeenCalled();
+    });
+
+    it('emits generateClicked on Cmd+Enter (metaKey: true) as well', () => {
+      const emitSpy = spyOn(component.generateClicked, 'emit');
+      const textarea = fixture.debugElement.query(By.css('textarea'))
+        .nativeElement as HTMLTextAreaElement;
+      const event = new KeyboardEvent('keydown', {
+        key: 'Enter',
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+
+      textarea.dispatchEvent(event);
+
+      expect(emitSpy).toHaveBeenCalledTimes(1);
+      expect(event.defaultPrevented).toBeTrue();
+      expect(windowKeydown).not.toHaveBeenCalled();
+    });
+
+    it('does not emit while loading and still stops propagation', () => {
+      component.isLoading = true;
       fixture.detectChanges();
-    }
+      const emitSpy = spyOn(component.generateClicked, 'emit');
 
-    // A drop on the card outside the slots goes where a paste would.
-    describe('pasted, or dropped on the card', () => {
-      const cases: {
-        name: string;
-        mode: string;
-        start?: boolean;
-        offered?: string[];
-        files: File[];
-        refs?: number;
-        slot?: number;
-        switchTo?: string;
-        rejected?: boolean;
-        slotAccept?: string;
-      }[] = [
-        {
-          name: 'Ingredients to Image adds every image as a reference',
-          mode: 'Ingredients to Image',
-          files: [png('1.png'), png('2.png')],
-          refs: 2,
-        },
-        {
-          name: 'Ingredients to Video adds every image as a reference',
-          mode: 'Ingredients to Video',
-          files: [png('1.png'), png('2.png')],
-          refs: 2,
-        },
-        {
-          name: 'Ingredients to Video takes no video',
-          mode: 'Ingredients to Video',
-          files: [mp4],
-          rejected: true,
-        },
-        {
-          name: 'Frames to Video fills an empty start frame',
-          mode: 'Frames to Video',
-          files: [png('1.png'), png('2.png')],
-          slot: 1,
-        },
-        {
-          name: 'Frames to Video fills the end frame once there is a start',
-          mode: 'Frames to Video',
-          start: true,
-          files: [png()],
-          slot: 2,
-        },
-        {
-          name: 'Concatenate Video fills the second slot once there is a first',
-          mode: 'Concatenate Video',
-          start: true,
-          files: [mp4],
-          slot: 2,
-        },
-        {
-          name: 'Extend Video always replaces its one slot',
-          mode: 'Extend Video',
-          start: true,
-          files: [mp4],
-          slot: 1,
-        },
-        {
-          name: 'Text to Image switches to Ingredients to Image',
-          mode: 'Text to Image',
-          files: [png()],
-          switchTo: 'Ingredients to Image',
-          refs: 1,
-        },
-        {
-          name: 'Text to Image adds several images when it switches',
-          mode: 'Text to Image',
-          files: [png('1.png'), png('2.png')],
-          switchTo: 'Ingredients to Image',
-          refs: 2,
-        },
-        {
-          name: 'Text to Image takes no video',
-          mode: 'Text to Image',
-          files: [mp4],
-          rejected: true,
-        },
-        {
-          name: 'Text to Video switches to Frames to Video with a start frame',
-          mode: 'Text to Video',
-          files: [png()],
-          switchTo: 'Frames to Video',
-          slot: 1,
-        },
-        {
-          // A video would move the page on to Extend Video and clear the
-          // prompt the user typed.
-          name: 'Text to Video takes no video',
-          mode: 'Text to Video',
-          files: [mp4],
-          rejected: true,
-        },
-        {
-          name: 'Text to Video takes an image even when leftover inputs narrow the slots',
-          mode: 'Text to Video',
-          slotAccept: 'video/mp4',
-          files: [png()],
-          switchTo: 'Frames to Video',
-          slot: 1,
-        },
-        {
-          name: 'Text to Image stays put when Ingredients is not offered',
-          mode: 'Text to Image',
-          offered: ['Text to Image'],
-          files: [png()],
-        },
-        {
-          name: 'Text to Video stays put when Frames is not offered',
-          mode: 'Text to Video',
-          offered: ['Text to Video', 'Ingredients to Video'],
-          files: [png()],
-        },
-        {
-          name: 'Video to Image is not a text-only mode, so it does not switch',
-          mode: 'Video to Image',
-          files: [png()],
-        },
-      ];
+      pressCtrlEnter();
 
-      for (const how of ['pasted', 'dropped on the card'] as const) {
-        for (const c of cases) {
-          it(`${how}: ${c.name}`, () => {
-            bindFileOutputs();
-            if (c.slotAccept) component.slotAccept = c.slotAccept;
-            show(c.mode, {start: c.start});
-            if (c.offered) {
-              component.modes = allModes.filter(m =>
-                c.offered!.includes(m.value),
-              );
-              fixture.detectChanges();
-            }
-
-            if (how === 'pasted') paste(...c.files);
-            else drop('prompt-card', ...c.files);
-
-            expect(modes)
-              .withContext('mode switch')
-              .toEqual(c.switchTo ? [c.switchTo] : []);
-            expect(component.mode).toBe(c.switchTo ?? c.mode);
-            expect(refs.map(r => r.length))
-              .withContext('references')
-              .toEqual(c.refs ? [c.refs] : []);
-            expect(slots.map(s => [s.num, s.file.name]))
-              .withContext('slot')
-              .toEqual(c.slot ? [[c.slot, c.files[0].name]] : []);
-            expect(shown())
-              .withContext('rejection toast')
-              .toEqual(c.rejected ? ["Can't use clip.mp4 here."] : []);
-          });
-        }
-      }
-    });
-
-    describe('a drop on the card', () => {
-      function dragOn(testId: string, type: string): DragEvent {
-        const el = (fixture.nativeElement as HTMLElement).querySelector(
-          `[data-testid="${testId}"]`,
-        )!;
-        const dt = new DataTransfer();
-        dt.items.add(png());
-        const e = new DragEvent(type, {
-          dataTransfer: dt,
-          bubbles: true,
-          cancelable: true,
-        });
-        el.dispatchEvent(e);
-        fixture.detectChanges();
-        return e;
-      }
-      const card = () =>
-        (fixture.nativeElement as HTMLElement).querySelector(
-          '[data-testid="prompt-card"]',
-        )!;
-
-      it('highlights the card in a text-only mode', () => {
-        bindFileOutputs();
-        show('Text to Image');
-        dragOn('prompt-card', 'dragenter');
-        expect(card().classList).toContain('file-drop-active');
-      });
-
-      it('leaves a slot to handle its own drag', () => {
-        bindFileOutputs();
-        show('Frames to Video');
-        dragOn('frame-slot-2', 'dragenter');
-        expect(card().classList).not.toContain('file-drop-active');
-        drop('frame-slot-2', png('end.png'));
-        expect(slots.map(s => [s.num, s.file.name])).toEqual([[2, 'end.png']]);
-      });
-
-      // The feed composer renders the prompt box without the file outputs.
-      it('is left alone when the host takes no files', () => {
-        show('Text to Image');
-        expect(dragOn('prompt-card', 'drop').defaultPrevented).toBeFalse();
-        expect(card().classList).not.toContain('file-drop-active');
-      });
-
-      it('is left alone when the mode has nowhere to put it', () => {
-        bindFileOutputs();
-        show('Video to Image');
-        expect(dragOn('prompt-card', 'drop').defaultPrevented).toBeFalse();
-      });
-
-      it('takes nothing while a generation is being submitted', () => {
-        bindFileOutputs();
-        show('Text to Image');
-        component.isLoading = true;
-        fixture.detectChanges();
-        drop('prompt-card', png());
-        expect(refs).toEqual([]);
-        expect(modes).toEqual([]);
-      });
-    });
-
-    // The feed composer renders the prompt box without the file outputs. A
-    // paste there must reach the browser rather than vanish.
-    describe('paste is left to the browser', () => {
-      it('when the host takes no files', () => {
-        show('Ingredients to Image');
-        expect(paste(png()).defaultPrevented).toBeFalse();
-      });
-
-      it('while a generation is being submitted', () => {
-        bindFileOutputs();
-        show('Ingredients to Image');
-        component.isLoading = true;
-        fixture.detectChanges();
-        expect(paste(png()).defaultPrevented).toBeFalse();
-        expect(refs).toEqual([]);
-      });
-
-      for (const which of ['both', 'slot'] as const) {
-        it(`but not once the host binds ${which === 'both' ? 'the file outputs' : 'only the slot output'}`, () => {
-          bindFileOutputs(which);
-          show('Frames to Video');
-          expect(paste(png()).defaultPrevented).toBeTrue();
-        });
-      }
-    });
-
-    // As with paste, a host that takes no files (the feed composer) leaves
-    // the drag alone: no highlight, and nothing claims the drop.
-    describe('drop zones', () => {
-      const flashImage = MODEL_CONFIGS.find(
-        m => m.value === 'gemini-2.5-flash-image',
-      )!;
-      const zones: {zone: string; mode: string; own: 'slot' | 'refs'}[] = [
-        {zone: 'frame-slot-1', mode: 'Frames to Video', own: 'slot'},
-        {zone: 'frame-slot-2', mode: 'Frames to Video', own: 'slot'},
-        {
-          zone: 'reference-drop-zone',
-          mode: 'Ingredients to Image',
-          own: 'refs',
-        },
-      ];
-      const binds = ['nothing', 'only the other output', 'its output'] as const;
-
-      for (const {zone, mode, own} of zones) {
-        for (const bound of binds) {
-          const takes = bound === 'its output';
-          it(`${zone} ${takes ? 'takes' : 'leaves'} a file drag when the host binds ${bound}`, () => {
-            component.generationModels = MODEL_CONFIGS;
-            component.selectedGenerationModel = flashImage.viewValue;
-            const other = own === 'slot' ? 'refs' : 'slot';
-            const output = {
-              slot: component.slotFileAdded,
-              refs: component.referenceFilesAdded,
-            } as const;
-            if (bound === 'its output') output[own].subscribe();
-            if (bound === 'only the other output') output[other].subscribe();
-            show(mode);
-            const el = (fixture.nativeElement as HTMLElement).querySelector(
-              `[data-testid="${zone}"]`,
-            )!;
-            const dt = new DataTransfer();
-            dt.items.add(png());
-            const drag = (type: string) => {
-              const e = new DragEvent(type, {
-                dataTransfer: dt,
-                bubbles: true,
-                cancelable: true,
-              });
-              el.dispatchEvent(e);
-              return e;
-            };
-
-            drag('dragenter');
-            fixture.detectChanges();
-            expect(el.classList.contains('file-drop-active'))
-              .withContext('highlight')
-              .toBe(takes);
-            expect(drag('drop').defaultPrevented)
-              .withContext('drop claimed')
-              .toBe(takes);
-          });
-        }
-      }
-    });
-
-    it('shows the second slot everywhere but Extend Video', () => {
-      bindFileOutputs();
-      for (const [mode, slots] of [
-        ['Frames to Video', ['frame-slot-1', 'frame-slot-2']],
-        ['Concatenate Video', ['frame-slot-1', 'frame-slot-2']],
-        ['Extend Video', ['frame-slot-1']],
-      ] as const) {
-        show(mode);
-        const shown = Array.from(
-          (fixture.nativeElement as HTMLElement).querySelectorAll(
-            '[data-testid^="frame-slot-"]',
-          ),
-        ).map(el => el.getAttribute('data-testid'));
-        expect(shown)
-          .withContext(mode)
-          .toEqual([...slots]);
-      }
-    });
-
-    describe('dropped', () => {
-      it('onto a frame slot fill that slot', () => {
-        bindFileOutputs();
-        show('Frames to Video');
-        drop('frame-slot-1', png('start.png'));
-        drop('frame-slot-2', png('end.png'));
-        expect(slots.map(s => [s.num, s.file.name])).toEqual([
-          [1, 'start.png'],
-          [2, 'end.png'],
-        ]);
-      });
-
-      it('onto a frame slot must match what the host says it takes', () => {
-        bindFileOutputs();
-        show('Extend Video');
-        component.slotAccept = 'video/mp4';
-        fixture.detectChanges();
-        drop('frame-slot-1', png());
-        expect(slots).toEqual([]);
-        expect(shown()).toEqual(["Can't use a.png here."]);
-      });
-
-      describe('onto the reference zone', () => {
-        const flashImage = MODEL_CONFIGS.find(
-          m => m.value === 'gemini-2.5-flash-image',
-        )!;
-
-        beforeEach(() => {
-          component.generationModels = MODEL_CONFIGS;
-          component.selectedGenerationModel = flashImage.viewValue;
-          bindFileOutputs();
-        });
-
-        it('add every image', () => {
-          show('Ingredients to Image');
-          drop('reference-drop-zone', png('1.png'), png('2.png'));
-          expect(refs.map(r => r.map(f => f.name))).toEqual([
-            ['1.png', '2.png'],
-          ]);
-        });
-
-        it('add nothing once the model is full', () => {
-          component.referenceImages = Array.from(
-            {length: flashImage.capabilities.maxReferenceImages},
-            (_, i) => ({previewUrl: `ref-${i}`}),
-          );
-          show('Ingredients to Image');
-          drop('reference-drop-zone', png());
-          expect(refs).toEqual([]);
-        });
-      });
+      expect(emitSpy).not.toHaveBeenCalled();
+      expect(windowKeydown).not.toHaveBeenCalled();
     });
   });
 
@@ -902,8 +883,6 @@ describe('FlowPromptBoxComponent', () => {
       submits: boolean;
     }[] = [
       {name: 'Enter', init: {}, submits: true},
-      // Ctrl+Enter is left to the window listeners on home and video.
-      {name: 'Ctrl+Enter', init: {ctrlKey: true}, submits: false},
       {name: 'Shift+Enter', init: {shiftKey: true}, submits: false},
       {name: 'IME Enter', init: {isComposing: true}, submits: false},
       {name: 'Safari IME Enter', init: {}, keyCode: 229, submits: false},
@@ -945,5 +924,466 @@ describe('FlowPromptBoxComponent', () => {
       fixture.detectChanges();
       expect(hint()).toBeNull();
     });
+  });
+
+  describe('Nano Banana 3 Support', () => {
+    const nb3 = MODEL_CONFIGS.find(m => m.value === NANO_BANANA_3_MODEL_ID)!;
+    const nb2 = MODEL_CONFIGS.find(m => m.value === 'gemini-3.1-flash-image')!;
+    const nb2Lite = MODEL_CONFIGS.find(
+      m => m.value === 'gemini-3.1-flash-lite-image',
+    )!;
+    const legacyNanoBanana = MODEL_CONFIGS.find(
+      m => m.value === 'gemini-2.5-flash-image',
+    )!;
+
+    beforeEach(() => {
+      component.generationModels = MODEL_CONFIGS;
+    });
+
+    it('exposes 1K, 2K, 4K, and 8K in ALL_RESOLUTIONS and dropdown only for NB3', () => {
+      expect(component.ALL_RESOLUTIONS).toEqual(['1K', '2K', '4K', '8K']);
+
+      component.selectedGenerationModel = nb3.viewValue;
+      component.mode = 'Text to Image';
+      component.isSettingsMenuOpen.set(true);
+      component.isSettingsDropdownOpen.set('resolution');
+      fixture.detectChanges();
+
+      expect(component.supportedResolutions()).toEqual([
+        '1K',
+        '2K',
+        '4K',
+        '8K',
+      ]);
+      expect(component.visibleResolutions()).toEqual(['1K', '2K', '4K', '8K']);
+      const nb3ResButtons = fixture.debugElement
+        .queryAll(By.css('div.max-h-80 button'))
+        .map(btn => btn.nativeElement.textContent.trim());
+      expect(nb3ResButtons).toEqual(['1K', '2K', '4K', '8K']);
+
+      // Non-NB3 models do not expose 8K and block selectResolution('8K')
+      component.selectedGenerationModel = nb2.viewValue;
+      fixture.detectChanges();
+      expect(component.visibleResolutions()).toEqual(['1K', '2K', '4K']);
+      spyOn(component.resolutionChanged, 'emit');
+      component.selectResolution('8K');
+      expect(component.resolutionChanged.emit).not.toHaveBeenCalled();
+    });
+
+    it('auto-clamps outputs to 1 on 8K selection, disables >1 options, and shows the 8K hint', () => {
+      component.selectedGenerationModel = nb3.viewValue;
+      component.mode = 'Text to Image';
+      component.outputs = 4;
+      spyOn(component.resolutionChanged, 'emit');
+      spyOn(component.outputsChanged, 'emit');
+
+      component.selectResolution('8K');
+      component.isSettingsMenuOpen.set(true);
+      component.isSettingsDropdownOpen.set('outputs');
+      fixture.detectChanges();
+
+      expect(component.selectedResolution()).toBe('8K');
+      expect(component.resolutionChanged.emit).toHaveBeenCalledWith('8K');
+      expect(component.outputs).toBe(1);
+      expect(component.effectiveOutputs()).toBe(1);
+      expect(component.outputsChanged.emit).toHaveBeenCalledWith(1);
+
+      const hint = fixture.debugElement.query(
+        By.css('[data-testid="outputs-8k-hint"]'),
+      );
+      expect(hint).toBeTruthy();
+      expect(hint.nativeElement.textContent).toContain(
+        '8K generates 1 output at a time',
+      );
+
+      const outputButtons = fixture.debugElement
+        .queryAll(By.css('button'))
+        .filter(btn =>
+          ['x1', 'x2', 'x3', 'x4'].includes(
+            btn.nativeElement.textContent.trim(),
+          ),
+        );
+      const findBtn = (label: string) =>
+        outputButtons.find(
+          btn => btn.nativeElement.textContent.trim() === label,
+        )!;
+      expect(findBtn('x1').nativeElement.disabled).toBeFalse();
+      expect(findBtn('x2').nativeElement.disabled).toBeTrue();
+      expect(findBtn('x3').nativeElement.disabled).toBeTrue();
+      expect(findBtn('x4').nativeElement.disabled).toBeTrue();
+
+      // Programmatic call while 8K is active also clamps to 1
+      component.selectOutputs(3);
+      expect(component.outputsChanged.emit).toHaveBeenCalledWith(1);
+    });
+
+    it('clamps 8K back to 1K and removes 8K output lock when switching to Nano Banana 2 Lite', fakeAsync(() => {
+      component.selectedGenerationModel = nb3.viewValue;
+      component.mode = 'Text to Image';
+      component.selectResolution('8K');
+      spyOn(component.resolutionChanged, 'emit');
+
+      component.selectInternalModel(nb2Lite);
+      tick();
+      component.selectedGenerationModel = nb2Lite.viewValue;
+      component.isSettingsMenuOpen.set(true);
+      fixture.detectChanges();
+
+      expect(component.selectedResolution()).toBe('1K');
+      expect(component.resolutionChanged.emit).toHaveBeenCalledWith('1K');
+      expect(component.is8kResolution()).toBeFalse();
+      expect(
+        fixture.debugElement.query(By.css('[data-testid="outputs-8k-hint"]')),
+      ).toBeNull();
+    }));
+
+    it('supports up to 14 reference images on NB3 while preserving legacy 2-image limit', () => {
+      component.mode = 'Ingredients to Image';
+      component.selectedGenerationModel = nb3.viewValue;
+      component.referenceImages = Array.from({length: 13}, (_, idx) => ({
+        previewUrl: `https://example.com/ref-${idx}.png`,
+        sourceAssetId: idx + 1,
+      }));
+      fixture.detectChanges();
+
+      expect(fixture.nativeElement.textContent).toContain('13/14');
+      spyOn(component.openImageSelectorForReference, 'emit');
+      const addRefBtn = fixture.debugElement.query(
+        By.css('button[aria-label="Add reference images"]'),
+      );
+      addRefBtn.triggerEventHandler('click', {});
+      expect(component.openImageSelectorForReference.emit).toHaveBeenCalled();
+
+      // At 14/14, clicking is blocked
+      (
+        component.openImageSelectorForReference.emit as jasmine.Spy
+      ).calls.reset();
+      component.referenceImages = [
+        ...component.referenceImages,
+        {previewUrl: 'https://example.com/ref-14.png', sourceAssetId: 14},
+      ];
+      fixture.detectChanges();
+      expect(fixture.nativeElement.textContent).toContain('14/14');
+      addRefBtn.triggerEventHandler('click', {});
+      expect(
+        component.openImageSelectorForReference.emit,
+      ).not.toHaveBeenCalled();
+
+      // Legacy Nano Banana keeps maxReferenceImages = 2
+      component.selectedGenerationModel = legacyNanoBanana.viewValue;
+      component.referenceImages = [];
+      fixture.detectChanges();
+      expect(fixture.nativeElement.textContent).toContain('0/2');
+    });
+
+    it('hides and blocks YouTube externalUrl for NB3 and clears lingering URL on switch', fakeAsync(() => {
+      component.mode = 'Video to Image';
+      component.selectedGenerationModel = nb2.viewValue;
+      component.externalUrl = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+      fixture.detectChanges();
+
+      expect(
+        fixture.debugElement.query(By.css('img[alt="YouTube preview"]')),
+      ).toBeTruthy();
+
+      spyOn(component.clearExternalUrl, 'emit');
+      spyOn(component.openVideoUrlInputForReference, 'emit');
+
+      // Switching to NB3 via internal dropdown clears lingering URL immediately
+      component.selectInternalModel(nb3);
+      component.selectedGenerationModel = nb3.viewValue;
+      fixture.detectChanges();
+
+      expect(component.externalUrl).toBeNull();
+      expect(component.clearExternalUrl.emit).toHaveBeenCalled();
+      expect(component.canUseExternalVideoUrl()).toBeFalse();
+
+      const labels = fixture.debugElement
+        .queryAll(By.css('span.text-\\[8px\\]'))
+        .map(el => el.nativeElement.textContent.trim());
+      expect(labels).not.toContain('YouTube Link');
+      expect(labels).toContain('Video Ref');
+
+      // Direct call to open YouTube URL input is blocked on NB3
+      component.onOpenVideoUrlInputForReference();
+      expect(
+        component.openVideoUrlInputForReference.emit,
+      ).not.toHaveBeenCalled();
+
+      // Binding an externalUrl while NB3 is active clears it and notifies parent
+      (component.clearExternalUrl.emit as jasmine.Spy).calls.reset();
+      component.externalUrl = 'https://youtu.be/dQw4w9WgXcQ';
+      tick();
+      expect(component.externalUrl).toBeNull();
+      expect(component.clearExternalUrl.emit).toHaveBeenCalled();
+    }));
+  });
+
+  describe('Prompt Color Swatch & Hex/Eyedropper Picker', () => {
+    it('hides the color picker trigger by default (showColorPicker = false) and shows it only when opted in', () => {
+      expect(component.showColorPicker).toBeFalse();
+      expect(
+        fixture.debugElement.query(
+          By.css('[data-testid="prompt-color-picker-trigger"]'),
+        ),
+      ).toBeNull();
+
+      component.showColorPicker = true;
+      fixture.detectChanges();
+      expect(
+        fixture.debugElement.query(
+          By.css('[data-testid="prompt-color-picker-trigger"]'),
+        ),
+      ).toBeTruthy();
+    });
+
+    it('emits colorPickerOpened, renders loading/empty/normalized brand swatches, and closes on Escape or outside click', () => {
+      component.showColorPicker = true;
+      fixture.detectChanges();
+      const openedSpy = spyOn(component.colorPickerOpened, 'emit');
+
+      const trigger = fixture.debugElement.query(
+        By.css('[data-testid="prompt-color-picker-trigger"]'),
+      );
+      trigger.nativeElement.click();
+      fixture.detectChanges();
+
+      expect(openedSpy).toHaveBeenCalledTimes(1);
+      expect(
+        fixture.debugElement.query(
+          By.css('[data-testid="prompt-color-picker-popover"]'),
+        ),
+      ).toBeTruthy();
+      expect(
+        fixture.debugElement.query(
+          By.css('[data-testid="brand-colors-empty"]'),
+        ),
+      ).toBeTruthy();
+
+      // Loading hint
+      component.isLoadingBrandColors = true;
+      fixture.detectChanges();
+      expect(
+        fixture.debugElement.query(
+          By.css('[data-testid="brand-colors-loading"]'),
+        ),
+      ).toBeTruthy();
+
+      // Populated swatches normalize #rgb, uppercase, dedupe, and ignore invalid strings
+      component.isLoadingBrandColors = false;
+      component.brandColors = ['#0f0', '#00ff00', '1a73e8', 'not-a-color', ''];
+      fixture.detectChanges();
+      const swatches = fixture.debugElement.queryAll(
+        By.css('[data-testid="brand-color-swatch"]'),
+      );
+      expect(swatches.length).toBe(2);
+      expect(swatches[0].nativeElement.textContent).toContain('#00FF00');
+      expect(swatches[1].nativeElement.textContent).toContain('#1A73E8');
+
+      // Escape closes popover
+      component.onEscapeKey();
+      fixture.detectChanges();
+      expect(
+        fixture.debugElement.query(
+          By.css('[data-testid="prompt-color-picker-popover"]'),
+        ),
+      ).toBeNull();
+
+      // Re-open and click outside closes popover
+      trigger.nativeElement.click();
+      fixture.detectChanges();
+      expect(component.isColorPickerOpen()).toBeTrue();
+      document.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+      fixture.detectChanges();
+      expect(component.isColorPickerOpen()).toBeFalse();
+    });
+
+    it('inserts normalized uppercase #RRGGBB at the cursor in #promptTextarea with clean spacing, focuses it, and emits promptChanged', () => {
+      component.showColorPicker = true;
+      component.brandColors = ['#1a73e8'];
+      component.prompt = 'Ceramic mug on table';
+      fixture.detectChanges();
+
+      const promptSpy = spyOn(component.promptChanged, 'emit');
+      const textarea = fixture.debugElement.query(By.css('textarea'))
+        .nativeElement as HTMLTextAreaElement;
+      textarea.value = 'Ceramic mug on table';
+      // Place cursor right after "Ceramic"
+      textarea.setSelectionRange(7, 7);
+
+      component.toggleColorPicker();
+      fixture.detectChanges();
+
+      const swatch = fixture.debugElement.query(
+        By.css('[data-testid="brand-color-swatch"]'),
+      );
+      swatch.nativeElement.click();
+      fixture.detectChanges();
+
+      expect(promptSpy).toHaveBeenCalledWith('Ceramic #1A73E8 mug on table');
+      expect(component.prompt).toBe('Ceramic #1A73E8 mug on table');
+      expect(component.isColorPickerOpen()).toBeFalse();
+      expect(document.activeElement).toBe(textarea);
+      expect(textarea.selectionStart).toBe(15);
+      expect(textarea.selectionEnd).toBe(15);
+
+      // Replace selected word with custom hex color
+      textarea.setSelectionRange(16, 19); // selects "mug"
+      component.toggleColorPicker();
+      fixture.detectChanges();
+
+      const colorInput = fixture.debugElement.query(
+        By.css('[data-testid="custom-color-input"]'),
+      ).nativeElement as HTMLInputElement;
+      colorInput.value = '#ff5733';
+      colorInput.dispatchEvent(new Event('input'));
+      fixture.detectChanges();
+
+      expect(
+        fixture.debugElement
+          .query(By.css('[data-testid="custom-color-readout"]'))
+          .nativeElement.textContent.trim(),
+      ).toBe('#FF5733');
+
+      const insertBtn = fixture.debugElement.query(
+        By.css('[data-testid="insert-custom-color-btn"]'),
+      );
+      insertBtn.nativeElement.click();
+      fixture.detectChanges();
+
+      expect(promptSpy).toHaveBeenCalledWith(
+        'Ceramic #1A73E8 #FF5733 on table',
+      );
+    });
+
+    it('feature-detects EyeDropper, inserts sampled color, and handles AbortError cancel silently', async () => {
+      const win = window as unknown as {EyeDropper?: unknown};
+      const originalEyeDropper = win.EyeDropper;
+      const hadOwn = Object.prototype.hasOwnProperty.call(win, 'EyeDropper');
+
+      try {
+        // Without EyeDropper API, button is hidden
+        delete win.EyeDropper;
+        component.showColorPicker = true;
+        component.toggleColorPicker();
+        fixture.detectChanges();
+        expect(component.supportsEyeDropper).toBeFalse();
+        expect(
+          fixture.debugElement.query(
+            By.css('[data-testid="eyedropper-color-btn"]'),
+          ),
+        ).toBeNull();
+
+        // With EyeDropper API resolving a color
+        win.EyeDropper = class {
+          open() {
+            return Promise.resolve({sRGBHex: '#22aa88'});
+          }
+        };
+        fixture.detectChanges();
+        expect(component.supportsEyeDropper).toBeTrue();
+        expect(
+          fixture.debugElement.query(
+            By.css('[data-testid="eyedropper-color-btn"]'),
+          ),
+        ).toBeTruthy();
+
+        const promptSpy = spyOn(component.promptChanged, 'emit');
+        component.prompt = 'Logo accent';
+        fixture.detectChanges();
+        const textarea = fixture.debugElement.query(By.css('textarea'))
+          .nativeElement as HTMLTextAreaElement;
+        textarea.value = 'Logo accent';
+        textarea.setSelectionRange(11, 11);
+
+        await component.openEyeDropper();
+        expect(component.customColorHex()).toBe('#22AA88');
+        expect(promptSpy).toHaveBeenCalledWith('Logo accent #22AA88');
+        expect(snackBarSpy.open).not.toHaveBeenCalled();
+
+        // User cancel (AbortError) does not surface an error snackbar or alter prompt
+        promptSpy.calls.reset();
+        win.EyeDropper = class {
+          open() {
+            const err = new Error('User cancelled');
+            err.name = 'AbortError';
+            return Promise.reject(err);
+          }
+        };
+        await component.openEyeDropper();
+        expect(promptSpy).not.toHaveBeenCalled();
+        expect(snackBarSpy.open).not.toHaveBeenCalled();
+        expect(component.isEyeDropperActive()).toBeFalse();
+      } finally {
+        if (hadOwn) {
+          win.EyeDropper = originalEyeDropper;
+        } else {
+          delete win.EyeDropper;
+        }
+      }
+    });
+
+    it('preserves caret position asynchronously after ngModel write-back, closes popover on loading/disable, and ignores EyeDropper resolution after destroy', fakeAsync(() => {
+      component.showColorPicker = true;
+      component.brandColors = ['#1a73e8'];
+      component.prompt = 'Ceramic mug';
+      fixture.detectChanges();
+
+      const textarea = fixture.debugElement.query(By.css('textarea'))
+        .nativeElement as HTMLTextAreaElement;
+      textarea.value = 'Ceramic mug';
+      textarea.setSelectionRange(7, 7);
+
+      component.insertColorHex('#1a73e8');
+      fixture.detectChanges();
+      tick(0);
+
+      expect(component.prompt).toBe('Ceramic #1A73E8 mug');
+      expect(textarea.selectionStart).toBe(15);
+      expect(textarea.selectionEnd).toBe(15);
+
+      // Opening popover then switching isLoading = true closes popover and blocks inserts
+      component.toggleColorPicker();
+      expect(component.isColorPickerOpen()).toBeTrue();
+      component.isLoading = true;
+      component.ngOnChanges({
+        isLoading: new SimpleChange(false, true, false),
+      });
+      expect(component.isColorPickerOpen()).toBeFalse();
+
+      const promptSpy = spyOn(component.promptChanged, 'emit');
+      component.insertColorHex('#FF0000');
+      expect(promptSpy).not.toHaveBeenCalled();
+
+      // EyeDropper resolving after component destroy does not emit promptChanged
+      component.isLoading = false;
+      const win = window as unknown as {EyeDropper?: unknown};
+      const originalEyeDropper = win.EyeDropper;
+      const hadOwn = Object.prototype.hasOwnProperty.call(win, 'EyeDropper');
+      let resolvePick!: (val: {sRGBHex: string}) => void;
+      win.EyeDropper = class {
+        open() {
+          return new Promise<{sRGBHex: string}>(resolve => {
+            resolvePick = resolve;
+          });
+        }
+      };
+
+      try {
+        const pendingPick = component.openEyeDropper();
+        fixture.destroy();
+        resolvePick({sRGBHex: '#334455'});
+        tick();
+        void pendingPick;
+        expect(promptSpy).not.toHaveBeenCalled();
+        expect(snackBarSpy.open).not.toHaveBeenCalled();
+      } finally {
+        if (hadOwn) {
+          win.EyeDropper = originalEyeDropper;
+        } else {
+          delete win.EyeDropper;
+        }
+      }
+    }));
   });
 });

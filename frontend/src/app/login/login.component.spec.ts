@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-import {Injector} from '@angular/core';
 import {ComponentFixture, TestBed} from '@angular/core/testing';
 import {MatCardModule} from '@angular/material/card';
 import {MatFormFieldModule} from '@angular/material/form-field';
@@ -23,7 +22,7 @@ import {MatSnackBar} from '@angular/material/snack-bar';
 import {NoopAnimationsModule} from '@angular/platform-browser/animations';
 import {ActivatedRoute} from '@angular/router';
 import {RouterTestingModule} from '@angular/router/testing';
-import {setAppInjector} from '../app-injector';
+import {useTestBedAppInjector} from '../testing/app-injector.testing';
 import {NotificationService} from '../common/services/notification.service';
 import {AuthService} from './../common/services/auth.service';
 import {LoginComponent} from './login.component';
@@ -68,7 +67,7 @@ describe('LoginComponent', () => {
       ],
     }).compileComponents();
 
-    setAppInjector(TestBed.inject(Injector));
+    useTestBedAppInjector();
 
     fixture = TestBed.createComponent(LoginComponent);
     component = fixture.componentInstance;
@@ -95,29 +94,21 @@ describe('LoginComponent', () => {
       expect(authService.login).toHaveBeenCalledWith('/workflows/edit/7');
     });
 
-    it('rejects an absolute returnUrl and falls back home', () => {
-      queryParams = {returnUrl: 'https://evil.example.com/phish'};
+    for (const [label, returnUrl] of [
+      ['an absolute', 'https://evil.example.com/phish'],
+      ['a protocol-relative', '//evil.example.com'],
+      ['a backslash-smuggled', '/\\evil.example.com'],
+      ['a login-route', '/login?returnUrl=%2Flogin'],
+      ['a control-character', '/gallery\n/x'],
+    ]) {
+      it(`rejects ${label} returnUrl and falls back home`, () => {
+        queryParams = {returnUrl};
 
-      component.login();
+        component.login();
 
-      expect(authService.login).toHaveBeenCalledWith('/');
-    });
-
-    it('rejects a protocol-relative returnUrl', () => {
-      queryParams = {returnUrl: '//evil.example.com'};
-
-      component.login();
-
-      expect(authService.login).toHaveBeenCalledWith('/');
-    });
-
-    it('rejects a backslash-smuggled returnUrl', () => {
-      queryParams = {returnUrl: '/\\evil.example.com'};
-
-      component.login();
-
-      expect(authService.login).toHaveBeenCalledWith('/');
-    });
+        expect(authService.login).toHaveBeenCalledWith('/');
+      });
+    }
 
     it('keeps the query string on an in-app returnUrl', () => {
       queryParams = {returnUrl: '/galleries?page=2'};

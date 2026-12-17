@@ -14,10 +14,12 @@
 """Tests for Media Item Repository."""
 
 
+import logging
 import re
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy.dialects import postgresql
 
 from src.common.base_dto import GenerationModelEnum, MimeTypeEnum
 from src.common.schema.media_item_model import JobStatusEnum, MediaItem
@@ -137,6 +139,37 @@ async def test_media_repository_query_custom_model_value():
 
 
 @pytest.mark.anyio
+async def test_media_repository_update_warns_when_item_missing(caplog):
+    repo = MediaRepository(db=AsyncMock())
+
+    with patch(
+        "src.common.base_repository.BaseRepository.update",
+        AsyncMock(return_value=None),
+    ):
+        with caplog.at_level(logging.WARNING):
+            result = await repo.update(7, {"status": "completed"})
+
+    assert result is None
+    assert "Media item 7 not updated" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_media_repository_update_returns_item_without_warning(caplog):
+    repo = MediaRepository(db=AsyncMock())
+    updated_item = MagicMock()
+
+    with patch(
+        "src.common.base_repository.BaseRepository.update",
+        AsyncMock(return_value=updated_item),
+    ):
+        with caplog.at_level(logging.WARNING):
+            result = await repo.update(7, {"status": "completed"})
+
+    assert result is updated_item
+    assert "not updated" not in caplog.text
+
+
+@pytest.mark.anyio
 async def test_count_active_generations_predicates():
     """The cap is only correct if the count query filters on exactly the right
     rows, so assert on the compiled WHERE clause rather than a mocked return.
@@ -232,3 +265,31 @@ async def test_list_active_generations_matches_count_predicates():
         return re.sub(r"'\d{4}-\d\d-\d\d[^']*'", "'CUTOFF'", body)
 
     assert where_clause(list_query).startswith(where_clause(count_query))
+
+
+@pytest.mark.anyio
+async def test_count_active_generations_counts_a_batch_as_one_job():
+    """A 4-image NB3 batch writes four rows under one batch_id but takes one
+    worker, so the cap counts distinct batch_id, or the row id without one."""
+    mock_db = AsyncMock()
+    mock_result = MagicMock()
+    mock_result.scalar_one.return_value = 2
+    mock_db.execute.return_value = mock_result
+
+    count = await MediaRepository(db=mock_db).count_active_generations(
+        user_id=42, mime_type_prefix="image/"
+    )
+
+    assert count == 2
+    compiled = " ".join(
+        str(
+            mock_db.execute.call_args.args[0].compile(
+                dialect=postgresql.dialect(),
+                compile_kwargs={"literal_binds": True},
+            )
+        ).split()
+    ).lower()
+    assert (
+        "count(distinct coalesce(media_items.batch_id, "
+        "cast(media_items.id as varchar)))" in compiled
+    )

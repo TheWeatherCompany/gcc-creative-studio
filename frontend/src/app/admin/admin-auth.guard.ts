@@ -18,65 +18,68 @@ import {inject, Injectable, PLATFORM_ID} from '@angular/core';
 import {
   CanActivate,
   ActivatedRouteSnapshot,
+  Router,
   RouterStateSnapshot,
   UrlTree,
-  Router,
 } from '@angular/router';
 import {isPlatformBrowser} from '@angular/common';
 import {Observable} from 'rxjs';
+import {UserService} from '../common/services/user.service';
 import {MatSnackBar} from '@angular/material/snack-bar';
 import {AuthService} from '../common/services/auth.service';
+import {canActivateWithSilentRenewal} from '../common/services/auth-token.utils';
+import {LoadingService} from '../common/services/loading.service';
 import {handleErrorSnackbar} from '../utils/handleMessageSnackbar';
-
-const LOGIN_ROUTE = '/login';
 
 @Injectable({
   providedIn: 'root',
 })
 export class AdminAuthGuard implements CanActivate {
   private platformId = inject(PLATFORM_ID);
+  private loadingService = inject(LoadingService);
 
   constructor(
     private authService: AuthService,
-    private router: Router,
+    private userService: UserService,
     private _snackBar: MatSnackBar,
+    private router: Router,
   ) {}
 
   canActivate(
-    route: ActivatedRouteSnapshot,
+    _route: ActivatedRouteSnapshot,
     state: RouterStateSnapshot,
   ):
     | Observable<boolean | UrlTree>
     | Promise<boolean | UrlTree>
     | boolean
     | UrlTree {
-    // Vestigial: SSR was removed, so this always runs in the browser and the
-    // server-side branch below is now unreachable. Left in place for now.
     if (!isPlatformBrowser(this.platformId)) {
       // --- SERVER SIDE ---
       // Allow navigation to render the basic app shell.
       // The client will verify localStorage and redirect if necessary.
-      console.log(
-        'AuthGuard (SSR): Allowing shell render. Client will verify auth.',
-      );
       return true;
     }
 
-    // --- BROWSER SIDE ---
-    if (!this.authService.isLoggedIn()) {
-      return this.router.createUrlTree([LOGIN_ROUTE], {
-        queryParams: {returnUrl: state.url},
-      });
-    }
+    return canActivateWithSilentRenewal(
+      this.authService,
+      this.loadingService,
+      state?.url ?? '',
+      () => this.isAdmin(),
+    );
+  }
 
-    if (this.authService.isUserAdmin()) {
-      return true;
-    }
+  private isAdmin(): boolean {
+    const userDetails = this.userService.getUserDetails(); // Get user details from localStorage
+    const userEmail = userDetails?.email?.toLowerCase();
 
-    // Authenticated but not an admin. Roles come from Okta group membership,
-    // so this is a group assignment question, not a broken session: signing
-    // the user out here would be both hostile and useless.
+    if (userEmail && this.authService.isUserAdmin()) {
+      return true; // User is authenticated and email is in the allowed list
+    }
+    // User is not authenticated or not an allowed admin
     console.warn('Access denied to admin area.');
+
+    // Roles come from Okta group membership, so this is a group assignment
+    // question, not a broken session: signing the user out would not help.
     handleErrorSnackbar(
       this._snackBar,
       {
@@ -87,6 +90,8 @@ export class AdminAuthGuard implements CanActivate {
       },
       'Access Denied',
     );
-    return this.router.createUrlTree(['/']);
+
+    void this.router.navigate(['/']);
+    return false; // Prevent navigation
   }
 }

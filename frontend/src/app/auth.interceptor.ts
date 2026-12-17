@@ -14,18 +14,28 @@
  * limitations under the License.
  */
 
+import {Injectable} from '@angular/core';
 import {
+  HttpContextToken,
   HttpErrorResponse,
   HttpEvent,
   HttpHandler,
   HttpInterceptor,
   HttpRequest,
 } from '@angular/common/http';
-import {Injectable} from '@angular/core';
-import {Observable, throwError} from 'rxjs';
-import {catchError, switchMap} from 'rxjs/operators';
-import {environment} from '../environments/environment';
+import {EMPTY, Observable, throwError} from 'rxjs';
+import {catchError, defaultIfEmpty, switchMap} from 'rxjs/operators';
 import {AuthService} from './common/services/auth.service';
+import {
+  SessionSupersededError,
+  UNAUTHORIZED_ORG_DETAIL,
+  markSessionHandled,
+  renewAfterUnauthorizedWithHandling$,
+  toAuthRenewalError,
+} from './common/services/auth-token.utils';
+import {environment} from '../environments/environment';
+
+const RETRIED_AFTER_401 = new HttpContextToken<boolean>(() => false);
 
 @Injectable()
 export class AuthInterceptor implements HttpInterceptor {
@@ -35,45 +45,97 @@ export class AuthInterceptor implements HttpInterceptor {
     request: HttpRequest<unknown>,
     next: HttpHandler,
   ): Observable<HttpEvent<unknown>> {
-    // Only our own API gets the bearer token. The previous version attached
-    // it to every outbound HttpClient call, which leaked the user's token to
-    // any third-party URL the app happened to fetch.
-    if (!this.isBackendRequest(request.url)) {
+    const isBackendUrl =
+      (request.url.startsWith('/') && !request.url.startsWith('//')) ||
+      (environment.backendURL.startsWith('http') &&
+        request.url.startsWith(environment.backendURL));
+    if (!isBackendUrl || request.headers.has('Authorization')) {
       return next.handle(request);
     }
 
-    return this.authService.getApiToken$().pipe(
+    return this.authService.getValidIdentityPlatformToken$().pipe(
+      defaultIfEmpty(null),
       switchMap(token => {
-        const authorized = token
-          ? request.clone({
-              setHeaders: {Authorization: `Bearer ${token}`},
-            })
-          : request;
-        return next.handle(authorized);
+        if (!token) {
+          return EMPTY;
+        }
+        const authorizedRequest = request.clone({
+          setHeaders: {Authorization: `Bearer ${token}`},
+        });
+        return next.handle(authorizedRequest).pipe(
+          catchError(httpError => {
+            if (this.shouldRetryUnauthorized(httpError, request)) {
+              return this.retryAfterUnauthorized(
+                request,
+                next,
+                token,
+                httpError,
+              );
+            }
+            return throwError(() => httpError);
+          }),
+        );
       }),
       catchError(error => {
-        // A 401 from our own API means the token is gone or no longer
-        // accepted. Re-authenticate rather than silently signing out, so the
-        // user lands back where they were instead of on an empty login page.
-        if (error instanceof HttpErrorResponse && error.status === 401) {
-          void this.authService.login(this.currentUrl());
+        // Non-HTTP errors come from session renewal failures in AuthService.
+        if (!(error instanceof HttpErrorResponse)) {
+          const renewalError = toAuthRenewalError(error);
+          if (!(renewalError instanceof SessionSupersededError)) {
+            console.error(
+              'AuthInterceptor: Session expired and could not be renewed.',
+              renewalError.message,
+            );
+          }
+          this.authService.onSessionRenewalFailed(undefined, renewalError);
+          return throwError(() => markSessionHandled(renewalError));
         }
         return throwError(() => error);
       }),
     );
   }
 
-  private isBackendRequest(url: string): boolean {
-    // backendURL is absolute locally ("http://localhost:8080/api") and
-    // relative when deployed, where Firebase Hosting rewrites /api/** to
-    // Cloud Run. Request URLs come through in the same shape either way.
-    const backendUrl = environment.backendURL;
-    return !!backendUrl && url.startsWith(backendUrl);
+  private shouldRetryUnauthorized(
+    error: unknown,
+    request: HttpRequest<unknown>,
+  ): error is HttpErrorResponse {
+    if (!(error instanceof HttpErrorResponse) || error.status !== 401) {
+      return false;
+    }
+    if (request.context.get(RETRIED_AFTER_401)) {
+      return false;
+    }
+    return error.error?.detail !== UNAUTHORIZED_ORG_DETAIL;
   }
 
-  private currentUrl(): string {
-    return typeof window === 'undefined'
-      ? '/'
-      : `${window.location.pathname}${window.location.search}`;
+  private retryAfterUnauthorized(
+    request: HttpRequest<unknown>,
+    next: HttpHandler,
+    rejectedToken: string,
+    original401: HttpErrorResponse,
+  ): Observable<HttpEvent<unknown>> {
+    return renewAfterUnauthorizedWithHandling$(
+      this.authService,
+      rejectedToken,
+      'AuthInterceptor: Session renewal after 401 failed.',
+    ).pipe(
+      catchError(() => throwError(() => markSessionHandled(original401))),
+      switchMap(freshToken => {
+        const retried = request.clone({
+          setHeaders: {Authorization: `Bearer ${freshToken}`},
+          context: request.context.set(RETRIED_AFTER_401, true),
+        });
+        return next.handle(retried).pipe(
+          catchError((retryErr: unknown) => {
+            if (
+              retryErr instanceof HttpErrorResponse &&
+              retryErr.status === 401
+            ) {
+              this.authService.recordRejectedRenewedToken(freshToken);
+            }
+            return throwError(() => retryErr);
+          }),
+        );
+      }),
+    );
   }
 }

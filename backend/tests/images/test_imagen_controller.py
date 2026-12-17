@@ -22,11 +22,7 @@ from fastapi.testclient import TestClient
 
 from src.auth.auth_guard import get_current_user
 from src.common.base_dto import GenerationModelEnum
-from src.common.schema.media_item_model import (
-    JobStatusEnum,
-    MediaItemModel,
-    MimeTypeEnum,
-)
+from src.common.schema.media_item_model import JobStatusEnum, MimeTypeEnum
 from src.galleries.dto.gallery_response_dto import MediaItemResponse
 from src.images.imagen_controller import router
 from src.images.imagen_service import ImagenService
@@ -34,6 +30,7 @@ from src.images.schema.imagen_result_model import (
     CustomImagenResult,
     ImageGenerationResult,
 )
+from src.common.schema.media_item_model import MediaItemModel
 from src.users.user_model import UserModel, UserRoleEnum
 from src.workspaces.workspace_auth_guard import WorkspaceAuth
 
@@ -52,7 +49,7 @@ def fixture_mock_service():
     service.start_vto_generation_job = AsyncMock()
     service.start_upload_upscale_job = AsyncMock()
     service.upscale_image = AsyncMock()
-    service.list_active_image_generations = AsyncMock()
+    service.upscale_image_for_user = AsyncMock()
     return service
 
 
@@ -60,6 +57,7 @@ def fixture_mock_service():
 def fixture_mock_workspace_auth():
     auth = AsyncMock()
     auth.authorize = AsyncMock()
+    auth.authorize_write = AsyncMock()
     return auth
 
 
@@ -107,7 +105,6 @@ def test_generate_images_success(client, mock_service, mock_workspace_auth):
 
 
 def test_generate_images_vto_success(client, mock_service, mock_workspace_auth):
-    _ = mock_workspace_auth
     mock_response = MediaItemResponse(
         id=222,
         workspace_id=1,
@@ -132,10 +129,10 @@ def test_generate_images_vto_success(client, mock_service, mock_workspace_auth):
 
     assert response.status_code == 200
     assert response.json()["id"] == 222
+    mock_workspace_auth.authorize.assert_called_once()
 
 
 def test_upload_upscale_success(client, mock_service, mock_workspace_auth):
-    _ = mock_workspace_auth
     mock_response = MediaItemResponse(
         id=333,
         workspace_id=1,
@@ -143,7 +140,7 @@ def test_upload_upscale_success(client, mock_service, mock_workspace_auth):
         user_email="test@example.com",
         mime_type=MimeTypeEnum.IMAGE_PNG,
         status=JobStatusEnum.PROCESSING,
-        model=GenerationModelEnum.IMAGEN_4_UPSCALE_PREVIEW,
+        model=GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE,
         gcs_uris=[],
         presigned_urls=[],
         aspect_ratio="1:1",
@@ -151,12 +148,158 @@ def test_upload_upscale_success(client, mock_service, mock_workspace_auth):
     mock_service.start_upload_upscale_job.return_value = mock_response
 
     files = {"file": ("test.png", b"fake_bytes", "image/png")}
-    data = {"workspaceId": "1"}
+    data = {
+        "workspaceId": "1",
+        "enhanceInputImage": "true",
+        "imagePreservationFactor": "0.85",
+    }
 
     response = client.post("/api/images/upload-upscale", files=files, data=data)
 
     assert response.status_code == 200
     assert response.json()["id"] == 333
+    mock_workspace_auth.authorize.assert_called_once()
+    mock_service.start_upload_upscale_job.assert_called_once()
+    kwargs = mock_service.start_upload_upscale_job.call_args.kwargs
+    assert kwargs["enhance_input_image"] is True
+    assert kwargs["image_preservation_factor"] == 0.85
+    assert kwargs["folder_id"] is None
+
+
+def _processing_image_response(media_id: int) -> MediaItemResponse:
+    return MediaItemResponse(
+        id=media_id,
+        workspace_id=1,
+        user_id=1,
+        user_email="test@example.com",
+        mime_type=MimeTypeEnum.IMAGE_PNG,
+        status=JobStatusEnum.PROCESSING,
+        model=GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE,
+        gcs_uris=[],
+        presigned_urls=[],
+        aspect_ratio="1:1",
+    )
+
+
+def test_upload_upscale_passes_folder_id(client, mock_service):
+    mock_service.start_upload_upscale_job.return_value = (
+        _processing_image_response(335)
+    )
+    files = {"file": ("test.png", b"fake_bytes", "image/png")}
+    data = {"workspaceId": "1", "folderId": "42"}
+
+    response = client.post("/api/images/upload-upscale", files=files, data=data)
+
+    assert response.status_code == 200
+    kwargs = mock_service.start_upload_upscale_job.call_args.kwargs
+    assert kwargs["folder_id"] == 42
+
+
+@pytest.mark.parametrize("folder_id", ["0", "-1", "abc"])
+def test_upload_upscale_rejects_invalid_folder_id(
+    client, mock_service, folder_id
+):
+    files = {"file": ("test.png", b"fake_bytes", "image/png")}
+    data = {"workspaceId": "1", "folderId": folder_id}
+
+    response = client.post("/api/images/upload-upscale", files=files, data=data)
+
+    assert response.status_code == 422
+    mock_service.start_upload_upscale_job.assert_not_called()
+
+
+GENERATE_IMAGES_PAYLOAD = {
+    "prompt": "A sunset",
+    "workspace_id": 1,
+    "generation_model": "gemini-3.1-flash-image",
+}
+VTO_PAYLOAD = {
+    "workspace_id": 1,
+    "person_image": {"source_asset_id": 101},
+    "top_image": {"source_asset_id": 102},
+}
+IMAGE_GENERATION_ROUTES = [
+    ("/api/images/generate-images", GENERATE_IMAGES_PAYLOAD, "image"),
+    ("/api/images/generate-images-for-vto", VTO_PAYLOAD, "vto"),
+]
+
+
+def _start_job_mock(mock_service, kind: str) -> AsyncMock:
+    if kind == "vto":
+        return mock_service.start_vto_generation_job
+    return mock_service.start_image_generation_job
+
+
+@pytest.mark.parametrize("folder_key", ["folderId", "folder_id"])
+@pytest.mark.parametrize("url, payload, kind", IMAGE_GENERATION_ROUTES)
+def test_image_generation_accepts_folder_id(
+    client, mock_service, url, payload, kind, folder_key
+):
+    start_job = _start_job_mock(mock_service, kind)
+    start_job.return_value = _processing_image_response(336)
+
+    response = client.post(url, json={**payload, folder_key: 42})
+
+    assert response.status_code == 200
+    assert start_job.call_args.kwargs["request_dto"].folder_id == 42
+
+
+@pytest.mark.parametrize("url, payload, kind", IMAGE_GENERATION_ROUTES)
+def test_image_generation_without_folder_id_defaults_to_root(
+    client, mock_service, url, payload, kind
+):
+    start_job = _start_job_mock(mock_service, kind)
+    start_job.return_value = _processing_image_response(337)
+
+    response = client.post(url, json=payload)
+
+    assert response.status_code == 200
+    assert start_job.call_args.kwargs["request_dto"].folder_id is None
+
+
+@pytest.mark.parametrize("folder_id", [0, -1, "abc"])
+@pytest.mark.parametrize("url, payload, kind", IMAGE_GENERATION_ROUTES)
+def test_image_generation_rejects_invalid_folder_id(
+    client, mock_service, url, payload, kind, folder_id
+):
+    response = client.post(url, json={**payload, "folderId": folder_id})
+
+    assert response.status_code == 422
+    _start_job_mock(mock_service, kind).assert_not_called()
+
+
+def test_upload_upscale_snake_case_params(
+    client, mock_service, mock_workspace_auth
+):
+    _ = mock_workspace_auth
+    mock_response = MediaItemResponse(
+        id=334,
+        workspace_id=1,
+        user_id=1,
+        user_email="test@example.com",
+        mime_type=MimeTypeEnum.IMAGE_PNG,
+        status=JobStatusEnum.PROCESSING,
+        model=GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE,
+        gcs_uris=[],
+        presigned_urls=[],
+        aspect_ratio="1:1",
+    )
+    mock_service.start_upload_upscale_job.return_value = mock_response
+
+    files = {"file": ("test.png", b"fake_bytes", "image/png")}
+    data = {
+        "workspaceId": "1",
+        "enhance_input_image": "true",
+        "image_preservation_factor": "0.6",
+    }
+
+    response = client.post("/api/images/upload-upscale", files=files, data=data)
+
+    assert response.status_code == 200
+    assert response.json()["id"] == 334
+    kwargs = mock_service.start_upload_upscale_job.call_args.kwargs
+    assert kwargs["enhance_input_image"] is True
+    assert kwargs["image_preservation_factor"] == 0.6
 
 
 def test_upscale_image_api_success(client, mock_service):
@@ -170,7 +313,7 @@ def test_upscale_image_api_success(client, mock_service):
             presigned_url="",
         ),
     )
-    mock_service.upscale_image.return_value = mock_result
+    mock_service.upscale_image_for_user.return_value = mock_result
 
     payload = {"user_image": "gs://b/i.png", "upscale_factor": "x2"}
 
@@ -178,80 +321,6 @@ def test_upscale_image_api_success(client, mock_service):
 
     assert response.status_code == 200
     assert response.json()["image"]["gcsUri"] == "gs://b/u.png"
-
-
-def test_generate_images_at_cap_returns_429(client, mock_service):
-    """The service's 429 must survive the controller's exception handling.
-
-    The generic `except Exception` below it would otherwise turn a cap
-    rejection into a 500, and the frontend could not tell the two apart.
-    """
-    from fastapi import HTTPException
-
-    mock_service.start_image_generation_job.side_effect = HTTPException(
-        status_code=429,
-        detail="You already have 5 image generations in progress.",
-    )
-
-    response = client.post(
-        "/api/images/generate-images",
-        json={
-            "prompt": "A sunset",
-            "workspace_id": 1,
-            "generation_model": "gemini-3.1-flash-image",
-        },
-    )
-
-    assert response.status_code == 429
-
-
-def test_list_active_image_generations_for_non_admin_user(mock_user):
-    """Exercises the real ImagenService, not a mock of it.
-
-    The gallery search endpoint silently rewrites status to COMPLETED for
-    non-admins, so restoring in-flight cards through it returns nothing for
-    ordinary users. This drives the real service against a mocked repository
-    with a plain "user" role, so that class of regression fails here.
-    """
-    assert UserRoleEnum.ADMIN not in mock_user.roles
-
-    in_flight = MediaItemModel(
-        id=321,
-        workspace_id=1,
-        user_id=1,
-        user_email="test@example.com",
-        mime_type=MimeTypeEnum.IMAGE_PNG,
-        model=GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE_PREVIEW,
-        aspect_ratio="1:1",
-        status=JobStatusEnum.PROCESSING,
-        gcs_uris=[],
-    )
-    media_repo = AsyncMock()
-    media_repo.list_active_generations = AsyncMock(return_value=[in_flight])
-    real_service = ImagenService(
-        media_repo=media_repo,
-        source_asset_repo=AsyncMock(),
-        gemini_service=AsyncMock(),
-        gcs_service=MagicMock(),
-        iam_signer_credentials=MagicMock(),
-    )
-
-    app = FastAPI()
-    app.include_router(router)
-    app.state.executor = MagicMock()
-    app.dependency_overrides[get_current_user] = lambda: mock_user
-    app.dependency_overrides[ImagenService] = lambda: real_service
-    client = TestClient(app)
-
-    response = client.get("/api/images/active")
-
-    assert response.status_code == 200
-    body = response.json()
-    assert [item["id"] for item in body] == [321]
-    assert body[0]["status"] == JobStatusEnum.PROCESSING.value
-    kwargs = media_repo.list_active_generations.await_args.kwargs
-    assert kwargs["user_id"] == 1
-    assert kwargs["mime_type_prefix"] == "image/"
 
 
 def test_generate_images_http_exception(client, mock_service):
@@ -331,7 +400,7 @@ def test_generate_images_vto_http_exception(client, mock_service):
 def test_upscale_image_api_http_exception(client, mock_service):
     from fastapi import HTTPException
 
-    mock_service.upscale_image.side_effect = HTTPException(
+    mock_service.upscale_image_for_user.side_effect = HTTPException(
         status_code=400,
         detail="Upscale Failed",
     )
@@ -369,14 +438,201 @@ def test_generate_images_vto_general_exception(client, mock_service):
 
 
 def test_upscale_image_api_value_error(client, mock_service):
-    mock_service.upscale_image.side_effect = ValueError("Upscale Invalid")
+    mock_service.upscale_image_for_user.side_effect = ValueError(
+        "Upscale Invalid"
+    )
     payload = {"user_image": "gs://b/i.png", "upscale_factor": "x2"}
     response = client.post("/api/images/upscale-image", json=payload)
     assert response.status_code == 400
 
 
 def test_upscale_image_api_general_exception(client, mock_service):
-    mock_service.upscale_image.side_effect = Exception("Upscale Crash")
+    mock_service.upscale_image_for_user.side_effect = Exception("Upscale Crash")
     payload = {"user_image": "gs://b/i.png", "upscale_factor": "x2"}
     response = client.post("/api/images/upscale-image", json=payload)
     assert response.status_code == 500
+
+
+def test_generation_routes_reject_unauthorized_403(
+    client, mock_service, mock_workspace_auth
+):
+    from fastapi import HTTPException
+
+    mock_workspace_auth.authorize.side_effect = HTTPException(
+        status_code=403, detail="Forbidden workspace access"
+    )
+    assert (
+        client.post(
+            "/api/images/generate-images", json=GENERATE_IMAGES_PAYLOAD
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/images/generate-images-for-vto", json=VTO_PAYLOAD
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/images/upload-upscale",
+            files={"file": ("test.png", b"x", "image/png")},
+            data={"workspaceId": "1"},
+        ).status_code
+        == 403
+    )
+    mock_service.start_image_generation_job.assert_not_called()
+    mock_service.start_vto_generation_job.assert_not_called()
+    mock_service.start_upload_upscale_job.assert_not_called()
+
+
+def test_upload_upscale_passes_parent_media_item_id(client, mock_service):
+    mock_service.start_upload_upscale_job.return_value = (
+        _processing_image_response(338)
+    )
+    files = {"file": ("test.png", b"fake_bytes", "image/png")}
+    data = {"workspaceId": "1", "parentMediaItemId": "91"}
+
+    response = client.post("/api/images/upload-upscale", files=files, data=data)
+
+    assert response.status_code == 200
+    kwargs = mock_service.start_upload_upscale_job.call_args.kwargs
+    assert kwargs["parent_media_item_id"] == 91
+
+
+def test_upscale_image_controller_passes_current_user(
+    client, mock_service, mock_user
+):
+    mock_service.upscale_image_for_user.return_value = ImageGenerationResult(
+        enhanced_prompt="",
+        rai_filtered_reason="",
+        image=CustomImagenResult(
+            gcs_uri="gs://b/u.png",
+            encoded_image="",
+            mime_type=MimeTypeEnum.IMAGE_PNG,
+            presigned_url="",
+        ),
+    )
+
+    response = client.post(
+        "/api/images/upscale-image",
+        json={"user_image": "gs://b/i.png", "upscale_factor": "x2"},
+    )
+
+    assert response.status_code == 200
+    call_kwargs = mock_service.upscale_image_for_user.call_args.kwargs
+    assert call_kwargs["user"] == mock_user
+    assert call_kwargs["request_dto"].user_image == "gs://b/i.png"
+
+
+def test_upload_upscale_maps_value_error_to_400(client, mock_service):
+    mock_service.start_upload_upscale_job.side_effect = ValueError(
+        "Invalid upscale request"
+    )
+
+    response = client.post(
+        "/api/images/upload-upscale",
+        data={"workspaceId": "1", "id": "99"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid upscale request"
+    mock_service.start_upload_upscale_job.assert_awaited_once()
+
+
+def test_upload_upscale_http_exception_and_500_mapping(client, mock_service):
+    from fastapi import HTTPException
+
+    mock_service.start_upload_upscale_job.side_effect = HTTPException(
+        status_code=404, detail="Source asset 99 not found"
+    )
+    res_404 = client.post(
+        "/api/images/upload-upscale",
+        data={"workspaceId": "1", "id": "99"},
+    )
+    assert res_404.status_code == 404
+    assert res_404.json()["detail"] == "Source asset 99 not found"
+
+    mock_service.start_upload_upscale_job.side_effect = RuntimeError(
+        "Unexpected upscale failure"
+    )
+    res_500 = client.post(
+        "/api/images/upload-upscale",
+        data={"workspaceId": "1", "id": "99"},
+    )
+    assert res_500.status_code == 500
+    assert "Unexpected upscale failure" in res_500.json()["detail"]
+
+
+def test_generate_images_at_cap_returns_429(client, mock_service):
+    """The service's 429 must survive the controller's exception handling.
+
+    The generic `except Exception` below it would otherwise turn a cap
+    rejection into a 500, and the frontend could not tell the two apart.
+    """
+    from fastapi import HTTPException
+
+    mock_service.start_image_generation_job.side_effect = HTTPException(
+        status_code=429,
+        detail="You already have 5 image generations in progress.",
+    )
+
+    response = client.post(
+        "/api/images/generate-images",
+        json={
+            "prompt": "A sunset",
+            "workspace_id": 1,
+            "generation_model": "gemini-3.1-flash-image",
+        },
+    )
+
+    assert response.status_code == 429
+
+
+def test_list_active_image_generations_for_non_admin_user(mock_user):
+    """Exercises the real ImagenService, not a mock of it.
+
+    The gallery search endpoint silently rewrites status to COMPLETED for
+    non-admins, so restoring in-flight cards through it returns nothing for
+    ordinary users. This drives the real service against a mocked repository
+    with a plain "user" role, so that class of regression fails here.
+    """
+    assert UserRoleEnum.ADMIN not in mock_user.roles
+
+    in_flight = MediaItemModel(
+        id=321,
+        workspace_id=1,
+        user_id=1,
+        user_email="test@example.com",
+        mime_type=MimeTypeEnum.IMAGE_PNG,
+        model=GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE_PREVIEW,
+        aspect_ratio="1:1",
+        status=JobStatusEnum.PROCESSING,
+        gcs_uris=[],
+    )
+    media_repo = AsyncMock()
+    media_repo.list_active_generations = AsyncMock(return_value=[in_flight])
+    real_service = ImagenService(
+        media_repo=media_repo,
+        source_asset_repo=AsyncMock(),
+        gemini_service=AsyncMock(),
+        gcs_service=MagicMock(),
+        iam_signer_credentials=MagicMock(),
+    )
+
+    app = FastAPI()
+    app.include_router(router)
+    app.state.executor = MagicMock()
+    app.dependency_overrides[get_current_user] = lambda: mock_user
+    app.dependency_overrides[ImagenService] = lambda: real_service
+    client = TestClient(app)
+
+    response = client.get("/api/images/active")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [item["id"] for item in body] == [321]
+    assert body[0]["status"] == JobStatusEnum.PROCESSING.value
+    kwargs = media_repo.list_active_generations.await_args.kwargs
+    assert kwargs["user_id"] == 1
+    assert kwargs["mime_type_prefix"] == "image/"

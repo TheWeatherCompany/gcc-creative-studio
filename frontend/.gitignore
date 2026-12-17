@@ -11,6 +11,8 @@
 !environment.development.ts
 !environment.test.ts
 proxy.conf.json
+public/assets/config.json
+
 
 # Compiled output
 /dist

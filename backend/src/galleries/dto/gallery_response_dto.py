@@ -13,6 +13,10 @@
 # limitations under the License.
 
 
+from pydantic import ConfigDict, field_validator
+
+from src.audios.lyria3_text import normalize_audio_analysis
+from src.common.media_utils import format_api_error_message
 from src.common.schema.media_item_model import (
     MediaItemModel,
     SourceAssetLink,
@@ -25,13 +29,18 @@ class SourceAssetLinkResponse(SourceAssetLink):
     """Extends the source asset link with a presigned URL and GCS URI for frontend display."""
 
     presigned_url: str
-    gcs_uri: str
+    gcs_uri: str | None = None
     presigned_thumbnail_url: str | None = None
     mime_type: str | None = None
+    external_url: str | None = None
 
 
 class SourceMediaItemLinkResponse(SourceMediaItemLink):
     """Extends the source media item link with a presigned URL and GCS URI for frontend display."""
+
+    model_config = ConfigDict(
+        **{**SourceMediaItemLink.model_config, "extra": "ignore"}
+    )
 
     presigned_url: str
     gcs_uri: str
@@ -53,3 +62,17 @@ class MediaItemResponse(MediaItemModel):
     tags: list[TagModel] | None = None
     user_picture: str | None = None
     is_favorite: bool = False
+    batch_items: list["MediaItemResponse"] | None = None
+
+    @field_validator("error_message", mode="before")
+    @classmethod
+    def format_error_message_for_user(cls, v: str | None) -> str | None:
+        if v:
+            return format_api_error_message(v)
+        return v
+
+    @field_validator("audio_analysis", mode="after")
+    @classmethod
+    def normalize_legacy_audio_analysis(cls, v: dict | None) -> dict | None:
+        """Splits metadata out of lyrics on pre-parser Lyria 3 rows."""
+        return normalize_audio_analysis(v)

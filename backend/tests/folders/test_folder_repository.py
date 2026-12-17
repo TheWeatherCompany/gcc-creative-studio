@@ -171,6 +171,9 @@ class TestFolderRepository:
         assert item_count == 5
         assert subfolder_count == 1
         mock_db.execute.assert_called_once()
+        # Revision stack deduplication uses COALESCE(revision_root_id, id)
+        stmt = mock_db.execute.call_args[0][0]
+        assert "revision_root_id" in str(stmt)
 
     @pytest.mark.anyio
     async def test_get_folder_counts_none(self, folder_repo, mock_db):
@@ -326,7 +329,11 @@ class TestFolderRepository:
         assert count == 2
         mock_db.commit.assert_called_once()
         executed_stmt = mock_db.execute.call_args[0][0]
-        assert "media_items.deleted_at IS NULL" in str(executed_stmt)
+        stmt_text = str(executed_stmt)
+        assert "media_items.deleted_at IS NULL" in stmt_text
+        # Keeps revision stacks moving atomically across folders/workspaces
+        assert "revision_root_id" in stmt_text
+        assert "workspaces.scope" not in stmt_text
 
     @pytest.mark.anyio
     async def test_move_media_items_without_commit(self, folder_repo, mock_db):
@@ -600,6 +607,8 @@ class TestFolderRepository:
             user_email="a@b.com",
             mime_type="image/png",
             model="imagen",
+            titles=["copied_media_title"],
+            descriptions=[],
             prompt="p",
             original_prompt="op",
             rewritten_prompt="rp",
@@ -615,7 +624,7 @@ class TestFolderRepository:
             negative_prompt=None,
             add_watermark=False,
             status="completed",
-            source_assets=[{"asset_id": 5, "role": "reference"}],
+            source_assets=None,
             source_media_items=None,
             gcs_uris=[],
             original_gcs_uris=[],
@@ -640,6 +649,8 @@ class TestFolderRepository:
             folder_id=2,
             gcs_uri="gs://bucket/file.png",
             original_filename="file.png",
+            titles=["copied_asset_title"],
+            descriptions=[],
             mime_type="image/png",
             aspect_ratio="1:1",
             file_hash="hash",
@@ -647,6 +658,7 @@ class TestFolderRepository:
             asset_type="generic_image",
             thumbnail_gcs_uri=None,
             original_gcs_uri=None,
+            external_url=None,
         )
         mock_asset_res = MagicMock()
         mock_asset_res.scalars.return_value.all.return_value = [mock_asset1]
@@ -676,20 +688,10 @@ class TestFolderRepository:
         added_assets = [e for e in added_entities if isinstance(e, SourceAsset)]
         assert len(added_media) == 1
         assert len(added_assets) == 1
-        # Upstream asserted on `titles`, a develop-only column. The behaviour under
-        # test is that mutable JSONB is deep-copied rather than aliased, so a later
-        # edit to the copy cannot leak into the original. `source_assets` is the
-        # mutable JSONB list our schema carries; check the inner dict too, since
-        # nested mutation is where a shallow copy would actually bite.
-        assert added_media[0].source_assets == [
-            {"asset_id": 5, "role": "reference"}
-        ]
-        assert added_media[0].source_assets is not mock_media1.source_assets
-        assert (
-            added_media[0].source_assets[0] is not mock_media1.source_assets[0]
-        )
-        # Our SourceAsset has no list or JSON columns, so check a copied scalar.
-        assert added_assets[0].original_filename == "file.png"
+        assert added_media[0].titles == ["copied_media_title"]
+        assert added_media[0].titles is not mock_media1.titles
+        assert added_assets[0].titles == ["copied_asset_title"]
+        assert added_assets[0].titles is not mock_asset1.titles
 
     @pytest.mark.anyio
     async def test_copy_folder_to_workspace_no_commit(
@@ -1523,6 +1525,348 @@ class TestFolderRepository:
         folder_repo.merge_folders.assert_awaited_once()
         mock_db.commit.assert_called_once()
 
+    @pytest.mark.anyio
+    async def test_copy_folder_to_workspace_strips_lineage_scope_and_foreign_links(
+        self, folder_repo, mock_db
+    ):
+        root_folder = Folder(
+            id=1,
+            workspace_id=10,
+            user_email="a@b.com",
+            name="PersonalFolder",
+            parent_id=None,
+            color="#fff",
+        )
+        mock_get_root = MagicMock()
+        mock_get_root.scalars.return_value.first.return_value = root_folder
+
+        mock_desc_res = MagicMock()
+        mock_desc_res.fetchall.return_value = [
+            SimpleNamespace(
+                id=1,
+                name="PersonalFolder",
+                color="#fff",
+                parent_id=None,
+                depth=0,
+            )
+        ]
+
+        mock_existing_root_res = MagicMock()
+        mock_existing_root_res.fetchall.return_value = []
+
+        src_media = MediaItem(
+            id=10,
+            workspace_id=10,
+            folder_id=1,
+            user_id=1,
+            user_email="a@b.com",
+            mime_type="image/png",
+            model="imagen",
+            aspect_ratio="1:1",
+            status="completed",
+            revision_root_id=5,
+            revision_parent_id=9,
+            revision_number=4,
+            promoted_from_media_item_id=77,
+            promoted_from_root_id=70,
+            source_assets=[
+                {"asset_id": 100, "role": "input"},
+                {"asset_id": 101, "role": "style_reference"},
+            ],
+            source_media_items=[
+                {"media_item_id": 200, "media_index": 0, "role": "input"},
+                {"media_item_id": 201, "media_index": 0, "role": "input"},
+            ],
+        )
+        mock_media_res = MagicMock()
+        mock_media_res.scalars.return_value.all.return_value = [src_media]
+
+        # Allowed source assets (101 is SYSTEM or in target ws 99; 100 is foreign private)
+        mock_allowed_assets_res = MagicMock()
+        mock_allowed_assets_res.fetchall.return_value = [(101,)]
+        # Allowed source media items (201 in target ws 99; 200 is foreign ws 10)
+        mock_allowed_media_res = MagicMock()
+        mock_allowed_media_res.fetchall.return_value = [(201,)]
+
+        src_asset = SourceAsset(
+            id=20,
+            workspace_id=10,
+            folder_id=1,
+            user_id=1,
+            gcs_uri="gs://bucket/a.png",
+            original_filename="a.png",
+            file_hash="h",
+            mime_type="image/png",
+            scope="system",
+            asset_type="generic_image",
+            promoted_from_source_asset_id=88,
+        )
+        mock_asset_res = MagicMock()
+        mock_asset_res.scalars.return_value.all.return_value = [src_asset]
+
+        mock_db.execute.side_effect = [
+            mock_get_root,
+            mock_desc_res,
+            mock_existing_root_res,
+            mock_media_res,
+            mock_allowed_assets_res,
+            mock_allowed_media_res,
+            mock_asset_res,
+        ]
+
+        res = await folder_repo.copy_folder_to_workspace(
+            folder_id=1,
+            target_workspace_id=99,
+            user_id=2,
+            user_email="b@b.com",
+            commit=False,
+        )
+
+        assert res["media_copied"] == 1
+        assert res["assets_copied"] == 1
+        added = [c.args[0] for c in mock_db.add.call_args_list]
+        copied_media = next(e for e in added if isinstance(e, MediaItem))
+        copied_asset = next(e for e in added if isinstance(e, SourceAsset))
+        assert copied_media.revision_root_id is None
+        assert copied_media.revision_parent_id is None
+        assert copied_media.revision_number == 1
+        assert copied_media.promoted_from_media_item_id is None
+        assert copied_media.promoted_from_root_id is None
+        assert copied_media.source_assets == [
+            {"asset_id": 101, "role": "style_reference"}
+        ]
+        assert copied_media.source_media_items == [
+            {"media_item_id": 201, "media_index": 0, "role": "input"}
+        ]
+        assert copied_asset.scope == "private"
+        assert copied_asset.promoted_from_source_asset_id is None
+
+    @pytest.mark.anyio
+    async def test_merge_folders_cross_workspace_copy_strips_lineage_and_links(
+        self, folder_repo, mock_db
+    ):
+        source = Folder(
+            id=1,
+            workspace_id=10,
+            user_id=1,
+            name="Src",
+            parent_id=None,
+            color="#fff",
+        )
+        target = Folder(
+            id=2,
+            workspace_id=99,
+            user_id=2,
+            name="Tgt",
+            parent_id=None,
+            color="#fff",
+        )
+        folder_repo.get_folder_by_id = AsyncMock(
+            side_effect=lambda fid: (
+                source if fid == 1 else target if fid == 2 else None
+            )
+        )
+
+        src_media = MediaItem(
+            id=10,
+            workspace_id=10,
+            folder_id=1,
+            user_id=1,
+            user_email="a@b.com",
+            mime_type="image/png",
+            model="imagen",
+            aspect_ratio="1:1",
+            status="completed",
+            revision_root_id=5,
+            revision_parent_id=9,
+            revision_number=3,
+            promoted_from_media_item_id=77,
+            promoted_from_root_id=70,
+            source_assets=[{"asset_id": 100, "role": "input"}],
+            source_media_items=[
+                {"media_item_id": 200, "media_index": 0, "role": "input"}
+            ],
+        )
+        src_asset = SourceAsset(
+            id=20,
+            workspace_id=10,
+            folder_id=1,
+            user_id=1,
+            gcs_uri="gs://b/a.png",
+            original_filename="a.png",
+            file_hash="h",
+            mime_type="image/png",
+            scope="system",
+            asset_type="generic_image",
+            promoted_from_source_asset_id=88,
+        )
+
+        mock_media_res = MagicMock()
+        mock_media_res.scalars.return_value.all.return_value = [src_media]
+        mock_allowed_assets_res = MagicMock()
+        mock_allowed_assets_res.fetchall.return_value = []
+        mock_allowed_media_res = MagicMock()
+        mock_allowed_media_res.fetchall.return_value = []
+        mock_asset_res = MagicMock()
+        mock_asset_res.scalars.return_value.all.return_value = [src_asset]
+        mock_empty = MagicMock()
+        mock_empty.scalars.return_value.all.return_value = []
+
+        mock_db.execute.side_effect = [
+            mock_media_res,
+            mock_allowed_assets_res,
+            mock_allowed_media_res,
+            mock_asset_res,
+            mock_empty,
+            mock_empty,
+        ]
+
+        res = await folder_repo.merge_folders(
+            source_folder_id=1,
+            target_folder_id=2,
+            target_workspace_id=99,
+            user_id=2,
+            user_email="b@b.com",
+            is_copy=True,
+            clear_tags=True,
+            commit=False,
+        )
+
+        assert res["media_copied"] == 1
+        assert res["assets_copied"] == 1
+        added = [c.args[0] for c in mock_db.add.call_args_list]
+        copied_media = next(e for e in added if isinstance(e, MediaItem))
+        copied_asset = next(e for e in added if isinstance(e, SourceAsset))
+        assert copied_media.revision_root_id is None
+        assert copied_media.revision_parent_id is None
+        assert copied_media.revision_number == 1
+        assert copied_media.promoted_from_media_item_id is None
+        assert copied_media.promoted_from_root_id is None
+        assert copied_media.source_assets == []
+        assert copied_media.source_media_items == []
+        assert copied_asset.scope == "private"
+        assert copied_asset.promoted_from_source_asset_id is None
+
+    @pytest.mark.anyio
+    async def test_sanitize_copied_media_kwargs_filters_allowed_refs(
+        self, folder_repo, mock_db
+    ):
+        from src.galleries.revision_lineage import sanitize_copied_media_kwargs
+
+        _ = folder_repo
+        allowed_assets_res = MagicMock()
+        allowed_assets_res.fetchall.return_value = [(2,)]
+        allowed_media_res = MagicMock()
+        allowed_media_res.fetchall.return_value = [(4,)]
+        mock_db.execute.side_effect = [allowed_assets_res, allowed_media_res]
+
+        kwargs = {
+            "source_assets": [
+                {"asset_id": 1, "role": "input"},
+                {"asset_id": 2, "role": "input"},
+            ],
+            "source_media_items": [
+                {"media_item_id": 3, "media_index": 0, "role": "input"},
+                {"media_item_id": 4, "media_index": 0, "role": "input"},
+            ],
+        }
+        await sanitize_copied_media_kwargs(
+            mock_db, kwargs, target_workspace_id=88
+        )
+
+        assert [a["asset_id"] for a in kwargs["source_assets"]] == [2]
+        assert [m["media_item_id"] for m in kwargs["source_media_items"]] == [4]
+
+
+class TestResolveFolderPath:
+    """Tests for FolderRepository.resolve_folder_path."""
+
+    @staticmethod
+    def _tree_lookup(tree: dict[tuple[int | None, str], int]):
+        """get_folder_by_name double backed by {(parent_id, name): id}."""
+
+        async def lookup(*, workspace_id, parent_id, name):
+            del workspace_id
+            folder_id = tree.get((parent_id, name.strip().lower()))
+            if folder_id is None:
+                return None
+            return SimpleNamespace(id=folder_id)
+
+        return AsyncMock(side_effect=lookup)
+
+    @pytest.mark.anyio
+    async def test_walks_nested_segments_from_root(self, folder_repo):
+        folder_repo.get_folder_by_name = self._tree_lookup(
+            {(None, "summer"): 10, (10, "shoes"): 20}
+        )
+
+        folder_id = await folder_repo.resolve_folder_path(1, "Summer/Shoes")
+
+        assert folder_id == 20
+        calls = folder_repo.get_folder_by_name.await_args_list
+        assert [call.kwargs for call in calls] == [
+            {"workspace_id": 1, "parent_id": None, "name": "Summer"},
+            {"workspace_id": 1, "parent_id": 10, "name": "Shoes"},
+        ]
+
+    @pytest.mark.anyio
+    async def test_trims_segments_and_ignores_case(self, folder_repo):
+        folder_repo.get_folder_by_name = self._tree_lookup(
+            {(None, "summer"): 10, (10, "shoes"): 20}
+        )
+
+        assert (
+            await folder_repo.resolve_folder_path(1, "  sUMMER /  shoes ") == 20
+        )
+
+    @pytest.mark.anyio
+    async def test_digits_only_segment_is_a_name(self, folder_repo):
+        folder_repo.get_folder_by_name = self._tree_lookup({(None, "2024"): 7})
+
+        assert await folder_repo.resolve_folder_path(1, "2024") == 7
+        folder_repo.get_folder_by_name.assert_awaited_once_with(
+            workspace_id=1, parent_id=None, name="2024"
+        )
+
+    @pytest.mark.anyio
+    async def test_unmatched_segment_stops_the_walk(self, folder_repo):
+        folder_repo.get_folder_by_name = self._tree_lookup(
+            {(None, "summer"): 10}
+        )
+
+        assert await folder_repo.resolve_folder_path(1, "Nope/Shoes") is None
+        assert folder_repo.get_folder_by_name.await_count == 1
+
+    @pytest.mark.anyio
+    async def test_unmatched_leaf_returns_none(self, folder_repo):
+        folder_repo.get_folder_by_name = self._tree_lookup(
+            {(None, "summer"): 10}
+        )
+
+        assert await folder_repo.resolve_folder_path(1, "Summer/Nope") is None
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        "path", ["", "   ", "/Summer", "Summer/", "Summer//Shoes", " / "]
+    )
+    async def test_empty_segments_return_none_without_queries(
+        self, folder_repo, path
+    ):
+        folder_repo.get_folder_by_name = AsyncMock()
+
+        assert await folder_repo.resolve_folder_path(1, path) is None
+        folder_repo.get_folder_by_name.assert_not_awaited()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("path", [None, 42, ["Summer"], {"a": 1}])
+    async def test_non_string_returns_none_without_queries(
+        self, folder_repo, path
+    ):
+        folder_repo.get_folder_by_name = AsyncMock()
+
+        assert await folder_repo.resolve_folder_path(1, path) is None
+        folder_repo.get_folder_by_name.assert_not_awaited()
+
 
 # The recursive walks are raw SQL, so a mock cannot show that they stop on a
 # cycle or that they see one level past the ceiling. These tests run the exact
@@ -1583,13 +1927,23 @@ def _route_to_sqlite(mock_db, folders, orm_results=None, items=None):
     for table in ("media_items", "source_assets"):
         conn.execute(
             f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, folder_id INTEGER,"
-            " workspace_id INTEGER, deleted_at TEXT, updated_at TEXT)"
+            " workspace_id INTEGER, deleted_at TEXT, updated_at TEXT,"
+            " batch_id INTEGER)"
         )
     conn.execute("CREATE TABLE media_item_tags (media_item_id, tag_id)")
     conn.execute("CREATE TABLE source_asset_tags (source_asset_id, tag_id)")
     for table, rows in (items or {}).items():
         placeholders = ", ".join("?" * len(rows[0]))
-        conn.executemany(f"INSERT INTO {table} VALUES ({placeholders})", rows)
+        # The item tables have columns the rows leave out (batch_id), so name
+        # the ones given.
+        named = (
+            "(id, folder_id, workspace_id, deleted_at, updated_at)"
+            if table in ("media_items", "source_assets")
+            else ""
+        )
+        conn.executemany(
+            f"INSERT INTO {table} {named} VALUES ({placeholders})", rows
+        )
     # An unbounded walk over a cycle never returns. Abort it, so a missing
     # bound fails the test instead of hanging the suite.
     conn.set_progress_handler(lambda: 1, 1_000_000)

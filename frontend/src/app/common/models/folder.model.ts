@@ -34,6 +34,22 @@ export interface FolderBreadcrumb {
   parentId?: number | null;
 }
 
+/** Folder currently open in a gallery view. */
+export interface GalleryFolderLocation {
+  /** null = root ("All Media"). */
+  folderId: number | null;
+  /** Ordered root → current; empty at root. */
+  breadcrumbs: FolderBreadcrumb[];
+}
+
+/** Folder chosen in the folder selector dialog. */
+export interface FolderSelectionResult {
+  folderId: number;
+  folderName: string;
+  /** Full path joined with ' / ' (e.g. "Marketing / Summer"). */
+  path: string;
+}
+
 export interface FolderTreeNode {
   id: number;
   name: string;
@@ -93,23 +109,6 @@ export interface CopyItemsResponse {
   source_assets_copied: number;
   folders_copied: number;
   total_copied: number;
-}
-
-export interface MoveItemsResponse {
-  media_items_moved: number;
-  source_assets_moved: number;
-  folders_moved: number;
-  total_moved: number;
-}
-
-/**
- * The detail of a 409 that a move or copy raises when folders of the same
- * name already sit at the destination. Only this shape means "ask the user to
- * merge or keep both"; every other 409 carries a plain string detail.
- */
-export interface FolderCollisionDetail {
-  code: 'FOLDER_COLLISION';
-  conflicts: FolderConflict[];
 }
 
 export type BulkMoveFailureReason =

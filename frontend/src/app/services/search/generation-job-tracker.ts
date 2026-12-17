@@ -104,6 +104,11 @@ export class GenerationJobTracker {
     }
   }
 
+  /** The latest state of a tracked job, if it is still tracked. */
+  peek(mediaId: number): MediaItem | undefined {
+    return this.jobs.value.find(job => job.id === mediaId);
+  }
+
   /** Removes a single job from the active list and stops its polling. */
   remove(mediaId: number): void {
     this.stopPolling(mediaId);
@@ -154,7 +159,8 @@ export class GenerationJobTracker {
 
           if (
             latestItem.status === JobStatus.COMPLETED ||
-            latestItem.status === JobStatus.FAILED
+            latestItem.status === JobStatus.FAILED ||
+            latestItem.status === JobStatus.STOPPED
           ) {
             this.stopPolling(mediaId);
             this.announceTerminalState(latestItem);
@@ -177,7 +183,23 @@ export class GenerationJobTracker {
   }
 
   private announceTerminalState(item: MediaItem): void {
+    if (item.status === JobStatus.STOPPED) {
+      return;
+    }
     if (item.status === JobStatus.COMPLETED) {
+      // A batch finishes COMPLETED when any output succeeded; say so when
+      // others failed instead of announcing a full success.
+      const failedCount =
+        item.batchItems?.filter(child => child.status === JobStatus.FAILED)
+          .length ?? 0;
+      if (failedCount > 0) {
+        const message =
+          `${item.batchItems!.length - failedCount} of ` +
+          `${item.batchItems!.length} ${this.options.mediaLabel.toLowerCase()}s ` +
+          `ready (${failedCount} failed): ${item.errorMessage}`;
+        handleErrorSnackbar(this.snackBar, {message}, message);
+        return;
+      }
       handleSuccessSnackbar(this.snackBar, this.options.successMessage);
       return;
     }

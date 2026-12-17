@@ -15,52 +15,242 @@
 
 
 import asyncio
+from collections.abc import Awaitable, Callable
+import inspect
 import logging
+import re
+from typing import Any, NoReturn
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
+import requests
 
 from src.auth import identity_provider
+from src.common.request_context import is_agent_request
+from src.common.secret_redaction import install_secret_redaction
+from src.config.config_service import config_service
 from src.users.user_model import UserModel, UserRoleEnum
 from src.users.user_service import UserService
 
-# This scheme will require the client to send a token in the Authorization
-# header. It tells FastAPI how to find the token but doesn't validate it
-# itself.
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
+# Initialize the scheme without auto_error so we can handle fallback internal auth
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token", auto_error=False)
 
 
-logger = logging.getLogger(__name__)
+logger = install_secret_redaction(logging.getLogger(__name__))
+
+PostAuthHook = Callable[[UserModel, str, Any], Awaitable[Any] | Any]
+_post_auth_hooks: list[PostAuthHook] = []
+
+
+def register_post_auth_hook(hook: PostAuthHook) -> None:
+    """Registers a callback invoked with ``(user, token, exp)`` after ID token auth.
+
+    Hooks are only called for direct user JWT ID tokens (never for ``ya29.*``
+    OAuth access tokens or ``X-User-Authorization`` agent requests, Q14).
+    """
+    if hook not in _post_auth_hooks:
+        _post_auth_hooks.append(hook)
+
+
+def clear_post_auth_hooks() -> None:
+    """Removes all registered post-auth hooks (used by tests)."""
+    _post_auth_hooks.clear()
+
+
+def get_post_auth_hooks() -> tuple[PostAuthHook, ...]:
+    """Returns a snapshot of the registered post-auth hooks."""
+    return tuple(_post_auth_hooks)
+
+
+async def _run_post_auth_hooks(user: UserModel, token: str, exp: Any) -> None:
+    """Invokes registered post-auth hooks without failing authentication."""
+    for hook in tuple(_post_auth_hooks):
+        try:
+            result = hook(user, token, exp)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.warning(
+                "Post-auth hook %s failed for user_id=%s",
+                getattr(hook, "__name__", repr(hook)),
+                user.id,
+                exc_info=True,
+            )
+
+
+_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
+_B64_RUN_RE = re.compile(
+    r"(?<![A-Za-z0-9_=-])"
+    r"(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[a-z0-9_-])"
+    r"[A-Za-z0-9_-]{24,}={0,2}(?![A-Za-z0-9_=-])"
+)
+_CANT_PARSE_SEG_RE = re.compile(
+    r"(Can't parse segment:\s*)b(['\"])(?:\\.|.)*?\2"
+)
+_AUTH_UNAVAILABLE_DETAIL = "Failed to contact Google authentication server."
+_IDENTITY_UNAVAILABLE_DETAIL = (
+    "The sign-in service could not be reached. Try again shortly."
+)
+_AGENT_AUTH_DISABLED_DETAIL = "Agent authentication is not enabled."
+
+
+def _raise_auth_service_unavailable(cause: Exception | None = None) -> NoReturn:
+    """Raises HTTP 503 for upstream Google auth cert or transport outages."""
+    exc = HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=_AUTH_UNAVAILABLE_DETAIL,
+    )
+    if cause is not None:
+        raise exc from cause
+    raise exc
+
+
+def _sanitize_auth_error(err: Exception, token: str) -> str:
+    """Redacts JWT/base64 token segments while keeping diagnostic reasons."""
+    msg = str(err)
+    cause = err.__cause__
+    if cause is not None:
+        cause_str = str(cause)
+        if cause_str and cause_str not in msg:
+            msg = f"{msg}: {cause_str}" if msg else cause_str
+    if token:
+        msg = msg.replace(token, "[REDACTED]")
+        if "." in token:
+            for seg in token.split("."):
+                if len(seg) >= 3:
+                    msg = msg.replace(f"b'{seg}'", "[REDACTED]")
+                    msg = msg.replace(f'b"{seg}"', "[REDACTED]")
+                if len(seg) >= 6:
+                    msg = msg.replace(seg, "[REDACTED]")
+    msg = _CANT_PARSE_SEG_RE.sub(r"\1[REDACTED]", msg)
+    msg = _JWT_RE.sub("[REDACTED]", msg)
+    return _B64_RUN_RE.sub("[REDACTED]", msg)
+
+
+async def _verify_identity_token(token: str) -> dict[str, Any]:
+    """Verifies a bearer token with the identity provider (Okta)."""
+    try:
+        return await asyncio.to_thread(identity_provider.verify, token)
+    except identity_provider.IdentityUnavailable as err:
+        # Not a 401: the frontend answers a 401 by signing in again, and the
+        # token was never judged, so an outage would become a login loop.
+        # The exception names the JWKS URL, so it stays in the log.
+        logger.error("Identity provider unreachable: %s", err)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=_IDENTITY_UNAVAILABLE_DETAIL,
+        ) from err
+    except identity_provider.IdentityExpired as err:
+        logger.warning("Identity token expired.")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication token has expired.",
+        ) from err
+    except identity_provider.InvalidIdentity as err:
+        logger.warning(
+            "Identity token verification failed: %s",
+            _sanitize_auth_error(err, token),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token.",
+        ) from err
 
 
 async def get_current_user(
-    token: str = Depends(oauth2_scheme),
+    request: Request,
+    token: str | None = Depends(oauth2_scheme),
     user_service: UserService = Depends(UserService),
 ) -> UserModel:
-    """Dependency that handles authentication and user provisioning.
-
-    1. Verifies the token with the identity provider.
-    2. Extracts identity (email, name, picture).
-    3. Maps the token's groups to application roles.
-    4. Creates the user row on first sight, or syncs its roles if group
-       membership has changed since the last request.
-    5. Returns the user.
-
-    Access is governed entirely by Okta app assignment and group
-    membership. There is no email-domain check: a user who reaches this
-    function has already been let through by Okta, and a user with no
-    mapped group gets a 403 below.
+    """Dependency that handles the entire authentication and user
+    provisioning flow. Supports standard token or internal agent key auth.
     """
     try:
-        decoded_token = await asyncio.to_thread(identity_provider.verify, token)
+        is_agent_request.set(False)
+        user_auth_header = request.headers.get("X-User-Authorization")
+        # Both are the agent paths: tokeninfo accepts any Google access token
+        # and JIT-provisions its owner, with no Okta assignment behind it.
+        # Refused before anything is verified until agents get an auth review.
+        if not config_service.ENABLE_AGENTS and (
+            user_auth_header or (token or "").startswith("ya29.")
+        ):
+            logger.warning("Rejected agent credentials: agents are disabled.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=_AGENT_AUTH_DISABLED_DETAIL,
+            )
+        if user_auth_header:
+            is_agent_request.set(True)
+            token = (
+                user_auth_header.replace("Bearer ", "")
+                .replace("bearer ", "")
+                .strip()
+            )
+
+        # 2. Fall back to Token verification
+        if not token:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing authentication token.",
+            )
+
+        decoded_token = {}
+        if token.startswith("ya29."):
+            # --- Verify Google OAuth Access Token (Agent Engine) ---
+            logger.info("Verifying Google OAuth Access Token...")
+
+            try:
+                response = await asyncio.to_thread(
+                    requests.get,
+                    f"https://oauth2.googleapis.com/tokeninfo?access_token={token}",
+                    timeout=10,
+                )
+                if response.status_code != 200:
+                    if (
+                        response.status_code >= 500
+                        or response.status_code == 429
+                    ):
+                        logger.warning(
+                            "Google tokeninfo endpoint unavailable (status=%s)",
+                            response.status_code,
+                        )
+                        _raise_auth_service_unavailable()
+                    logger.warning(
+                        "Invalid Google access token (status=%s)",
+                        response.status_code,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Invalid Google access token.",
+                    )
+                decoded_token = response.json()
+            except requests.RequestException as req_err:
+                logger.warning(
+                    "Failed to verify Google access token: %s",
+                    _sanitize_auth_error(req_err, token),
+                )
+                _raise_auth_service_unavailable(req_err)
+
+            if not decoded_token or "email" not in decoded_token:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid Google access token.",
+                )
+
+            if "name" not in decoded_token and "email" in decoded_token:
+                email_prefix = decoded_token["email"].split("@")[0]
+                decoded_token["name"] = (
+                    email_prefix if len(email_prefix) >= 2 else "User"
+                )
+        else:
+            decoded_token = await _verify_identity_token(token)
 
         # Normalised once, here, so every lookup and insert downstream agrees
-        # on a single spelling. Okta can hand back a different case to what is
-        # already stored, and the unique index on users.email compares exact
-        # strings, so two spellings of one address would become two people.
+        # on a single spelling: the unique index on users.email compares
+        # exact strings.
         raw_email = decoded_token.get("email")
-        email = raw_email.strip().lower() if raw_email else None
-        name = decoded_token.get("name") or ""
+        email = raw_email.strip().lower() if isinstance(raw_email, str) else ""
+        name = decoded_token.get("name")
         picture = decoded_token.get("picture", "")
 
         if not email:
@@ -72,12 +262,11 @@ async def get_current_user(
                 ),
             )
 
+        # Okta app assignment and group membership are the allowlist, so
+        # ALLOWED_EMAILS and ALLOWED_ORGS are not consulted. A token whose
+        # groups confer no role (an app assigned to a person directly, or a
+        # Google access token) must not fall through to a default role.
         roles = identity_provider.roles_from_claims(decoded_token)
-
-        # The backstop that replaces the old hosted-domain check. Reachable
-        # when the Okta app is assigned to an individual directly instead of
-        # through a group, which would otherwise silently grant the default
-        # 'user' role.
         if not roles:
             logger.warning(
                 "Rejecting %s: %s",
@@ -89,7 +278,9 @@ async def get_current_user(
                 detail=identity_provider.rejection_detail(decoded_token),
             )
 
-        user_doc = await user_service.create_or_sync_user(
+        # Just-In-Time (JIT) User Provisioning:
+        # Create a user profile in our database on their first API call.
+        user_doc = await user_service.create_user_if_not_exists(
             email=email,
             name=name,
             picture=picture,
@@ -102,49 +293,30 @@ async def get_current_user(
                 detail="Could not create or retrieve user profile.",
             )
 
+        if not user_auth_header and not token.startswith("ya29."):
+            await _run_post_auth_hooks(
+                user_doc, token, decoded_token.get("exp")
+            )
+
         return user_doc
 
-    except identity_provider.IdentityUnavailable as exc:
-        # Not a 401: the frontend answers a 401 by signing in again, and the
-        # token was never judged, so an outage would become a login loop.
-        # The exception names the JWKS URL, so it stays in the log.
-        logger.error(
-            "[get_current_user] Identity provider unreachable: %s", exc
-        )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=(
-                "The sign-in service could not be reached. Try again shortly."
-            ),
-        ) from exc
-    except identity_provider.IdentityExpired as exc:
-        logger.error("[get_current_user] Identity token expired.")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication token has expired.",
-        ) from exc
-    except identity_provider.InvalidIdentity as exc:
-        logger.error("[get_current_user] Invalid identity token: %s", exc)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Invalid authentication token: {exc}",
-        ) from exc
     except HTTPException as e:
-        logger.error("[get_current_user - Exception]: %s", e)
+        if e.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR:
+            logger.error("[get_current_user - Exception]: %s", e)
         raise e
     except Exception as e:
-        # Deliberately says nothing. This path is reachable without
-        # credentials, because Firebase Hosting proxies /api/** unauthenticated
-        # and the service grants run.invoker to allUsers. The exceptions that
-        # land here carry internals worth keeping out of a response body:
-        # OktaConfigurationError names the unset settings, driver errors name
-        # the database instance. The stack trace goes to the log instead.
-        logger.exception(
-            "[get_current_user] Unexpected authentication failure",
+        # Always a 500 that says nothing: this path is reachable without
+        # credentials, and the exceptions that land here name unset settings
+        # (OktaConfigurationError) or database instances. An arbitrary
+        # exception must not pick the response status either.
+        logger.error(
+            "[get_current_user - Exception]: %s",
+            e,
+            exc_info=True,
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Authentication is temporarily unavailable.",
+            detail="An unexpected error occurred during authentication.",
         ) from e
 
 

@@ -18,6 +18,7 @@ so the executor itself must recognise a job and track the row(s) it names.
 """
 
 import ast
+import importlib
 import threading
 from pathlib import Path
 from unittest.mock import patch
@@ -35,6 +36,14 @@ from tests.jobs.test_job_registry import register_jobs
 from tests.jobs.test_job_rows import _CREATE_MEDIA_ITEMS
 
 SRC = Path(__file__).resolve().parents[2] / "src"
+# The executor itself: its submit calls pass the job through, not a job.
+EXECUTOR_MODULES = {"src.common.generation_executor"}
+# Submitted to the executor but not a generation job: no media item row to
+# track, so it runs on the API pool untracked by design.
+UNTRACKED_OK = {
+    "src.brand_guidelines.brand_guideline_service"
+    ":_process_brand_guideline_in_background",
+}
 runs = []
 
 
@@ -103,20 +112,71 @@ async def test_an_in_process_job_runs_once_and_is_failed_on_shutdown(
     assert runs == [kwargs.get("media_item_ids", 1)]
 
 
-def _registered_submit_calls():
-    """Yields (job name, call node) for each executor.submit(job, ...)."""
+def _submit_calls():
+    """Yields (module, call node) for each .submit(...) call under src."""
     for path in sorted(SRC.rglob("*.py")):
         module = ".".join(path.relative_to(SRC.parent).with_suffix("").parts)
+        if module in EXECUTOR_MODULES:
+            continue
         for node in ast.walk(ast.parse(path.read_text())):
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
                 and node.func.attr == "submit"
-                and node.args
-                and isinstance(node.args[0], ast.Name)
-                and f"{module}:{node.args[0].id}" in ALLOWED_JOBS
             ):
-                yield f"{module}:{node.args[0].id}", node
+                yield module, node
+
+
+def _submitted_name(module: str, call: ast.Call) -> str:
+    """The module:qualname of the function a submit call hands over."""
+    assert call.args and isinstance(call.args[0], ast.Name), ast.unparse(call)
+    fn = getattr(importlib.import_module(module), call.args[0].id)
+    return f"{fn.__module__}:{fn.__qualname__}"
+
+
+def _registered_submit_calls():
+    """Yields (job name, call node) for each executor.submit(job, ...)."""
+    for module, call in _submit_calls():
+        name = _submitted_name(module, call)
+        if name in ALLOWED_JOBS:
+            yield name, call
+
+
+def _keyword_names(call: ast.Call) -> set[str]:
+    """Every keyword a call can pass, including constant-key ** dicts.
+
+    Upstream's upload-upscale call adds media_index with
+    **({"media_index": ...} if media_index else {}); any other ** hides the
+    names, so it fails.
+    """
+    names = set()
+    for kw in call.keywords:
+        if kw.arg:
+            names.add(kw.arg)
+            continue
+        value = kw.value
+        dicts = (
+            [value.body, value.orelse]
+            if isinstance(value, ast.IfExp)
+            else [value]
+        )
+        for d in dicts:
+            assert isinstance(d, ast.Dict), ast.unparse(call)
+            for key in d.keys:
+                assert isinstance(key, ast.Constant), ast.unparse(call)
+                names.add(key.value)
+    return names
+
+
+def test_every_submitted_function_is_a_registered_job_or_known_untracked():
+    # submit() runs an unregistered function on the API pool untracked: never
+    # sent to the worker and never failed on shutdown. Removing a job from
+    # ALLOWED_JOBS, or an upstream sync adding one, must not pass quietly.
+    submitted = {
+        _submitted_name(module, call) for module, call in _submit_calls()
+    }
+    assert submitted - UNTRACKED_OK == ALLOWED_JOBS
+    assert UNTRACKED_OK <= submitted
 
 
 def test_every_job_is_submitted_with_upstreams_call_text_and_binds_its_rows():
@@ -127,9 +187,8 @@ def test_every_job_is_submitted_with_upstreams_call_text_and_binds_its_rows():
     assert {name for name, _ in calls} == ALLOWED_JOBS
     for name, call in calls:
         assert not any(isinstance(a, ast.Starred) for a in call.args), name
-        assert all(kw.arg for kw in call.keywords), name
         tracked_ids(
             resolve_job(name),
             tuple([1] for _ in call.args[1:]),
-            {kw.arg: [1] for kw in call.keywords},
+            {kw: [1] for kw in _keyword_names(call)},
         )

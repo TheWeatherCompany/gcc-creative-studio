@@ -17,7 +17,8 @@
 Each argument is serialized with the job function's own type hint, so the
 upstream-owned job signatures stay the single source of truth. Raw bytes are
 too big for a task body (1 MB cap), so they are staged in GCS and the body
-carries a reference instead.
+carries a reference instead, wherever they sit: a top-level argument, or a
+field of a DTO or dataclass inside a list (clean upscale's specs).
 
 Some upstream hints are looser than the calls (upload-upscale passes None for
 a str gcs_uri and an int source_asset_id). In-process nothing checks them, so
@@ -26,13 +27,14 @@ untyped, returned as-is on decode, and logged once per process as hint
 drift.
 """
 
+import dataclasses
 import inspect
 import logging
 import typing
 from collections.abc import Callable
 from typing import Any
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -56,11 +58,64 @@ def _is_untyped(raw: Any) -> bool:
     return isinstance(raw, dict) and set(raw) == {RAW_VALUE_KEY}
 
 
-def _encode_value(fn: Callable, name: str, hint: Any, value: Any) -> Any:
+def _contains_bytes(value: Any) -> bool:
+    if isinstance(value, (bytes, bytearray)):
+        return True
+    if isinstance(value, BaseModel):
+        return any(_contains_bytes(v) for v in dict(value).values())
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return any(
+            _contains_bytes(getattr(value, f.name))
+            for f in dataclasses.fields(value)
+        )
+    if isinstance(value, dict):
+        return any(_contains_bytes(v) for v in value.values())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_contains_bytes(v) for v in value)
+    return False
+
+
+def _stage_tree(tree: Any, stage_bytes: Callable[[bytes], str]) -> Any:
+    """Replaces every bytes leaf of a python-mode dump with a staged ref."""
+    if isinstance(tree, (bytes, bytearray)):
+        return {STAGED_BYTES_KEY: stage_bytes(bytes(tree))}
+    if isinstance(tree, dict):
+        return {k: _stage_tree(v, stage_bytes) for k, v in tree.items()}
+    if isinstance(tree, (list, tuple, set, frozenset)):
+        return [_stage_tree(v, stage_bytes) for v in tree]
+    return tree
+
+
+def _hydrate(raw: Any, load_bytes: Callable[[str], bytes]) -> Any:
+    """Loads every staged ref in a JSON tree back into bytes."""
+    if _is_staged(raw):
+        return load_bytes(raw[STAGED_BYTES_KEY])
+    if isinstance(raw, dict):
+        return {k: _hydrate(v, load_bytes) for k, v in raw.items()}
+    if isinstance(raw, list):
+        return [_hydrate(v, load_bytes) for v in raw]
+    return raw
+
+
+def _json_safe(tree: Any, stage_bytes: Callable[[bytes], str]) -> Any:
+    return _UNTYPED.dump_python(_stage_tree(tree, stage_bytes), mode="json")
+
+
+def _encode_value(
+    fn: Callable,
+    name: str,
+    hint: Any,
+    value: Any,
+    stage_bytes: Callable[[bytes], str],
+) -> Any:
     adapter = TypeAdapter(hint)
+    # JSON mode would inline bytes, so a value holding any is dumped to
+    # Python objects first and each bytes leaf staged.
+    has_bytes = _contains_bytes(value)
+    mode = "python" if has_bytes else "json"
     # The validate check below covers mismatches, so skip per-call warnings.
     dumped = adapter.dump_python(
-        value, mode="json", by_alias=True, warnings=False
+        value, mode=mode, by_alias=True, warnings=False
     )
     try:
         adapter.validate_python(dumped)
@@ -73,8 +128,13 @@ def _encode_value(fn: Callable, name: str, hint: Any, value: Any) -> Any:
                 name,
                 fn.__qualname__,
             )
-        return {RAW_VALUE_KEY: _UNTYPED.dump_python(value, mode="json")}
-    return dumped
+        untyped = _UNTYPED.dump_python(value, mode=mode)
+        return {
+            RAW_VALUE_KEY: (
+                _json_safe(untyped, stage_bytes) if has_bytes else untyped
+            )
+        }
+    return _json_safe(dumped, stage_bytes) if has_bytes else dumped
 
 
 def encode_call(
@@ -91,7 +151,9 @@ def encode_call(
         if isinstance(value, (bytes, bytearray)):
             encoded[name] = {STAGED_BYTES_KEY: stage_bytes(bytes(value))}
         else:
-            encoded[name] = _encode_value(fn, name, hints.get(name, Any), value)
+            encoded[name] = _encode_value(
+                fn, name, hints.get(name, Any), value, stage_bytes
+            )
     return encoded
 
 
@@ -107,16 +169,22 @@ def decode_call(
         if _is_staged(raw):
             kwargs[name] = load_bytes(raw[STAGED_BYTES_KEY])
         elif _is_untyped(raw):
-            kwargs[name] = raw[RAW_VALUE_KEY]
+            kwargs[name] = _hydrate(raw[RAW_VALUE_KEY], load_bytes)
         else:
             kwargs[name] = TypeAdapter(hints.get(name, Any)).validate_python(
-                raw
+                _hydrate(raw, load_bytes)
             )
     return kwargs
 
 
-def staged_uris(encoded: dict[str, Any]) -> list[str]:
-    """Returns the GCS URIs of any staged byte arguments."""
-    return [
-        raw[STAGED_BYTES_KEY] for raw in encoded.values() if _is_staged(raw)
-    ]
+def staged_uris(encoded: Any) -> list[str]:
+    """Returns the GCS URIs of every staged bytes value, at any depth."""
+    if _is_staged(encoded):
+        return [encoded[STAGED_BYTES_KEY]]
+    if isinstance(encoded, dict):
+        children = encoded.values()
+    elif isinstance(encoded, list):
+        children = encoded
+    else:
+        return []
+    return [uri for child in children for uri in staged_uris(child)]

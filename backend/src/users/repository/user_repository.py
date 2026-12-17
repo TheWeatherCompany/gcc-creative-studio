@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 import logging
 
 from fastapi import Depends
@@ -24,7 +23,6 @@ from src.common.dto.pagination_response_dto import PaginationResponseDto
 from src.database import get_db
 from src.users.dto.user_search_dto import UserSearchDto
 from src.users.user_model import User, UserModel
-
 
 logger = logging.getLogger(__name__)
 
@@ -40,27 +38,20 @@ class UserRepository(BaseRepository[User, UserModel]):
         email: str,
         include_deleted: bool = False,
     ) -> UserModel | None:
-        """Finds a single user by their email address, ignoring case.
+        """Finds a single user by their email address (case-insensitive).
 
-        Case-insensitive on purpose. Addresses are not case-sensitive in
-        practice, but the unique index on `email` compares exact strings, so
-        an exact match here would happily let one person exist twice under
-        two spellings. Matching on lower() also picks up rows written before
-        addresses were normalised on the way in.
-
-        Duplicates that already exist are reported rather than raised on:
-        MultipleResultsFound during a login would read as a total outage,
-        when the correct response is to merge two rows out of hours.
-
-        include_deleted lets the soft-deleted row through the global filter
-        (src/common/events.py). Live rows sort first, so a deleted spelling
-        never shadows an active account, and only a second live row counts
-        as a duplicate.
+        Live rows sort first, so a deleted spelling never shadows an active
+        account, then the oldest. A second live spelling of the same address
+        is logged rather than raised on: failing a sign-in over it would read
+        as an outage, when the fix is to merge the rows out of hours.
         """
+        normalized_email = email.strip().lower()
         result = await self.db.execute(
             select(self.model)
-            .where(func.lower(self.model.email) == email.strip().lower())
-            .order_by(self.model.deleted_at.is_(None).desc(), self.model.id)
+            .where(func.lower(self.model.email) == normalized_email)
+            .order_by(
+                self.model.deleted_at.is_(None).desc(), self.model.id.asc()
+            )
             .execution_options(include_deleted=include_deleted),
         )
         users = result.scalars().all()

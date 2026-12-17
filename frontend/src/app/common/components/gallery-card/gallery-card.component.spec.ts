@@ -20,28 +20,520 @@ import {
   fakeAsync,
   tick,
 } from '@angular/core/testing';
-import {CUSTOM_ELEMENTS_SCHEMA} from '@angular/core';
-import {provideRouter, RouterModule} from '@angular/router';
-import {CommonModule} from '@angular/common';
+import {RouterTestingModule} from '@angular/router/testing';
 import {MatDialogModule} from '@angular/material/dialog';
+import {MatIconModule} from '@angular/material/icon';
+import {MatChipsModule} from '@angular/material/chips';
 import {MatSnackBarModule} from '@angular/material/snack-bar';
-import {NoopAnimationsModule} from '@angular/platform-browser/animations';
+import {NO_ERRORS_SCHEMA, PLATFORM_ID} from '@angular/core';
 import {of, throwError} from 'rxjs';
 
 import {GalleryCardComponent} from './gallery-card.component';
-import {GalleryItem} from '../../models/gallery-item.model';
-import {GalleryService} from '../../../gallery/gallery.service';
 import {UserService} from '../../services/user.service';
+import {GalleryItem} from '../../models/gallery-item.model';
+import {PromoteLauncherService} from '../../services/promote-launcher.service';
+import {WorkspaceStateService} from '../../../services/workspace/workspace-state.service';
+import {WorkspaceScope} from '../../models/workspace.model';
+import {GalleryService} from '../../../gallery/gallery.service';
 
-const makeItem = (overrides: Partial<GalleryItem> = {}): GalleryItem =>
-  ({
-    id: 1,
+describe('GalleryCardComponent', () => {
+  let component: GalleryCardComponent;
+  let fixture: ComponentFixture<GalleryCardComponent>;
+  let mockGalleryService: jasmine.SpyObj<GalleryService>;
+
+  const mockItem: GalleryItem = {
+    id: 42,
+    workspaceId: 1,
     itemType: 'media_item',
-    mimeType: 'video/mp4',
-    presignedUrls: ['https://example.com/a.mp4'],
-    presignedThumbnailUrls: [],
-    ...overrides,
-  }) as unknown as GalleryItem;
+    createdAt: '2026-01-01',
+    metadata: {
+      prompt: 'A futuristic city in the clouds',
+    },
+    presignedUrls: ['https://example.com/image.png'],
+    presignedThumbnailUrls: ['https://example.com/thumb.png'],
+    mimeType: 'image/png',
+  };
+
+  beforeEach(async () => {
+    mockGalleryService = jasmine.createSpyObj('GalleryService', [
+      'getAudioAnalysis',
+    ]);
+    mockGalleryService.getAudioAnalysis.and.returnValue(of(null));
+
+    await TestBed.configureTestingModule({
+      declarations: [GalleryCardComponent],
+      imports: [
+        RouterTestingModule,
+        MatDialogModule,
+        MatIconModule,
+        MatChipsModule,
+        MatSnackBarModule,
+      ],
+      schemas: [NO_ERRORS_SCHEMA],
+      providers: [
+        {
+          provide: UserService,
+          useValue: {
+            getUserDetails: () => ({email: 'user@example.com', roles: []}),
+          },
+        },
+        {
+          provide: GalleryService,
+          useValue: mockGalleryService,
+        },
+      ],
+    }).compileComponents();
+
+    fixture = TestBed.createComponent(GalleryCardComponent);
+    component = fixture.componentInstance;
+    component.item = mockItem;
+    fixture.detectChanges();
+  });
+
+  it('should create', () => {
+    expect(component).toBeTruthy();
+  });
+
+  it('should set drag data on onDragStart for single item', () => {
+    let setDataCall: {type: string; data: string} | null = null;
+    const mockEvent = {
+      preventDefault: jasmine.createSpy('preventDefault'),
+      stopPropagation: jasmine.createSpy('stopPropagation'),
+      dataTransfer: {
+        setData: (type: string, data: string) => {
+          setDataCall = {type, data};
+        },
+        setDragImage: jasmine.createSpy('setDragImage'),
+        effectAllowed: '',
+      },
+    } as unknown as DragEvent;
+
+    component.onDragStart(mockEvent);
+
+    expect(component.isDragging).toBeTrue();
+    expect(setDataCall).not.toBeNull();
+    expect(setDataCall!.type).toBe('application/json');
+    const parsed = JSON.parse(setDataCall!.data);
+    expect(parsed.mediaItemIds).toEqual([42]);
+    expect(parsed.itemCount).toBe(1);
+  });
+
+  it('should set drag data for multi-selected items if item is selected', () => {
+    component.isSelected = true;
+    component.selectedItems = new Set([
+      'media_item:42',
+      'media_item:43',
+      'source_asset:10',
+    ]);
+
+    let setDataCall: {type: string; data: string} | null = null;
+    const mockEvent = {
+      preventDefault: jasmine.createSpy('preventDefault'),
+      stopPropagation: jasmine.createSpy('stopPropagation'),
+      dataTransfer: {
+        setData: (type: string, data: string) => {
+          setDataCall = {type, data};
+        },
+        setDragImage: jasmine.createSpy('setDragImage'),
+        effectAllowed: '',
+      },
+    } as unknown as DragEvent;
+
+    component.onDragStart(mockEvent);
+
+    expect(component.isDragging).toBeTrue();
+    expect(setDataCall).not.toBeNull();
+    const parsed = JSON.parse(setDataCall!.data);
+    expect(parsed.mediaItemIds).toContain(42);
+    expect(parsed.mediaItemIds).toContain(43);
+    expect(parsed.sourceAssetIds).toContain(10);
+    expect(parsed.itemCount).toBe(3);
+  });
+
+  it('should reset isDragging on onDragEnd', () => {
+    component.isDragging = true;
+    component.onDragEnd({} as DragEvent);
+    expect(component.isDragging).toBeFalse();
+  });
+
+  it('should render only active carousel image slide on initial load and render additional slides on demand', () => {
+    component.item = {
+      ...mockItem,
+      id: 99,
+      presignedUrls: [
+        'https://example.com/1.png',
+        'https://example.com/2.png',
+        'https://example.com/3.png',
+        'https://example.com/4.png',
+      ],
+      presignedThumbnailUrls: [
+        'https://example.com/t1.webp',
+        'https://example.com/t2.webp',
+        'https://example.com/t3.webp',
+        'https://example.com/t4.webp',
+      ],
+    };
+    fixture.detectChanges();
+
+    let imgs: NodeListOf<HTMLImageElement> =
+      fixture.nativeElement.querySelectorAll('img.media-element');
+    expect(imgs.length).toBe(1);
+    expect(imgs[0].getAttribute('src')).toBe('https://example.com/t1.webp');
+    expect(imgs[0].getAttribute('loading')).toBe('lazy');
+
+    const mockClick = new MouseEvent('click');
+    component.nextImageItem(mockClick);
+    fixture.detectChanges();
+
+    imgs = fixture.nativeElement.querySelectorAll('img.media-element');
+    expect(imgs.length).toBe(2);
+    expect(imgs[1].getAttribute('src')).toBe('https://example.com/t2.webp');
+    expect(imgs[1].getAttribute('loading')).toBe('eager');
+    expect(imgs[1].classList.contains('active')).toBeTrue();
+    expect(imgs[0].classList.contains('inactive')).toBeTrue();
+
+    // Switching to another item resets carousel to index 0 only.
+    component.item = {
+      ...component.item,
+      id: 100,
+    };
+    fixture.detectChanges();
+    imgs = fixture.nativeElement.querySelectorAll('img.media-element');
+    expect(imgs.length).toBe(1);
+    expect(component.currentImageIndex).toBe(0);
+  });
+
+  it('should render only initial thumbnail slide on multi-thumbnail video card', fakeAsync(() => {
+    component.item = {
+      ...mockItem,
+      id: 105,
+      mimeType: 'video/mp4',
+      presignedUrls: [
+        'https://example.com/v1.mp4',
+        'https://example.com/v2.mp4',
+      ],
+      presignedThumbnailUrls: [
+        'https://example.com/vt1.jpg',
+        'https://example.com/vt2.jpg',
+      ],
+    };
+    fixture.detectChanges();
+
+    let imgs: NodeListOf<HTMLImageElement> =
+      fixture.nativeElement.querySelectorAll('img.media-element');
+    expect(imgs.length).toBe(1);
+    expect(imgs[0].getAttribute('src')).toBe('https://example.com/vt1.jpg');
+    expect(imgs[0].getAttribute('loading')).toBe('lazy');
+
+    component.nextImageItem(new MouseEvent('click'));
+    fixture.detectChanges();
+    imgs = fixture.nativeElement.querySelectorAll('img.media-element');
+    expect(imgs.length).toBe(2);
+    expect(imgs[1].getAttribute('src')).toBe('https://example.com/vt2.jpg');
+    expect(imgs[1].getAttribute('loading')).toBe('eager');
+
+    // Hovering after visiting slides 0 and 1 renders only the active video slide.
+    component.onMouseEnter();
+    tick(150);
+    fixture.detectChanges();
+    const videos: NodeListOf<HTMLVideoElement> =
+      fixture.nativeElement.querySelectorAll('video.media-element');
+    expect(videos.length).toBe(1);
+    expect(videos[0].querySelector('source')?.getAttribute('src')).toBe(
+      'https://example.com/v2.mp4',
+    );
+  }));
+
+  it('renders inline revision status text only in personal workspace outside selector mode', () => {
+    const wsState = TestBed.inject(WorkspaceStateService);
+    wsState.setWorkspaces([
+      {
+        id: 1,
+        name: 'My Workspace',
+        ownerId: 'u1',
+        scope: WorkspaceScope.PERSONAL,
+        members: [],
+        memberIds: ['u1'],
+      },
+      {
+        id: 2,
+        name: 'Shared Team',
+        ownerId: 'u2',
+        scope: WorkspaceScope.PRIVATE,
+        members: [],
+        memberIds: ['u1', 'u2'],
+      },
+    ]);
+
+    component.item = {
+      ...mockItem,
+      workspaceId: 1,
+      revisionNumber: 3,
+      revisionCount: 3,
+    };
+    fixture.detectChanges();
+
+    const statusLine = fixture.nativeElement.querySelector('.card-status-line');
+    expect(statusLine?.textContent?.trim()).toBe('v3 · 3 versions');
+
+    component.item = {
+      ...component.item,
+      promotions: [
+        {
+          targetWorkspaceId: 2,
+          targetWorkspaceName: 'Shared Team',
+          targetItemId: 90,
+          promotedRevisionNumber: 1,
+        },
+      ],
+    };
+    fixture.detectChanges();
+    expect(
+      fixture.nativeElement
+        .querySelector('.card-status-line')
+        ?.textContent?.trim(),
+    ).toBe('3 versions · v1 in Shared Team · v3 latest');
+
+    component.item = {
+      ...component.item,
+      revisionNumber: 1,
+      revisionCount: 1,
+      promotions: [
+        {
+          targetWorkspaceId: 2,
+          targetWorkspaceName: 'Shared Team',
+          targetItemId: 90,
+          promotedRevisionNumber: 1,
+        },
+        {
+          targetWorkspaceId: 2,
+          targetWorkspaceName: 'Shared Team',
+          targetItemId: 91,
+          promotedRevisionNumber: 1,
+        },
+      ],
+    };
+    fixture.detectChanges();
+    expect(
+      fixture.nativeElement
+        .querySelector('.card-status-line')
+        ?.textContent?.trim(),
+    ).toBe('Shared to Shared Team');
+
+    const promoteLauncher = TestBed.inject(PromoteLauncherService);
+    const openSpy = spyOn(promoteLauncher, 'openPromoteDialog').and.returnValue(
+      of({
+        response: {
+          targetWorkspaceId: 2,
+          promotedCount: 1,
+          createdCount: 1,
+          updatedCount: 0,
+          promotedItems: [],
+        },
+        targetWorkspaceName: 'Shared Team',
+      }),
+    );
+    let promotedCount = 0;
+    component.promoted.subscribe(() => promotedCount++);
+    const quickBtn = fixture.nativeElement.querySelector(
+      '.quick-promote-btn',
+    ) as HTMLButtonElement;
+    expect(quickBtn).not.toBeNull();
+    quickBtn.click();
+    expect(openSpy).toHaveBeenCalled();
+    expect(promotedCount).toBe(1);
+
+    component.isSelectorMode = true;
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('.card-status-line')).toBeNull();
+
+    component.isSelectorMode = false;
+    component.item = {...component.item, workspaceId: 2};
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('.card-status-line')).toBeNull();
+  });
+
+  it('lazily loads backend waveform, track length, and BPM only on hover and hides them on mouse leave', () => {
+    mockGalleryService.getAudioAnalysis.and.returnValue(
+      of({
+        tracks: [
+          {
+            waveform: [0.25, 0.5, 0.9, 0.4],
+            duration_seconds: 29.8,
+            structure: {bpm: 90},
+          },
+          {
+            musical_profile: {bpm: 124},
+          },
+        ],
+      }),
+    );
+
+    component.item = {
+      id: 99,
+      workspaceId: 1,
+      itemType: 'media_item',
+      createdAt: '2026-01-01',
+      mimeType: 'audio/mpeg',
+      presignedUrls: [
+        'https://example.com/take1.mp3',
+        'https://example.com/take2.mp3',
+      ],
+      metadata: {
+        isAudio: true,
+        mimeType: 'audio/mpeg',
+      },
+    };
+    component.currentImageIndex = 0;
+    fixture.detectChanges();
+
+    const host: HTMLElement = fixture.nativeElement;
+    // Before hover: no API call, shows graphic_eq icon, no hover meta pill
+    expect(mockGalleryService.getAudioAnalysis).not.toHaveBeenCalled();
+    expect(host.querySelector('.audio-card-waveform')).toBeNull();
+    expect(host.querySelector('.audio-hover-meta')).toBeNull();
+    expect(
+      host.querySelector('.audio-card-preview mat-icon')?.textContent?.trim(),
+    ).toBe('graphic_eq');
+
+    // Hover: fetches once and renders waveform bars + duration + BPM
+    component.onMouseEnter();
+    fixture.detectChanges();
+
+    expect(mockGalleryService.getAudioAnalysis).toHaveBeenCalledOnceWith(99);
+    expect(host.querySelectorAll('.audio-card-waveform-bar').length).toBe(4);
+    expect(host.querySelector('.audio-card-preview mat-icon')).toBeNull();
+    const metaText = host.querySelector('.audio-hover-meta')?.textContent ?? '';
+    expect(metaText).toContain('0:30');
+    expect(metaText).toContain('90 BPM');
+
+    // Advance to take 2 (no waveform, musical_profile BPM 124) while hovered
+    component.nextImageItem(new MouseEvent('click'));
+    fixture.detectChanges();
+    expect(host.querySelector('.audio-card-waveform')).toBeNull();
+    expect(
+      host.querySelector('.audio-card-preview mat-icon')?.textContent?.trim(),
+    ).toBe('graphic_eq');
+    expect(host.querySelector('.audio-hover-meta')?.textContent).toContain(
+      '124 BPM',
+    );
+
+    // Switch back to take 1, then leave hover -> hides waveform and meta without re-fetching
+    component.prevImageItem(new MouseEvent('click'));
+    fixture.detectChanges();
+    expect(host.querySelectorAll('.audio-card-waveform-bar').length).toBe(4);
+
+    component.onMouseLeave();
+    fixture.detectChanges();
+    expect(host.querySelector('.audio-card-waveform')).toBeNull();
+    expect(host.querySelector('.audio-hover-meta')).toBeNull();
+    expect(
+      host.querySelector('.audio-card-preview mat-icon')?.textContent?.trim(),
+    ).toBe('graphic_eq');
+
+    // Re-hover: uses cached signal without calling API again and never mutates @Input item
+    component.onMouseEnter();
+    fixture.detectChanges();
+    expect(mockGalleryService.getAudioAnalysis).toHaveBeenCalledTimes(1);
+    expect(component.item.audioAnalysis).toBeUndefined();
+    expect(host.querySelectorAll('.audio-card-waveform-bar').length).toBe(4);
+  });
+
+  it('does not fetch audioAnalysis for source_asset audio and supports probed metadata duration on hover', () => {
+    component.item = {
+      id: 100,
+      workspaceId: 1,
+      itemType: 'source_asset',
+      createdAt: '2026-01-01',
+      mimeType: 'audio/wav',
+      presignedUrls: ['https://example.com/upload.wav'],
+      metadata: {
+        isAudio: true,
+        mimeType: 'audio/wav',
+      },
+    };
+    fixture.detectChanges();
+
+    component.onMouseEnter();
+    // Simulate browser loadedmetadata callback resolving track duration
+    component.probedTrackDurations.set({0: 83.2});
+    fixture.detectChanges();
+
+    const host: HTMLElement = fixture.nativeElement;
+    expect(mockGalleryService.getAudioAnalysis).not.toHaveBeenCalled();
+    expect(host.querySelector('.audio-card-waveform')).toBeNull();
+    const fallbackIcon = host.querySelector('.audio-card-preview mat-icon');
+    expect(fallbackIcon?.textContent?.trim()).toBe('graphic_eq');
+    expect(host.querySelector('.audio-hover-meta')?.textContent?.trim()).toBe(
+      '1:23',
+    );
+  });
+
+  it('retries getAudioAnalysis on subsequent hover after null response and cancels unresolved metadata probe on mouse leave', () => {
+    const createdAudios: Array<{
+      preload: string;
+      src: string;
+      duration: number;
+      onloadedmetadata: (() => void) | null;
+      onerror: (() => void) | null;
+      removeAttribute: jasmine.Spy;
+      load: jasmine.Spy;
+    }> = [];
+    const OriginalAudio = (window as any).Audio;
+    (window as any).Audio = function MockAudio() {
+      const mock = {
+        preload: '',
+        src: '',
+        duration: 45,
+        onloadedmetadata: null,
+        onerror: null,
+        removeAttribute: jasmine.createSpy('removeAttribute'),
+        load: jasmine.createSpy('load'),
+      };
+      createdAudios.push(mock);
+      return mock;
+    };
+
+    try {
+      mockGalleryService.getAudioAnalysis.and.returnValues(
+        of(null),
+        of({tracks: [{waveform: [0.3, 0.7], duration_seconds: 12}]}),
+      );
+
+      component.item = {
+        id: 101,
+        workspaceId: 1,
+        itemType: 'media_item',
+        createdAt: '2026-01-01',
+        mimeType: 'audio/mpeg',
+        presignedUrls: ['https://example.com/tts.mp3'],
+        metadata: {isAudio: true, mimeType: 'audio/mpeg'},
+      };
+      fixture.detectChanges();
+
+      // First hover: getAudioAnalysis emits null -> probes metadata duration
+      component.onMouseEnter();
+      expect(mockGalleryService.getAudioAnalysis).toHaveBeenCalledTimes(1);
+      expect(createdAudios.length).toBe(1);
+
+      // Leave before metadata loads -> cancels probe and clears probed index
+      component.onMouseLeave();
+      expect(createdAudios[0].removeAttribute).toHaveBeenCalledWith('src');
+      expect(createdAudios[0].load).toHaveBeenCalled();
+
+      // Second hover: retries getAudioAnalysis and renders recovered waveform
+      component.onMouseEnter();
+      fixture.detectChanges();
+      expect(mockGalleryService.getAudioAnalysis).toHaveBeenCalledTimes(2);
+      expect(
+        fixture.nativeElement.querySelectorAll('.audio-card-waveform-bar')
+          .length,
+      ).toBe(2);
+    } finally {
+      (window as any).Audio = OriginalAudio;
+    }
+  });
+});
 
 describe('GalleryCardComponent favorite toggle', () => {
   let component: GalleryCardComponent;
@@ -50,7 +542,7 @@ describe('GalleryCardComponent favorite toggle', () => {
     Pick<GalleryService, 'favorite' | 'unfavorite'>
   >;
 
-  const stopped = () => new MouseEvent('click');
+  const click = () => new MouseEvent('click');
 
   beforeEach(async () => {
     galleryService = jasmine.createSpyObj('GalleryService', [
@@ -61,18 +553,27 @@ describe('GalleryCardComponent favorite toggle', () => {
     await TestBed.configureTestingModule({
       declarations: [GalleryCardComponent],
       imports: [
-        CommonModule,
-        RouterModule,
+        RouterTestingModule,
         MatDialogModule,
+        MatIconModule,
         MatSnackBarModule,
-        NoopAnimationsModule,
       ],
+      schemas: [NO_ERRORS_SCHEMA],
       providers: [
-        provideRouter([]),
         {provide: GalleryService, useValue: galleryService},
         {provide: UserService, useValue: {getUserDetails: () => null}},
+        {
+          provide: PromoteLauncherService,
+          useValue: {isPromoteAvailable: () => false},
+        },
+        {
+          provide: WorkspaceStateService,
+          useValue: {
+            isPersonalItem: () => false,
+            activeWorkspaceId$: of(1),
+          },
+        },
       ],
-      schemas: [CUSTOM_ELEMENTS_SCHEMA],
     }).compileComponents();
 
     fixture = TestBed.createComponent(GalleryCardComponent);
@@ -89,7 +590,7 @@ describe('GalleryCardComponent favorite toggle', () => {
   it('leaves the heart lit after a successful favorite', () => {
     galleryService.favorite.and.returnValue(of(true));
 
-    component.toggleFavorite(stopped());
+    component.toggleFavorite(click());
 
     expect(galleryService.favorite).toHaveBeenCalledWith(42);
     expect(component.item.isFavorite).toBeTrue();
@@ -100,7 +601,7 @@ describe('GalleryCardComponent favorite toggle', () => {
     component.item.isFavorite = true;
     galleryService.unfavorite.and.returnValue(of(false));
 
-    component.toggleFavorite(stopped());
+    component.toggleFavorite(click());
 
     expect(galleryService.unfavorite).toHaveBeenCalledWith(42);
     expect(component.item.isFavorite).toBeFalse();
@@ -111,7 +612,7 @@ describe('GalleryCardComponent favorite toggle', () => {
       throwError(() => new Error('boom')),
     );
 
-    component.toggleFavorite(stopped());
+    component.toggleFavorite(click());
 
     expect(component.item.isFavorite).toBeFalse();
     expect(component.isFavoriteUpdating).toBeFalse();
@@ -120,556 +621,88 @@ describe('GalleryCardComponent favorite toggle', () => {
   it('ignores a second toggle while one is in flight', () => {
     component.isFavoriteUpdating = true;
 
-    component.toggleFavorite(stopped());
+    component.toggleFavorite(click());
 
     expect(galleryService.favorite).not.toHaveBeenCalled();
   });
-
-  it('renders the filled heart icon once favorited', () => {
-    galleryService.favorite.and.returnValue(of(true));
-
-    component.toggleFavorite(stopped());
-    fixture.detectChanges();
-
-    const button: HTMLElement =
-      fixture.nativeElement.querySelector('.favorite-btn');
-    expect(button.classList).toContain('is-favorite');
-    expect(button.textContent?.trim()).toBe('favorite');
-  });
 });
 
-/**
- * Logic-level tests: drive the component class directly with mocked
- * dependencies to exercise thumbnail detection, active-clip selection, and
- * hover-intent timing without compiling the full shared-module template.
- */
-describe('GalleryCardComponent (hover preview logic)', () => {
+describe('GalleryCardComponent hover intent', () => {
   let component: GalleryCardComponent;
 
-  const construct = (platformId: 'browser' | 'server' = 'browser') =>
-    new GalleryCardComponent(
-      {} as any, // Router
-      {getUserDetails: () => ({roles: []})} as any, // UserService
-      {} as any, // MatDialog
-      {} as any, // GalleryService
-      {} as any, // MatSnackBar
-      platformId,
-    );
-
-  beforeEach(() => {
-    component = construct('browser');
-  });
-
-  describe('hasThumbnail', () => {
-    it('is true when the item has at least one thumbnail url', () => {
-      component.item = makeItem({presignedThumbnailUrls: ['t.png']});
-      expect(component.hasThumbnail).toBeTrue();
-    });
-
-    it('is false when the thumbnail array is empty', () => {
-      component.item = makeItem({presignedThumbnailUrls: []});
-      expect(component.hasThumbnail).toBeFalse();
-    });
-
-    it('is false when the field is undefined', () => {
-      component.item = makeItem({presignedThumbnailUrls: undefined});
-      expect(component.hasThumbnail).toBeFalse();
-    });
-  });
-
-  describe('activeVideoUrl', () => {
-    it('returns the url at the current carousel index', () => {
-      component.item = makeItem({presignedUrls: ['a.mp4', 'b.mp4']});
-      component.currentImageIndex = 1;
-      expect(component.activeVideoUrl).toBe('b.mp4');
-    });
-
-    it('clamps to the last clip when the index exceeds the clip count', () => {
-      component.item = makeItem({presignedUrls: ['a.mp4', 'b.mp4']});
-      component.currentImageIndex = 5;
-      expect(component.activeVideoUrl).toBe('b.mp4');
-    });
-
-    it('clamps to the first clip for a negative index', () => {
-      component.item = makeItem({presignedUrls: ['a.mp4', 'b.mp4']});
-      component.currentImageIndex = -3;
-      expect(component.activeVideoUrl).toBe('a.mp4');
-    });
-
-    it('returns null when there are no urls', () => {
-      component.item = makeItem({presignedUrls: []});
-      expect(component.activeVideoUrl).toBeNull();
-    });
-  });
-
-  describe('hover intent', () => {
-    beforeEach(() => jasmine.clock().install());
-    afterEach(() => jasmine.clock().uninstall());
-
-    it('sets hoveredVideoId only after the intent delay for videos', () => {
-      component.item = makeItem({id: 42, mimeType: 'video/mp4'});
-      component.onMouseEnter();
-      expect(component.hoveredVideoId).toBeNull();
-      jasmine.clock().tick(150);
-      expect(component.hoveredVideoId).toBe(42);
-    });
-
-    it('cancels the pending timer when the pointer leaves early', () => {
-      component.item = makeItem({id: 42, mimeType: 'video/mp4'});
-      component.onMouseEnter();
-      jasmine.clock().tick(100);
-      component.onMouseLeave();
-      jasmine.clock().tick(100);
-      expect(component.hoveredVideoId).toBeNull();
-    });
-
-    it('does not schedule playback for a video with no clips', () => {
-      component.item = makeItem({
-        id: 5,
-        mimeType: 'video/mp4',
-        presignedUrls: [],
-      });
-      component.onMouseEnter();
-      jasmine.clock().tick(150);
-      expect(component.hoveredVideoId).toBeNull();
-    });
-
-    it('does not schedule playback during SSR (non-browser platform)', () => {
-      const serverComponent = construct('server');
-      serverComponent.item = makeItem({id: 99, mimeType: 'video/mp4'});
-      serverComponent.onMouseEnter();
-      jasmine.clock().tick(150);
-      expect(serverComponent.hoveredVideoId).toBeNull();
-    });
-
-    it('activates audio immediately without waiting for the delay', () => {
-      component.item = makeItem({id: 7, mimeType: 'audio/mpeg'});
-      component.onMouseEnter();
-      expect(component.hoveredAudioId).toBe(7);
-      expect(component.hoveredVideoId).toBeNull();
-    });
-
-    it('clears a pending timer on destroy', () => {
-      component.item = makeItem({id: 42, mimeType: 'video/mp4'});
-      component.onMouseEnter();
-      component.ngOnDestroy();
-      jasmine.clock().tick(150);
-      expect(component.hoveredVideoId).toBeNull();
-    });
-  });
-});
-
-/**
- * Template-level smoke tests: render the component through TestBed so the
- * restructured video branches (thumbnail vs. poster fallback vs. hover clip)
- * are actually compiled and exercised. CommonModule provides the structural
- * directives; CUSTOM_ELEMENTS_SCHEMA stubs the child components
- * (app-gallery-item-overlay, mat-icon, mat-chip).
- */
-describe('GalleryCardComponent (template)', () => {
-  let fixture: ComponentFixture<GalleryCardComponent>;
-  let component: GalleryCardComponent;
-
-  beforeEach(async () => {
-    await TestBed.configureTestingModule({
-      declarations: [GalleryCardComponent],
-      imports: [
-        CommonModule,
-        RouterModule,
-        MatDialogModule,
-        MatSnackBarModule,
-        NoopAnimationsModule,
-      ],
-      providers: [
-        provideRouter([]),
-        {provide: GalleryService, useValue: {}},
-        {provide: UserService, useValue: {getUserDetails: () => null}},
-      ],
-      schemas: [CUSTOM_ELEMENTS_SCHEMA],
-    }).compileComponents();
-
-    fixture = TestBed.createComponent(GalleryCardComponent);
-    component = fixture.componentInstance;
-  });
-
-  it('renders a thumbnail img (not a video) by default when a thumbnail exists', () => {
-    component.item = makeItem({
-      presignedThumbnailUrls: ['https://example.com/t.png'],
-      presignedUrls: ['https://example.com/a.mp4'],
-    });
-    fixture.detectChanges();
-    expect(
-      fixture.nativeElement.querySelector('img.media-element'),
-    ).toBeTruthy();
-    expect(fixture.nativeElement.querySelector('video')).toBeNull();
-  });
-
-  it('renders a single poster-frame video when no thumbnail exists', () => {
-    component.item = makeItem({
-      presignedThumbnailUrls: [],
-      presignedUrls: ['https://example.com/a.mp4', 'https://example.com/b.mp4'],
-    });
-    fixture.detectChanges();
-    const videos = fixture.nativeElement.querySelectorAll('video');
-    expect(videos.length).toBe(1);
-    expect(videos[0].getAttribute('src')).toContain('#t=0.1');
-  });
-
-  it('plays only the active clip on hover', () => {
-    component.item = makeItem({
-      presignedUrls: ['https://example.com/a.mp4', 'https://example.com/b.mp4'],
-    });
-    component.hoveredVideoId = component.item.id;
-    component.currentImageIndex = 1;
-    fixture.detectChanges();
-    const videos = fixture.nativeElement.querySelectorAll('video');
-    expect(videos.length).toBe(1);
-    expect(videos[0].getAttribute('src')).toBe('https://example.com/b.mp4');
-  });
-
-  // PR #28 removed upstream's inline oncanplay/onloadedmetadata handlers,
-  // which a strict CSP blocks. The folders port touches this markup again.
-  it('renders no inline media event handlers on any video branch', () => {
-    component.item = makeItem({presignedThumbnailUrls: []});
-    fixture.detectChanges();
-    const poster: HTMLVideoElement =
-      fixture.nativeElement.querySelector('video');
-    expect(poster.hasAttribute('oncanplay')).toBeFalse();
-    expect(poster.hasAttribute('onloadedmetadata')).toBeFalse();
-
-    component.hoveredVideoId = component.item.id;
-    fixture.detectChanges();
-    const clip: HTMLVideoElement = fixture.nativeElement.querySelector('video');
-    expect(clip.hasAttribute('oncanplay')).toBeFalse();
-    expect(clip.hasAttribute('onloadedmetadata')).toBeFalse();
-  });
-
-  it('makes the card draggable except in the image selector', () => {
-    component.item = makeItem();
-    fixture.detectChanges();
-    const root: HTMLElement = fixture.nativeElement.querySelector('.card-root');
-    expect(root.getAttribute('draggable')).toBe('true');
-
-    fixture.componentRef.setInput('isSelectorMode', true);
-    fixture.detectChanges();
-    expect(root.getAttribute('draggable')).toBe('false');
-  });
-});
-
-const dragEvent = () => {
-  const setData = jasmine.createSpy('setData');
-  const setDragImage = jasmine.createSpy('setDragImage');
-  const event = {
-    preventDefault: jasmine.createSpy('preventDefault'),
-    stopPropagation: jasmine.createSpy('stopPropagation'),
-    dataTransfer: {setData, setDragImage, effectAllowed: ''},
-  } as unknown as DragEvent;
-  const payload = () =>
-    JSON.parse(setData.calls.mostRecent().args[1] as string);
-  return {event, setData, setDragImage, payload};
-};
-
-/** A pointerdown whose target is `el`, as the template would deliver it. */
-const pointerDownOn = (el: Element) =>
-  ({target: el}) as unknown as PointerEvent;
-
-describe('GalleryCardComponent drag', () => {
-  let component: GalleryCardComponent;
-
-  const construct = (platformId: 'browser' | 'server' = 'browser') =>
-    new GalleryCardComponent(
-      {} as any, // Router
-      {getUserDetails: () => ({roles: []})} as any, // UserService
-      {} as any, // MatDialog
-      {} as any, // GalleryService
-      {} as any, // MatSnackBar
-      platformId,
-    );
-
-  beforeEach(() => {
-    component = construct('browser');
-    component.item = makeItem({id: 42, itemType: 'media_item'});
-  });
-
-  it('puts a single item in the payload list for its type', () => {
-    const cases = [
-      {itemType: 'media_item', mediaItemIds: [42], sourceAssetIds: []},
-      {itemType: 'source_asset', mediaItemIds: [], sourceAssetIds: [42]},
-    ] as const;
-    for (const {itemType, mediaItemIds, sourceAssetIds} of cases) {
-      component.item = makeItem({id: 42, itemType});
-      const drag = dragEvent();
-
-      component.onDragStart(drag.event);
-
-      expect(drag.setData.calls.mostRecent().args[0]).toBe('application/json');
-      expect(drag.payload())
-        .withContext(itemType)
-        .toEqual({mediaItemIds, sourceAssetIds, itemCount: 1});
-    }
-  });
-
-  it('drags the whole selection when this item is part of it', () => {
-    component.isSelected = true;
-    component.selectedItems = new Set([
-      'media_item:42',
-      'media_item:43',
-      'source_asset:10',
-    ]);
-    const drag = dragEvent();
-
-    component.onDragStart(drag.event);
-
-    expect(drag.payload().mediaItemIds).toEqual([42, 43]);
-    expect(drag.payload().sourceAssetIds).toEqual([10]);
-    expect(drag.payload().itemCount).toBe(3);
-  });
-
-  it('drags only this item when it is not in the selection', () => {
-    component.isSelected = false;
-    component.selectedItems = new Set(['media_item:43']);
-    const drag = dragEvent();
-
-    component.onDragStart(drag.event);
-
-    expect(drag.payload().mediaItemIds).toEqual([42]);
-    expect(drag.payload().itemCount).toBe(1);
-  });
-
-  it('builds the drag ghost with textContent, never innerHTML', () => {
-    const innerHtml = spyOnProperty(
-      Element.prototype,
-      'innerHTML',
-      'set',
-    ).and.callThrough();
-    const drag = dragEvent();
-
-    component.onDragStart(drag.event);
-
-    const ghost = drag.setDragImage.calls.mostRecent().args[0] as HTMLElement;
-    expect(ghost.textContent).toContain('Moving 1 item');
-    expect(innerHtml).not.toHaveBeenCalled();
-  });
-
-  it('refuses to drag in the image selector', () => {
-    component.isSelectorMode = true;
-    const drag = dragEvent();
-
-    component.onDragStart(drag.event);
-
-    expect(drag.event.preventDefault).toHaveBeenCalled();
-    expect(component.isDragging).toBeFalse();
-    expect(drag.setData).not.toHaveBeenCalled();
-  });
-
-  describe('click right after a drag', () => {
-    beforeEach(() => jasmine.clock().install());
-    afterEach(() => jasmine.clock().uninstall());
-
-    it('swallows the click that ends a drag, then allows clicks again', () => {
-      component.anyItemSelected = true;
-      const toggled = spyOn(component.selectionToggled, 'emit');
-      component.onDragStart(dragEvent().event);
-      component.onDragEnd();
-
-      const first = new MouseEvent('click', {cancelable: true});
-      component.onCardClick(first);
-      expect(first.defaultPrevented).toBeTrue();
-      expect(toggled).not.toHaveBeenCalled();
-
-      jasmine.clock().tick(150);
-      component.onCardClick(new MouseEvent('click', {cancelable: true}));
-      expect(toggled).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  // The heart, the selection tick and the carousel arrows sit inside the
-  // draggable card root, and dragstart fires on the root with the root as
-  // its target, so only the pointerdown knows where the press began.
-  describe('presses that start on a card control', () => {
-    let root: HTMLElement;
-
-    const child = (parent: Element, tag: string, className = '') => {
-      const node = document.createElement(tag);
-      node.className = className;
-      parent.appendChild(node);
-      return node;
-    };
-
-    beforeEach(() => {
-      root = document.createElement('div');
-      root.className = 'card-root';
-      child(child(root, 'button', 'favorite-btn'), 'mat-icon');
-      child(root, 'div', 'selection-indicator');
-      child(child(root, 'button', 'carousel-control next'), 'svg');
-      child(root, 'img', 'media-element');
-    });
-
-    for (const selector of [
-      '.favorite-btn mat-icon',
-      '.selection-indicator',
-      '.carousel-control svg',
-    ]) {
-      it(`cancels a drag that starts on ${selector}`, () => {
-        component.onPointerDownOrigin(
-          pointerDownOn(root.querySelector(selector)!),
-        );
-        const drag = dragEvent();
-
-        component.onDragStart(drag.event);
-
-        expect(drag.event.preventDefault).toHaveBeenCalled();
-        expect(component.isDragging).toBeFalse();
-        expect(drag.setData).not.toHaveBeenCalled();
-      });
-    }
-
-    it('drags normally on the next press after a cancelled one', () => {
-      component.onPointerDownOrigin(
-        pointerDownOn(root.querySelector('.favorite-btn')!),
-      );
-      component.onDragStart(dragEvent().event);
-
-      component.onPointerDownOrigin(
-        pointerDownOn(root.querySelector('.media-element')!),
-      );
-      component.onDragStart(dragEvent().event);
-
-      expect(component.isDragging).toBeTrue();
-    });
-  });
-
-  // The hover-intent timer is armed on mouseenter. A drag that begins inside
-  // the 150 ms window used to let it fire mid-drag and swap the thumbnail for
-  // a playing clip under the drag source; mouseleave never came to stop it.
-  describe('hover preview during a drag', () => {
-    beforeEach(() => {
-      jasmine.clock().install();
-      component.item = makeItem({id: 42, mimeType: 'video/mp4'});
-    });
-    afterEach(() => jasmine.clock().uninstall());
-
-    it('never starts a preview from a timer armed before or during the drag', () => {
-      // The drag begins inside the intent window.
-      component.onMouseEnter();
-      jasmine.clock().tick(100);
-      component.onDragStart(dragEvent().event);
-      jasmine.clock().tick(100);
-      expect(component.hoveredVideoId).toBeNull();
-      component.onDragEnd();
-
-      // The timer is still pending when the card starts dragging.
-      component.onMouseEnter();
-      jasmine.clock().tick(100);
-      component.isDragging = true;
-      jasmine.clock().tick(100);
-      expect(component.hoveredVideoId).toBeNull();
-    });
-
-    it('clears an active preview on dragstart', () => {
-      component.onMouseEnter();
-      jasmine.clock().tick(150);
-      expect(component.hoveredVideoId).toBe(42);
-
-      component.onDragStart(dragEvent().event);
-
-      expect(component.hoveredVideoId).toBeNull();
-    });
-
-    it('arms no preview during a drag, and resets hover state on dragend', () => {
-      component.onDragStart(dragEvent().event);
-
-      component.onMouseEnter();
-      expect(component['hoverIntentTimer']).toBeNull();
-      component.item = makeItem({id: 7, mimeType: 'audio/mpeg'});
-      component.onMouseEnter();
-      expect(component.hoveredAudioId).toBeNull();
-
-      component.hoveredVideoId = 42;
-      component.hoveredAudioId = 7;
-      component.onDragEnd();
-
-      expect(component.isDragging).toBeFalse();
-      expect(component.hoveredVideoId).toBeNull();
-      expect(component.hoveredAudioId).toBeNull();
-    });
-  });
-});
-
-/**
- * The heart fix end to end through the real template: the pointerdown and the
- * dragstart are dispatched on the rendered elements, so the (pointerdown) and
- * (dragstart) bindings on .card-root are exercised, not just the handlers.
- */
-describe('GalleryCardComponent drag (template)', () => {
-  let fixture: ComponentFixture<GalleryCardComponent>;
-  let component: GalleryCardComponent;
-  let galleryService: jasmine.SpyObj<Pick<GalleryService, 'favorite'>>;
-
-  beforeEach(async () => {
-    galleryService = jasmine.createSpyObj('GalleryService', ['favorite']);
-    galleryService.favorite.and.returnValue(of(true));
-
-    await TestBed.configureTestingModule({
-      declarations: [GalleryCardComponent],
-      imports: [
-        CommonModule,
-        RouterModule,
-        MatDialogModule,
-        MatSnackBarModule,
-        NoopAnimationsModule,
-      ],
-      providers: [
-        provideRouter([]),
-        {provide: GalleryService, useValue: galleryService},
-        {provide: UserService, useValue: {getUserDetails: () => null}},
-      ],
-      schemas: [CUSTOM_ELEMENTS_SCHEMA],
-    }).compileComponents();
-
-    fixture = TestBed.createComponent(GalleryCardComponent);
-    component = fixture.componentInstance;
-    component.item = makeItem({
+  const video = (overrides: Partial<GalleryItem> = {}): GalleryItem =>
+    ({
       id: 42,
-      mimeType: 'image/png',
-      presignedUrls: ['https://example.com/a.png'],
-      isFavorite: false,
+      itemType: 'media_item',
+      mimeType: 'video/mp4',
+      presignedUrls: ['https://example.com/a.mp4'],
+      presignedThumbnailUrls: [],
+      ...overrides,
+    }) as unknown as GalleryItem;
+
+  const create = (platformId: 'browser' | 'server' = 'browser') => {
+    TestBed.configureTestingModule({
+      declarations: [GalleryCardComponent],
+      imports: [RouterTestingModule, MatDialogModule, MatSnackBarModule],
+      schemas: [NO_ERRORS_SCHEMA],
+      providers: [
+        {provide: PLATFORM_ID, useValue: platformId},
+        {provide: UserService, useValue: {getUserDetails: () => null}},
+        {provide: GalleryService, useValue: {}},
+        {
+          provide: PromoteLauncherService,
+          useValue: {isPromoteAvailable: () => false},
+        },
+        {
+          provide: WorkspaceStateService,
+          useValue: {isPersonalItem: () => false},
+        },
+      ],
     });
-    fixture.detectChanges();
-  });
-
-  const el = (selector: string): HTMLElement =>
-    fixture.nativeElement.querySelector(selector);
-
-  const startDrag = (): DragEvent => {
-    const event = new DragEvent('dragstart', {bubbles: true, cancelable: true});
-    el('.card-root').dispatchEvent(event);
-    return event;
+    component = TestBed.createComponent(GalleryCardComponent).componentInstance;
   };
 
-  it('cancels a drag pressed on the heart and the heart still toggles', fakeAsync(() => {
-    el('.favorite-btn').dispatchEvent(
-      new PointerEvent('pointerdown', {bubbles: true}),
-    );
-
-    const event = startDrag();
-
-    expect(event.defaultPrevented).toBeTrue();
-    expect(component.isDragging).toBeFalse();
-
-    el('.favorite-btn').click();
-    tick();
-    expect(galleryService.favorite).toHaveBeenCalledWith(42);
+  it('starts the preview only after the pointer lingers', fakeAsync(() => {
+    create();
+    component.item = video();
+    component.onMouseEnter();
+    expect(component.hoveredVideoId).toBeNull();
+    tick(150);
+    expect(component.hoveredVideoId).toBe(42);
   }));
 
-  it('starts a drag pressed on the media', () => {
-    el('img.media-element').dispatchEvent(
-      new PointerEvent('pointerdown', {bubbles: true}),
-    );
+  it('cancels the pending preview when the pointer leaves early', fakeAsync(() => {
+    create();
+    component.item = video();
+    component.onMouseEnter();
+    tick(100);
+    component.onMouseLeave();
+    tick(100);
+    expect(component.hoveredVideoId).toBeNull();
+  }));
 
-    const event = startDrag();
+  it('does not schedule a preview for a video with no clips', fakeAsync(() => {
+    create();
+    component.item = video({presignedUrls: []});
+    component.onMouseEnter();
+    tick(150);
+    expect(component.hoveredVideoId).toBeNull();
+  }));
 
-    expect(event.defaultPrevented).toBeFalse();
-    expect(component.isDragging).toBeTrue();
-  });
+  it('does not schedule a preview during server rendering', fakeAsync(() => {
+    create('server');
+    component.item = video();
+    component.onMouseEnter();
+    tick(150);
+    expect(component.hoveredVideoId).toBeNull();
+  }));
+
+  it('drops a pending preview when the card is destroyed', fakeAsync(() => {
+    create();
+    component.item = video();
+    component.onMouseEnter();
+    component.ngOnDestroy();
+    tick(150);
+    expect(component.hoveredVideoId).toBeNull();
+  }));
 });

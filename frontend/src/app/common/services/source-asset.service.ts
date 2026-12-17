@@ -44,6 +44,8 @@ export interface SourceAssetResponseDto {
   userId: string;
   gcsUri: string;
   originalFilename: string;
+  titles?: string[];
+  descriptions?: string[];
   mimeType: string;
   aspectRatio: string;
   fileHash: string;
@@ -62,6 +64,12 @@ export interface SourceAssetOptionsDto {
   upscaleFactor?: string;
   enhance_input_image?: boolean;
   image_preservation_factor?: number | null;
+  workspaceId?: number;
+  parentMediaItemId?: number | null;
+  folderId?: number | null;
+  parentMediaIndex?: number;
+  parentSourceAssetId?: number;
+  actionSummary?: string;
 }
 
 export interface SourceAssetSearchDto {
@@ -131,16 +139,33 @@ export class SourceAssetService {
     this.loadAssets(true);
   }
 
+  private resolveTargetWorkspaceId(
+    explicitWorkspaceId?: number | null,
+  ): number | null {
+    return (
+      explicitWorkspaceId ?? this.workspaceStateService.getOutputWorkspaceId()
+    );
+  }
+
   uploadAsset(
     file: File,
     options: SourceAssetOptionsDto = {},
+    workspaceIdOverride?: number | null,
+    folderId?: number | null,
   ): Observable<SourceAssetResponseDto> {
     const formData = new FormData();
     formData.append('file', file);
 
-    const activeWorkspaceId = this.workspaceStateService.getActiveWorkspaceId();
-    if (activeWorkspaceId) {
-      formData.append('workspaceId', activeWorkspaceId.toString());
+    const targetWorkspaceId = this.resolveTargetWorkspaceId(
+      workspaceIdOverride ?? options.workspaceId,
+    );
+    if (targetWorkspaceId) {
+      formData.append('workspaceId', targetWorkspaceId.toString());
+    }
+
+    const targetFolderId = folderId ?? options.folderId;
+    if (targetFolderId !== undefined && targetFolderId !== null) {
+      formData.append('folderId', targetFolderId.toString());
     }
 
     if (options.aspectRatio) {
@@ -161,6 +186,24 @@ export class SourceAssetService {
     if (options.upscaleFactor) {
       formData.append('upscaleFactor', options.upscaleFactor);
     }
+    if (
+      options.parentMediaItemId !== undefined &&
+      options.parentMediaItemId !== null
+    ) {
+      formData.append('parentMediaItemId', String(options.parentMediaItemId));
+    }
+    if (options.parentMediaIndex !== undefined) {
+      formData.append('parentMediaIndex', String(options.parentMediaIndex));
+    }
+    if (options.parentSourceAssetId !== undefined) {
+      formData.append(
+        'parentSourceAssetId',
+        String(options.parentSourceAssetId),
+      );
+    }
+    if (options.actionSummary) {
+      formData.append('actionSummary', options.actionSummary);
+    }
 
     return this.http
       .post<SourceAssetResponseDto>(
@@ -177,10 +220,18 @@ export class SourceAssetService {
     const formData = new FormData();
     formData.append('file', file);
 
-    // Declare activeWorkspaceId only once
-    const activeWorkspaceId = this.workspaceStateService.getActiveWorkspaceId();
-    if (activeWorkspaceId) {
-      formData.append('workspaceId', String(activeWorkspaceId));
+    const targetWorkspaceId = this.resolveTargetWorkspaceId(
+      options.workspaceId,
+    );
+    if (targetWorkspaceId) {
+      formData.append('workspaceId', String(targetWorkspaceId));
+    }
+
+    if (
+      options.parentMediaItemId !== undefined &&
+      options.parentMediaItemId !== null
+    ) {
+      formData.append('parentMediaItemId', String(options.parentMediaItemId));
     }
 
     if (options.aspectRatio) {
@@ -218,8 +269,6 @@ export class SourceAssetService {
       )
       .pipe(
         tap(initialItem => {
-          console.log('Upscale job started successfully:', initialItem);
-
           this.activeUpscaleJob.next(initialItem);
           this.startUpscalePolling(String(initialItem.id));
         }),
@@ -232,15 +281,34 @@ export class SourceAssetService {
   ): Observable<MediaItem> {
     const formData = new FormData();
 
-    formData.append('id', String(asset.id));
-    formData.append('gcsUri', asset.gcsUri);
+    const assetMeta = asset as SourceAssetResponseDto & {
+      itemType?: string;
+      isMediaItem?: boolean;
+    };
+    const isMediaItem =
+      assetMeta.itemType === 'media_item' || assetMeta.isMediaItem === true;
+
+    if (isMediaItem) {
+      formData.append('mediaItemId', String(asset.id));
+      if ((asset as any).mediaIndex !== undefined) {
+        formData.append('mediaIndex', String((asset as any).mediaIndex));
+      }
+    } else {
+      formData.append('id', String(asset.id));
+    }
     formData.append('originalFilename', asset.originalFilename);
     formData.append('mimeType', asset.mimeType);
     formData.append('aspectRatio', asset.aspectRatio);
 
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
+    const workspaceId = this.resolveTargetWorkspaceId(options.workspaceId);
     if (workspaceId) {
       formData.append('workspaceId', String(workspaceId));
+    }
+
+    const parentMediaItemId =
+      options.parentMediaItemId ?? (isMediaItem ? asset.id : null);
+    if (parentMediaItemId !== undefined && parentMediaItemId !== null) {
+      formData.append('parentMediaItemId', String(parentMediaItemId));
     }
 
     if (options.upscaleFactor) {
@@ -268,8 +336,6 @@ export class SourceAssetService {
       )
       .pipe(
         tap(initialItem => {
-          console.log('Upscale job started successfully:', initialItem);
-
           this.activeUpscaleJob.next(initialItem);
           this.startUpscalePolling(String(initialItem.id));
         }),
@@ -418,5 +484,20 @@ export class SourceAssetService {
     return this.http.get<SourceAssetResponseDto>(
       `${environment.backendURL}/source_assets/${assetId}`,
     );
+  }
+
+  downloadAssetBlob(url: string): Observable<Blob> {
+    return this.http.get(url, {responseType: 'blob'});
+  }
+
+  downloadExternalAsset(url: string): Observable<Blob> {
+    return this.http.get(url, {responseType: 'blob'});
+  }
+
+  convertImageToPng(file: File): Observable<Blob> {
+    const formData = new FormData();
+    formData.append('file', file);
+    const convertUrl = `${environment.backendURL}/source_assets/convert-to-png`;
+    return this.http.post(convertUrl, formData, {responseType: 'blob'});
   }
 }

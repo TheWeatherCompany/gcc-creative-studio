@@ -22,8 +22,7 @@
 // Include the common styles for Angular Material. We include this here so that you only
 // have to load a single css file for Angular Material in your app.
 // Be sure that you only ever include this mixin once!
-@include mat.elevation-classes();
-@include mat.app-background();
+@include mat.core();
 
 // Define the theme object.
 $creative-studio-theme: mat.define-theme(
@@ -405,6 +404,17 @@ app-workspace-switcher .workspace-name {
   overflow-y: auto;
 }
 
+/* Workflow step history sidebar opened as an overlay (above dialogs) */
+.step-history-sidebar-dialog {
+  .mat-mdc-dialog-container .mat-mdc-dialog-surface {
+    background: transparent;
+    border-radius: 0;
+    box-shadow: none;
+    overflow: visible;
+    height: 100%;
+  }
+}
+
 /* --- Global Custom Scrollbar Styles --- */
 
 /* For Firefox */
@@ -496,6 +506,23 @@ app-workspace-switcher .workspace-name {
     color: #004a99 !important; // Darker blue for better visibility on light snackbar background
     font-weight: 600;
   }
+}
+
+.google-drive-snackbar {
+  --mdc-snackbar-container-color: #000000;
+  --mdc-snackbar-supporting-text-color: #ffffff;
+}
+
+// Tooltip used to reveal a full (truncated) prompt, e.g. in the media lightbox audio stage.
+// Tooltips render in the CDK overlay, so this must live in the global stylesheet.
+.full-prompt-tooltip .mdc-tooltip__surface {
+  max-width: min(32rem, 90vw);
+  max-height: 60vh;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  text-align: left;
+  line-height: 1.4;
 }
 
 // Set by appFileDrop while files are dragged over a drop target.

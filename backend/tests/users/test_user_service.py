@@ -19,8 +19,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError
 
-from src.users.user_model import UserRoleEnum
+from src.users.user_model import UserModel, UserRoleEnum
 from src.users.user_service import DISABLED_ACCOUNT_DETAIL, UserService
 
 
@@ -38,8 +39,12 @@ def fixture_user_service(mock_user_repo):
     return UserService(user_repo=mock_user_repo)
 
 
-class TestCreateOrSyncUser:
-    """Tests for UserService.create_or_sync_user."""
+class TestCreateUserIfNotExists:
+    """Tests for UserService.create_user_if_not_exists.
+
+    Roles arrive from the Okta groups claim and are authoritative, so they
+    are written on create and reconciled on every later sign-in.
+    """
 
     @pytest.mark.anyio
     async def test_creates_user_with_roles_from_the_token(
@@ -48,8 +53,8 @@ class TestCreateOrSyncUser:
         mock_user_repo.get_by_email.return_value = None
         mock_user_repo.create.return_value = mock_user
 
-        result = await user_service.create_or_sync_user(
-            email="new@example.com",
+        result = await user_service.create_user_if_not_exists(
+            email="New@Example.com",
             name="New User",
             picture="http://pic.jpg",
             roles=["admin", "user"],
@@ -65,144 +70,51 @@ class TestCreateOrSyncUser:
         assert created["roles"] == ["admin", "user"]
 
     @pytest.mark.anyio
-    async def test_falls_back_to_the_email_local_part_for_a_missing_name(
-        self, user_service, mock_user_repo, mock_user
+    @pytest.mark.parametrize(
+        ("email", "raw_name", "expected_name"),
+        [
+            ("colleague@example.com", None, "colleague"),
+            ("colleague@example.com", "   ", "colleague"),
+            ("colleague@example.com", "A", "colleague"),
+            ("a@example.com", None, "User"),
+        ],
+    )
+    async def test_new_user_missing_or_short_name_uses_fallback(
+        self,
+        user_service,
+        mock_user_repo,
+        mock_user,
+        email,
+        raw_name,
+        expected_name,
     ):
         """UserCreateDto requires two characters, so an empty Okta
         displayName would otherwise 500 on the user's first request."""
         mock_user_repo.get_by_email.return_value = None
         mock_user_repo.create.return_value = mock_user
 
-        await user_service.create_or_sync_user(
-            email="nameless@example.com",
-            name="",
+        await user_service.create_user_if_not_exists(
+            email=email,
+            name=raw_name,
             picture="",
             roles=["user"],
         )
 
-        assert mock_user_repo.create.call_args[0][0]["name"] == "nameless"
-
-    @pytest.mark.anyio
-    async def test_no_write_when_nothing_changed(
-        self, user_service, mock_user_repo, mock_user
-    ):
-        """This runs on every request across 14 controllers.
-
-        A naive reconcile would issue an UPDATE per API call, so the
-        no-op path must not touch the database at all.
-        """
-        mock_user_repo.get_by_email.return_value = mock_user
-
-        result = await user_service.create_or_sync_user(
-            email="user@example.com",
-            name="Regular User",
-            picture="http://example.com/user.jpg",
-            roles=["user"],
-        )
-
-        assert result == mock_user
-        mock_user_repo.create.assert_not_called()
-        mock_user_repo.update.assert_not_called()
-
-    @pytest.mark.anyio
-    async def test_role_order_and_duplicates_do_not_trigger_a_write(
-        self, user_service, mock_user_repo, mock_admin
-    ):
-        mock_admin.roles = [UserRoleEnum.ADMIN, UserRoleEnum.USER]
-        mock_user_repo.get_by_email.return_value = mock_admin
-
-        await user_service.create_or_sync_user(
-            email="admin@example.com",
-            name="Admin User",
-            picture="http://example.com/admin.jpg",
-            roles=["user", "admin"],
-        )
-
-        mock_user_repo.update.assert_not_called()
-
-    @pytest.mark.anyio
-    async def test_promotes_a_user_whose_groups_gained_admin(
-        self, user_service, mock_user_repo, mock_user, mock_admin
-    ):
-        mock_user_repo.get_by_email.return_value = mock_user
-        mock_user_repo.update.return_value = mock_admin
-
-        result = await user_service.create_or_sync_user(
-            email="user@example.com",
-            name="Regular User",
-            picture="http://example.com/user.jpg",
-            roles=["admin", "user"],
-        )
-
-        assert result == mock_admin
-        mock_user_repo.update.assert_called_once_with(
-            1, {"roles": ["admin", "user"]}
-        )
-
-    @pytest.mark.anyio
-    async def test_demotes_a_user_removed_from_the_admin_group(
-        self, user_service, mock_user_repo, mock_admin, mock_user
-    ):
-        """Removal from an Okta group has to take effect, not just addition."""
-        mock_user_repo.get_by_email.return_value = mock_admin
-        mock_user_repo.update.return_value = mock_user
-
-        await user_service.create_or_sync_user(
-            email="admin@example.com",
-            name="Admin User",
-            picture="http://example.com/admin.jpg",
-            roles=["user"],
-        )
-
-        mock_user_repo.update.assert_called_once_with(2, {"roles": ["user"]})
-
-    @pytest.mark.anyio
-    async def test_updates_a_changed_name_and_picture(
-        self, user_service, mock_user_repo, mock_user
-    ):
-        mock_user_repo.get_by_email.return_value = mock_user
-        mock_user_repo.update.return_value = mock_user
-
-        await user_service.create_or_sync_user(
-            email="user@example.com",
-            name="Renamed User",
-            picture="http://example.com/new.jpg",
-            roles=["user"],
-        )
-
-        mock_user_repo.update.assert_called_once_with(
-            1,
-            {"name": "Renamed User", "picture": "http://example.com/new.jpg"},
-        )
-
-    @pytest.mark.anyio
-    async def test_empty_claims_do_not_blank_a_stored_name_or_picture(
-        self, user_service, mock_user_repo, mock_user
-    ):
-        mock_user_repo.get_by_email.return_value = mock_user
-
-        await user_service.create_or_sync_user(
-            email="user@example.com",
-            name="",
-            picture="",
-            roles=["user"],
-        )
-
-        mock_user_repo.update.assert_not_called()
+        assert mock_user_repo.create.call_args[0][0]["name"] == expected_name
 
     @pytest.mark.anyio
     async def test_roles_from_the_token_are_stored_as_plain_strings(
         self, user_service, mock_user_repo, mock_user
     ):
-        """The guard now passes UserRoleEnum members.
+        """The guard passes UserRoleEnum members.
 
         str() of a member is "UserRoleEnum.ADMIN", so the text[] column has
-        to receive the values, exactly as it did when roles were strings.
+        to receive the values.
         """
         mock_user_repo.get_by_email.return_value = None
         mock_user_repo.create.return_value = mock_user
 
-        await user_service.create_or_sync_user(
+        await user_service.create_user_if_not_exists(
             email="new@example.com",
             name="New User",
             picture="",
@@ -216,6 +128,132 @@ class TestCreateOrSyncUser:
             type(role) is str  # pylint: disable=unidiomatic-typecheck
             for role in stored
         )
+
+    @pytest.mark.anyio
+    async def test_no_write_when_nothing_changed(
+        self, user_service, mock_user_repo, mock_user
+    ):
+        """This runs on every authenticated request.
+
+        A naive reconcile would issue an UPDATE per API call, so the
+        no-op path must not touch the database at all. Role order and
+        duplicates in the claim do not count as a change either.
+        """
+        mock_user.roles = [UserRoleEnum.ADMIN, UserRoleEnum.USER]
+        mock_user_repo.get_by_email.return_value = mock_user
+
+        result = await user_service.create_user_if_not_exists(
+            email="user@example.com",
+            name="Regular User",
+            picture="http://example.com/user.jpg",
+            roles=["user", "admin"],
+        )
+
+        assert result == mock_user
+        mock_user_repo.create.assert_not_called()
+        mock_user_repo.update.assert_not_called()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("stored_roles", "token_roles"),
+        [
+            ([UserRoleEnum.USER], ["admin", "user"]),
+            ([UserRoleEnum.ADMIN], ["user"]),
+        ],
+        ids=["promoted", "demoted"],
+    )
+    async def test_roles_follow_the_groups_claim(
+        self,
+        user_service,
+        mock_user_repo,
+        mock_user,
+        stored_roles,
+        token_roles,
+    ):
+        """Removal from an Okta group has to take effect, not just addition."""
+        mock_user.roles = stored_roles
+        mock_user_repo.get_by_email.return_value = mock_user
+        mock_user_repo.update.return_value = mock_user
+
+        await user_service.create_user_if_not_exists(
+            email="user@example.com",
+            name="Regular User",
+            picture="http://example.com/user.jpg",
+            roles=token_roles,
+        )
+
+        mock_user_repo.update.assert_called_once_with(1, {"roles": token_roles})
+
+    @pytest.mark.anyio
+    async def test_updates_a_changed_name_and_picture(
+        self, user_service, mock_user_repo, mock_user
+    ):
+        mock_user_repo.get_by_email.return_value = mock_user
+        mock_user_repo.update.return_value = mock_user
+
+        await user_service.create_user_if_not_exists(
+            email="user@example.com",
+            name="Renamed User",
+            picture="http://example.com/new.jpg",
+            roles=["user"],
+        )
+
+        mock_user_repo.update.assert_called_once_with(
+            1,
+            {"name": "Renamed User", "picture": "http://example.com/new.jpg"},
+        )
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("empty_name", ["", "   ", None])
+    async def test_empty_claims_do_not_blank_a_stored_name_or_picture(
+        self, user_service, mock_user_repo, mock_user, empty_name
+    ):
+        mock_user_repo.get_by_email.return_value = mock_user
+
+        await user_service.create_user_if_not_exists(
+            email="user@example.com",
+            name=empty_name,
+            picture="",
+            roles=["user"],
+        )
+
+        mock_user_repo.update.assert_not_called()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("existing_name", ["", "   "])
+    async def test_invited_placeholder_gets_okta_roles_and_name_on_first_login(
+        self, user_service, mock_user_repo, existing_name
+    ):
+        """A workspace invite provisions a nameless row with the default role.
+
+        Its owner's first sign-in must fill the row in place, roles included,
+        rather than create a second one.
+        """
+        placeholder = UserModel(
+            id=99,
+            email="invited@example.com",
+            roles=[UserRoleEnum.USER],
+            name=existing_name,
+            picture="",
+        )
+        hydrated = placeholder.model_copy(
+            update={"name": "Invited Colleague", "roles": ["admin"]}
+        )
+        mock_user_repo.get_by_email.return_value = placeholder
+        mock_user_repo.update.return_value = hydrated
+
+        result = await user_service.create_user_if_not_exists(
+            email="Invited@Example.com",
+            name="Invited Colleague",
+            picture="",
+            roles=["admin"],
+        )
+
+        assert result == hydrated
+        mock_user_repo.update.assert_awaited_once_with(
+            99, {"roles": ["admin"], "name": "Invited Colleague"}
+        )
+        mock_user_repo.create.assert_not_called()
 
     @pytest.mark.anyio
     async def test_a_soft_deleted_user_is_refused_without_a_create(
@@ -238,8 +276,8 @@ class TestCreateOrSyncUser:
         mock_user_repo.get_by_email.side_effect = get_by_email
 
         with pytest.raises(HTTPException) as exc_info:
-            await user_service.create_or_sync_user(
-                email="user@example.com",
+            await user_service.create_user_if_not_exists(
+                email="User@Example.com",
                 name="Regular User",
                 picture="",
                 roles=["user"],
@@ -249,6 +287,76 @@ class TestCreateOrSyncUser:
         assert exc_info.value.detail == DISABLED_ACCOUNT_DETAIL
         mock_user_repo.create.assert_not_called()
         mock_user_repo.update.assert_not_called()
+
+    @pytest.mark.anyio
+    async def test_integrity_error_race_returns_the_reconciled_user(
+        self, user_service, mock_user_repo, mock_user, mock_admin
+    ):
+        """A concurrent first request won the insert; this one syncs it."""
+        mock_user_repo.get_by_email.side_effect = [None, mock_user]
+        mock_user_repo.create.side_effect = IntegrityError(
+            "INSERT", {}, Exception("duplicate key")
+        )
+        mock_user_repo.update.return_value = mock_admin
+
+        result = await user_service.create_user_if_not_exists(
+            email="user@example.com",
+            name="Regular User",
+            picture="",
+            roles=["admin"],
+        )
+
+        assert result == mock_admin
+        mock_user_repo.db.rollback.assert_awaited_once()
+        mock_user_repo.update.assert_awaited_once_with(1, {"roles": ["admin"]})
+
+    @pytest.mark.anyio
+    async def test_integrity_error_race_raises_403_for_soft_deleted_user(
+        self, user_service, mock_user_repo
+    ):
+        deleted_user = UserModel(
+            id=43,
+            email="deleted@example.com",
+            roles=[UserRoleEnum.USER],
+            name="Deleted User",
+            deleted_at=datetime.datetime.now(datetime.UTC),
+        )
+        mock_user_repo.get_by_email.side_effect = [None, deleted_user]
+        mock_user_repo.create.side_effect = IntegrityError(
+            "INSERT", {}, Exception("duplicate key")
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await user_service.create_user_if_not_exists(
+                email="deleted@example.com",
+                name="Deleted User",
+                picture="",
+                roles=["user"],
+            )
+
+        assert exc_info.value.status_code == 403
+        assert exc_info.value.detail == DISABLED_ACCOUNT_DETAIL
+        mock_user_repo.db.rollback.assert_awaited_once()
+        mock_user_repo.update.assert_not_called()
+
+    @pytest.mark.anyio
+    async def test_integrity_error_reraises_when_user_still_missing(
+        self, user_service, mock_user_repo
+    ):
+        mock_user_repo.get_by_email.side_effect = [None, None]
+        mock_user_repo.create.side_effect = IntegrityError(
+            "INSERT", {}, Exception("other constraint")
+        )
+
+        with pytest.raises(IntegrityError):
+            await user_service.create_user_if_not_exists(
+                email="broken@example.com",
+                name="Broken User",
+                picture="",
+                roles=["user"],
+            )
+
+        mock_user_repo.db.rollback.assert_awaited_once()
 
 
 class TestGetUserById:

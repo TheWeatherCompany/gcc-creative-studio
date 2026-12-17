@@ -29,9 +29,7 @@
         ' workspace. Click to switch workspaces, invite people or open brand guidelines.'
       "
     >
-      <mat-icon>{{
-        activeWorkspace.scope === WorkspaceScope.PUBLIC ? 'public' : 'lock'
-      }}</mat-icon>
+      <mat-icon>{{ getWorkspaceIcon(activeWorkspace.scope) }}</mat-icon>
       <span class="workspace-name">{{
         activeWorkspace.name || 'Undefined'
       }}</span>

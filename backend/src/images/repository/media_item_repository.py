@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+from typing import Any
 
 from fastapi import Depends
-from sqlalchemy import func, select
+from pydantic import BaseModel
+from sqlalchemy import String, cast, distinct, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.common.base_repository import BaseRepository
@@ -28,12 +31,34 @@ from src.common.schema.media_item_model import (
 from src.database import get_db
 from src.galleries.dto.gallery_search_dto import GallerySearchDto
 
+logger = logging.getLogger(__name__)
+
 
 class MediaRepository(BaseRepository[MediaItem, MediaItemModel]):
     """Handles database operations for MediaItem objects."""
 
     def __init__(self, db: AsyncSession = Depends(get_db)):
         super().__init__(model=MediaItem, schema=MediaItemModel, db=db)
+
+    async def update(
+        self,
+        item_id: int,
+        update_data: BaseModel | dict[str, Any],
+    ) -> MediaItemModel | None:
+        """Partial update; warns when the item is missing or soft-deleted.
+
+        Generation workers finalize their placeholder item through this
+        method: a ``None`` result means the generated output was discarded
+        (e.g. its folder was deleted while the job was running).
+        """
+        updated = await super().update(item_id, update_data)
+        if updated is None:
+            logger.warning(
+                "Media item %s not updated: it is missing or soft-deleted; "
+                "the update was discarded.",
+                item_id,
+            )
+        return updated
 
     def _active_generation_filters(
         self,
@@ -68,9 +93,15 @@ class MediaRepository(BaseRepository[MediaItem, MediaItemModel]):
         user_id: int,
         mime_type_prefix: str | None = None,
     ) -> int:
-        """Counts a user's in-flight generations, for the per-user cap."""
+        """Counts a user's in-flight generation jobs, for the per-user cap.
+
+        A Nano Banana 3 batch and a clean upscale write one row per image under
+        one batch_id but occupy one worker, so a job is the distinct
+        batch_id, or the row's own id when it has none.
+        """
+        job = func.coalesce(self.model.batch_id, cast(self.model.id, String))
         query = (
-            select(func.count())
+            select(func.count(distinct(job)))
             .select_from(self.model)
             .where(*self._active_generation_filters(user_id, mime_type_prefix))
         )

@@ -17,26 +17,42 @@
 import {
   Component,
   Input,
+  Optional,
   Output,
   EventEmitter,
   OnDestroy,
   Inject,
+  inject,
   PLATFORM_ID,
+  computed,
+  signal,
 } from '@angular/core';
 import {Router} from '@angular/router';
+import {MatSnackBar} from '@angular/material/snack-bar';
+import {handleErrorSnackbar} from '../../../utils/handleMessageSnackbar';
 import {isPlatformBrowser} from '@angular/common';
+import {Subscription} from 'rxjs';
 import {GalleryItem} from '../../models/gallery-item.model';
 import {MediaItemSelection} from '../image-selector/image-selector.component';
 import {UserService} from '../../services/user.service';
 import {MatDialog} from '@angular/material/dialog';
-import {MatSnackBar} from '@angular/material/snack-bar';
 import {UserRolesEnum} from '../../models/user.model';
 import {AssignTagsDialogComponent} from '../assign-tags-dialog/assign-tags-dialog.component';
-import {MediaItem} from '../../models/media-item.model';
+import {
+  AudioAnalysis,
+  AudioTrackAnalysis,
+  MediaItem,
+  formatAudioDuration,
+  getAudioTrackAnalysis,
+  getAudioTrackBpm,
+  getAudioTrackDurationSeconds,
+  getAudioTrackWaveform,
+} from '../../models/media-item.model';
 import {TagModel} from '../../services/tags.service';
-import {GalleryService} from '../../../gallery/gallery.service';
-import {handleErrorSnackbar} from '../../../utils/handleMessageSnackbar';
 import {GalleryDragPayload} from '../../models/folder.model';
+import {WorkspaceStateService} from '../../../services/workspace/workspace-state.service';
+import {PromoteLauncherService} from '../../services/promote-launcher.service';
+import {GalleryService} from '../../../gallery/gallery.service';
 
 @Component({
   selector: 'app-gallery-card',
@@ -46,30 +62,76 @@ import {GalleryDragPayload} from '../../models/folder.model';
 })
 export class GalleryCardComponent implements OnDestroy {
   isAdmin = false;
-
-  isFavoriteUpdating = false;
+  readonly loadedAudioAnalysis = signal<AudioAnalysis | null>(null);
+  readonly probedTrackDurations = signal<Record<number, number>>({});
+  private readonly itemSignal = signal<GalleryItem | undefined>(undefined);
+  private readonly currentImageIndexSignal = signal<number>(0);
+  private audioAnalysisSub?: Subscription;
+  private audioAnalysisInFlight = false;
+  private activeMetadataAudio: HTMLAudioElement | null = null;
+  private activeMetadataProbeIndex: number | null = null;
+  private probedAudioIndices = new Set<number>();
+  private _item!: GalleryItem;
+  private visitedIndices = new Set<number>([0]);
 
   constructor(
     private router: Router,
     private userService: UserService,
     public dialog: MatDialog,
-    private galleryService: GalleryService,
-    private snackBar: MatSnackBar,
     @Inject(PLATFORM_ID) private platformId: Object,
+    private workspaceStateService: WorkspaceStateService,
+    private promoteLauncher: PromoteLauncherService,
+    @Optional() private galleryService?: GalleryService,
   ) {
     const userDetails = this.userService.getUserDetails();
     this.isAdmin = userDetails?.roles?.includes(UserRolesEnum.ADMIN) || false;
   }
-  @Input() item!: GalleryItem;
+
+  @Input()
+  set item(value: GalleryItem) {
+    const isSameItem =
+      this._item?.id === value?.id && this._item?.itemType === value?.itemType;
+    if (!isSameItem) {
+      this.resetHoverAudioState();
+    }
+    this._item = value;
+    this.itemSignal.set(value);
+    if (!isSameItem) {
+      this.resetCarouselState();
+    }
+  }
+  get item(): GalleryItem {
+    return this._item;
+  }
+
+  private resetCarouselState(): void {
+    this.currentImageIndex = 0;
+    this.visitedIndices = new Set<number>([0]);
+    this.loadedMedia = {};
+  }
   @Input() isSelectionMode = false;
   @Input() isSelectorMode = false;
   @Input() isSelected = false;
   @Input() anyItemSelected = false;
   @Input() selectedItems: Set<string> = new Set();
   @Input() filteredTags: string[] = [];
+  /**
+   * When true the card shows only the first image of a multi-image item and
+   * hides the carousel, so any selection reports `selectedIndex: 0`. Used by
+   * pickers whose consumer can only address the first index of a media item.
+   */
+  @Input() set firstIndexOnly(value: boolean) {
+    this._firstIndexOnly = value;
+    if (value) this.currentImageIndex = 0;
+  }
+  get firstIndexOnly(): boolean {
+    return this._firstIndexOnly;
+  }
+  private _firstIndexOnly = false;
 
   @Output() mediaItemSelected = new EventEmitter<MediaItemSelection>();
   @Output() mediaSelected = new EventEmitter<GalleryItem>();
+  @Output() promoted = new EventEmitter<void>();
   @Output() selectionToggled = new EventEmitter<{
     item: GalleryItem;
     event: MouseEvent;
@@ -78,25 +140,94 @@ export class GalleryCardComponent implements OnDestroy {
 
   isDragging = false;
   private wasDragged = false;
-  /**
-   * Set on every pointerdown: true when the press began on one of the card's
-   * own controls. The browser starts a drag from the draggable card root with
-   * the root as the event target, so dragstart alone cannot tell where it
-   * began.
-   */
-  private dragBlocked = false;
-  currentImageIndex = 0;
+  get currentImageIndex(): number {
+    return this.currentImageIndexSignal();
+  }
+  set currentImageIndex(val: number) {
+    this.currentImageIndexSignal.set(val);
+  }
   loadedMedia: Record<number, boolean> = {};
   hoveredVideoId: number | null = null;
-  hoveredAudioId: number | null = null;
-
   /**
-   * Delay before a hovered video starts loading/playing. Sweeping the pointer
-   * across the grid should not spin up a full video load per card, so we only
-   * commit once the pointer has lingered past this threshold.
+   * Delay before a hovered video starts loading and playing. Sweeping the
+   * pointer across the grid should not spin up a full video load per card, so
+   * we only commit once the pointer has lingered past this threshold.
    */
   private static readonly HOVER_INTENT_MS = 150;
   private hoverIntentTimer: ReturnType<typeof setTimeout> | null = null;
+  hoveredAudioId: number | null = null;
+
+  get isInPersonalWorkspace(): boolean {
+    return this.workspaceStateService.isPersonalItem(this.item);
+  }
+
+  get cardStatusText(): string {
+    if (!this.item) {
+      return '';
+    }
+    const revCount = this.item.revisionCount ?? 1;
+    const revNum = this.item.revisionNumber ?? revCount;
+    const promos = this.item.promotions ?? [];
+    const maxPromotedRev =
+      promos.length > 0
+        ? Math.max(...promos.map(p => p.promotedRevisionNumber ?? 0))
+        : 0;
+    const targetNames = Array.from(
+      new Set(
+        promos
+          .map(p => p.targetWorkspaceName)
+          .filter((name): name is string => !!name),
+      ),
+    );
+    const sharedLabel =
+      targetNames.length === 1
+        ? `in ${targetNames[0]}`
+        : targetNames.length > 1
+          ? `in ${targetNames.length} workspaces`
+          : promos.length > 1
+            ? `in ${promos.length} workspaces`
+            : 'shared';
+
+    if (
+      promos.length > 0 &&
+      maxPromotedRev > 0 &&
+      revCount > 1 &&
+      revNum > maxPromotedRev
+    ) {
+      return `${revCount} versions · v${maxPromotedRev} ${sharedLabel} · v${revNum} latest`;
+    }
+
+    const parts: string[] = [];
+    if (revCount > 1) {
+      parts.push(`v${revNum} · ${revCount} versions`);
+    }
+    if (promos.length > 0) {
+      parts.push(
+        targetNames.length === 1
+          ? `Shared to ${targetNames[0]}`
+          : targetNames.length > 1
+            ? `Shared to ${targetNames.join(', ')}`
+            : 'Promoted',
+      );
+    }
+    return parts.join(' · ');
+  }
+
+  openQuickPromote(event: MouseEvent): void {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!this.item?.id) {
+      return;
+    }
+    this.promoteLauncher
+      .openPromoteDialog({
+        sourceWorkspaceId: this.item.workspaceId,
+        items: [{id: this.item.id, type: this.item.itemType || 'media_item'}],
+        itemLabel:
+          this.item.titles?.[0] || this.getShortPrompt(this.item.prompt),
+      })
+      .subscribe(() => this.promoted.emit());
+  }
 
   get displayUrls(): string[] {
     if (
@@ -108,28 +239,11 @@ export class GalleryCardComponent implements OnDestroy {
     return this.item.presignedUrls || [];
   }
 
-  /** True when the item carries at least one usable thumbnail image. */
   get hasThumbnail(): boolean {
-    return !!this.item.presignedThumbnailUrls?.length;
-  }
-
-  /**
-   * URL of the single video clip to play while hovering, bounded to the
-   * current carousel index so only the active clip ever loads or plays.
-   */
-  get activeVideoUrl(): string | null {
-    const urls = this.item.presignedUrls;
-    if (!urls || urls.length === 0) {
-      return null;
-    }
-    // The carousel index is bounded by displayUrls (thumbnails), which may
-    // differ in length from the clips, so clamp to the nearest valid clip
-    // rather than snapping back to the first one.
-    const index = Math.min(
-      Math.max(this.currentImageIndex, 0),
-      urls.length - 1,
+    return (
+      !!this.item.presignedThumbnailUrls &&
+      this.item.presignedThumbnailUrls.length > 0
     );
-    return urls[index];
   }
 
   get displayPaddingBottom(): string {
@@ -174,6 +288,55 @@ export class GalleryCardComponent implements OnDestroy {
     }
   }
 
+  get isYoutubeVideo(): boolean {
+    const meta = this.item?.metadata as any;
+    return (
+      meta?.assetType === 'youtube_video' ||
+      meta?.asset_type === 'youtube_video'
+    );
+  }
+
+  readonly currentAudioTrack = computed<AudioTrackAnalysis | null>(() => {
+    const loaded = this.loadedAudioAnalysis();
+    const item = this.itemSignal();
+    return getAudioTrackAnalysis(
+      loaded ? {audioAnalysis: loaded} : item,
+      this.currentImageIndexSignal(),
+    );
+  });
+
+  readonly currentAudioWaveform = computed<number[] | null>(() =>
+    getAudioTrackWaveform(this.currentAudioTrack()),
+  );
+
+  readonly currentAudioBpmLabel = computed<string | null>(() =>
+    getAudioTrackBpm(this.currentAudioTrack()),
+  );
+
+  readonly currentAudioDurationLabel = computed<string | null>(() => {
+    const item = this.itemSignal();
+    const idx = this.currentImageIndexSignal();
+    const itemAny = item as any;
+    const metaAny = item?.metadata as any;
+    const itemDuration =
+      itemAny?.durationSeconds ??
+      itemAny?.duration_seconds ??
+      item?.duration ??
+      metaAny?.durationSeconds ??
+      metaAny?.duration_seconds ??
+      null;
+    const seconds =
+      getAudioTrackDurationSeconds(
+        this.currentAudioTrack(),
+        idx === 0 ? itemDuration : null,
+      ) ?? this.probedTrackDurations()[idx];
+    return formatAudioDuration(seconds);
+  });
+
+  trackByIndex(index: number): number {
+    return index;
+  }
+
   openAssignTagsDialog(event: Event): void {
     event.stopPropagation();
     event.preventDefault();
@@ -197,11 +360,14 @@ export class GalleryCardComponent implements OnDestroy {
     });
   }
 
+  private snackBar = inject(MatSnackBar);
+  isFavoriteUpdating = false;
+
   toggleFavorite(event: Event): void {
     event.stopPropagation();
     event.preventDefault();
 
-    if (this.isFavoriteUpdating) {
+    if (this.isFavoriteUpdating || !this.galleryService) {
       return;
     }
 
@@ -230,6 +396,7 @@ export class GalleryCardComponent implements OnDestroy {
 
   ngOnDestroy() {
     this.clearHoverIntent();
+    this.resetHoverAudioState();
   }
 
   private clearHoverIntent(): void {
@@ -239,75 +406,166 @@ export class GalleryCardComponent implements OnDestroy {
     }
   }
 
-  onPointerDownOrigin(event: PointerEvent): void {
-    const target = event.target as Element | null;
-    this.dragBlocked = !!target?.closest?.(
-      '.favorite-btn, .selection-indicator, .carousel-control',
-    );
-  }
-
   onMouseEnter() {
-    // A drag carried over this card is not a hover.
-    if (this.isDragging) {
-      return;
-    }
-    // Audio only animates an icon, so there is no load to defer.
-    if (this.item.mimeType?.startsWith('audio/')) {
-      this.hoveredAudioId = this.item.id;
-    }
     if (this.item.mimeType?.startsWith('video/')) {
       // Nothing to preview if the item carries no playable clips.
-      if (!this.item.presignedUrls?.length) {
-        return;
-      }
-      // Defer playback until the pointer lingers past the intent threshold.
-      this.clearHoverIntent();
-      if (!isPlatformBrowser(this.platformId)) {
-        return;
-      }
-      this.hoverIntentTimer = setTimeout(() => {
-        if (!this.isDragging) {
-          this.hoveredVideoId = this.item.id;
+      if (this.item.presignedUrls?.length) {
+        // Defer playback until the pointer lingers past the intent threshold.
+        this.clearHoverIntent();
+        if (isPlatformBrowser(this.platformId)) {
+          this.hoverIntentTimer = setTimeout(() => {
+            this.hoveredVideoId = this.item.id;
+            this.hoverIntentTimer = null;
+          }, GalleryCardComponent.HOVER_INTENT_MS);
         }
-        this.hoverIntentTimer = null;
-      }, GalleryCardComponent.HOVER_INTENT_MS);
+      }
+    }
+    if (this.item.mimeType?.startsWith('audio/')) {
+      this.hoveredAudioId = this.item.id;
+      if (!this.ensureAudioWaveformLoaded()) {
+        this.ensureAudioDurationLoaded();
+      }
     }
   }
 
   onMouseLeave() {
-    this.stopHoverPreview();
-  }
-
-  private stopHoverPreview(): void {
     this.clearHoverIntent();
     this.hoveredVideoId = null;
     this.hoveredAudioId = null;
+    if (this.activeMetadataAudio && this.activeMetadataProbeIndex !== null) {
+      this.probedAudioIndices.delete(this.activeMetadataProbeIndex);
+      this.cleanupMetadataAudio();
+    }
   }
 
-  /**
-   * Defensive playback trigger for browsers (Safari/iOS) where declarative
-   * autoplay is not always honored after a programmatic src swap. Compiles to
-   * addEventListener, so it stays CSP-safe unlike an inline on* attribute.
-   */
-  onVideoCanPlay(event: Event): void {
-    const video = event.target as HTMLVideoElement | null;
-    void video?.play().catch(() => {
-      // Autoplay may be blocked (e.g. Low Power Mode); the first frame remains.
-    });
+  private resetHoverAudioState(): void {
+    this.audioAnalysisSub?.unsubscribe();
+    this.audioAnalysisInFlight = false;
+    this.loadedAudioAnalysis.set(null);
+    this.probedAudioIndices.clear();
+    this.probedTrackDurations.set({});
+    this.cleanupMetadataAudio();
+  }
+
+  private ensureAudioWaveformLoaded(): boolean {
+    if (
+      !this.galleryService ||
+      this.item.itemType !== 'media_item' ||
+      this.loadedAudioAnalysis() !== null ||
+      getAudioTrackAnalysis(this.item, 0)
+    ) {
+      return false;
+    }
+    if (this.audioAnalysisInFlight) return true;
+
+    const requestedId = this.item.id;
+    this.audioAnalysisInFlight = true;
+    this.audioAnalysisSub?.unsubscribe();
+    this.audioAnalysisSub = this.galleryService
+      .getAudioAnalysis(requestedId)
+      .subscribe(analysis => {
+        this.audioAnalysisInFlight = false;
+        if (this.item?.id !== requestedId) return;
+        if (analysis) {
+          this.loadedAudioAnalysis.set(analysis);
+        }
+        if (this.hoveredAudioId === requestedId) {
+          this.ensureAudioDurationLoaded();
+        }
+      });
+    return true;
+  }
+
+  private ensureAudioDurationLoaded(): void {
+    const itemId = this.item?.id;
+    const trackIndex = this.currentImageIndex;
+    const url = this.item?.presignedUrls?.[trackIndex];
+    if (
+      this.currentAudioDurationLabel() ||
+      !url ||
+      itemId === undefined ||
+      !isPlatformBrowser(this.platformId) ||
+      typeof Audio === 'undefined' ||
+      this.probedAudioIndices.has(trackIndex)
+    ) {
+      return;
+    }
+
+    this.probedAudioIndices.add(trackIndex);
+    this.cleanupMetadataAudio();
+    try {
+      const audio = new Audio();
+      audio.preload = 'metadata';
+      this.activeMetadataAudio = audio;
+      this.activeMetadataProbeIndex = trackIndex;
+
+      const cleanup = () => {
+        audio.onloadedmetadata = null;
+        audio.onerror = null;
+        if (this.activeMetadataAudio === audio) {
+          this.cleanupMetadataAudio();
+        }
+      };
+
+      audio.onloadedmetadata = () => {
+        const dur = audio.duration;
+        cleanup();
+        if (this.item?.id === itemId && Number.isFinite(dur) && dur > 0) {
+          this.probedTrackDurations.update(prev => ({
+            ...prev,
+            [trackIndex]: dur,
+          }));
+        }
+      };
+      audio.onerror = cleanup;
+      audio.src = url;
+    } catch (err) {
+      console.warn('Failed to probe audio metadata duration:', err);
+      this.probedAudioIndices.delete(trackIndex);
+      this.cleanupMetadataAudio();
+    }
+  }
+
+  private cleanupMetadataAudio(): void {
+    this.activeMetadataProbeIndex = null;
+    if (!this.activeMetadataAudio) return;
+    try {
+      this.activeMetadataAudio.onloadedmetadata = null;
+      this.activeMetadataAudio.onerror = null;
+      this.activeMetadataAudio.removeAttribute('src');
+      this.activeMetadataAudio.load();
+    } catch {
+      // Ignore cleanup errors on detached audio elements
+    }
+    this.activeMetadataAudio = null;
   }
 
   nextImageItem(event: Event) {
     event.stopPropagation();
     event.preventDefault();
     const total = this.displayUrls.length;
+    if (total <= 0) return;
     this.currentImageIndex = (this.currentImageIndex + 1) % total;
+    this.visitedIndices.add(this.currentImageIndex);
+    if (this.hoveredAudioId === this.item.id) {
+      this.ensureAudioDurationLoaded();
+    }
   }
 
   prevImageItem(event: Event) {
     event.stopPropagation();
     event.preventDefault();
     const total = this.displayUrls.length;
+    if (total <= 0) return;
     this.currentImageIndex = (this.currentImageIndex - 1 + total) % total;
+    this.visitedIndices.add(this.currentImageIndex);
+    if (this.hoveredAudioId === this.item.id) {
+      this.ensureAudioDurationLoaded();
+    }
+  }
+
+  shouldRenderSlide(index: number): boolean {
+    return index === this.currentImageIndex || this.visitedIndices.has(index);
   }
 
   onMediaLoad(index = 0): void {
@@ -352,19 +610,13 @@ export class GalleryCardComponent implements OnDestroy {
   }
 
   onDragStart(event: DragEvent): void {
-    // A press on the heart, the selection tick or a carousel arrow would
-    // otherwise drag the whole card; cancelling leaves its click intact.
-    if (this.isSelectorMode || this.dragBlocked) {
+    if (this.isSelectorMode) {
       event.preventDefault();
       return;
     }
     event.stopPropagation();
 
     this.isDragging = true;
-    // The intent timer may still be pending, and mouseleave is not dispatched
-    // during an HTML5 drag, so stop the preview here rather than let it start
-    // or keep playing under the drag source.
-    this.stopHoverPreview();
 
     // Determine if this item or multi-selected items are being dragged
     let mediaItemIds: number[] = [];
@@ -381,10 +633,10 @@ export class GalleryCardComponent implements OnDestroy {
       const selected = Array.from(this.selectedItems);
       mediaItemIds = selected
         .filter(id => id.startsWith('media_item:'))
-        .map(id => parseInt(id.split(':')[1], 10));
+        .map(id => parseInt(id.split(':')[1]));
       sourceAssetIds = selected
         .filter(id => id.startsWith('source_asset:'))
-        .map(id => parseInt(id.split(':')[1], 10));
+        .map(id => parseInt(id.split(':')[1]));
       itemCount = this.selectedItems.size;
     } else {
       if (this.item.itemType === 'media_item') {
@@ -423,11 +675,7 @@ export class GalleryCardComponent implements OnDestroy {
         ghost.style.gap = '6px';
         ghost.style.boxShadow = '0 6px 20px rgba(0, 0, 0, 0.4)';
         ghost.style.zIndex = '99999';
-        // textContent, never innerHTML, so no markup is parsed from a
-        // string here; folder-card builds its ghost the same way.
-        const label = document.createElement('span');
-        label.textContent = `📁 Moving ${itemCount} ${itemCount === 1 ? 'item' : 'items'}`;
-        ghost.appendChild(label);
+        ghost.innerHTML = `<span>📁 Moving ${itemCount} ${itemCount === 1 ? 'item' : 'items'}</span>`;
         document.body.appendChild(ghost);
         event.dataTransfer.setDragImage(ghost, 20, 20);
         setTimeout(() => {
@@ -439,14 +687,12 @@ export class GalleryCardComponent implements OnDestroy {
     }
   }
 
-  onDragEnd(): void {
+  onDragEnd(event: DragEvent): void {
     this.isDragging = false;
     this.wasDragged = true;
     setTimeout(() => {
       this.wasDragged = false;
     }, 150);
-    // The pointer may have been released over another card entirely.
-    this.stopHoverPreview();
   }
 
   onCardClick(event: MouseEvent): void {

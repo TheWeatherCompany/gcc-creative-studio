@@ -20,9 +20,8 @@
   [class.any-selected]="anyItemSelected"
   [class.is-dragging]="isDragging"
   [attr.draggable]="!isSelectorMode"
-  (pointerdown)="onPointerDownOrigin($event)"
   (dragstart)="onDragStart($event)"
-  (dragend)="onDragEnd()"
+  (dragend)="onDragEnd($event)"
   (mouseenter)="onMouseEnter()"
   (mouseleave)="onMouseLeave()"
 >
@@ -34,68 +33,90 @@
     [class.selection-mode]="isSelectionMode"
     draggable="false"
   >
-    <ng-container *ngIf="item.mimeType?.startsWith('image/')">
-      <img
-        *ngFor="let url of displayUrls; let i = index"
-        class="media-element"
-        loading="lazy"
-        [src]="url"
-        [alt]="getShortPrompt(item.prompt)"
-        [class.active]="currentImageIndex === i"
-        [class.inactive]="currentImageIndex !== i"
-        draggable="false"
-        (load)="onMediaLoad(i)"
-      />
+    <ng-container *ngIf="item.mimeType?.startsWith('image/') || isYoutubeVideo">
+      <ng-container
+        *ngFor="let url of displayUrls; let i = index; trackBy: trackByIndex"
+      >
+        <img
+          *ngIf="shouldRenderSlide(i)"
+          class="media-element"
+          [loading]="isYoutubeVideo || i > 0 ? 'eager' : 'lazy'"
+          [src]="url"
+          [alt]="getShortPrompt(item.prompt)"
+          [class.active]="currentImageIndex === i"
+          [class.inactive]="currentImageIndex !== i"
+          draggable="false"
+          (load)="onMediaLoad(i)"
+        />
+      </ng-container>
       <!-- A "spacer" div that defines the aspect ratio of the container -->
-      <div class="spacer" [style.padding-bottom]="displayPaddingBottom"></div>
+      <div
+        class="spacer"
+        [style.padding-bottom]="displayPaddingBottom"
+      ></div>
     </ng-container>
 
-    <ng-container *ngIf="item.mimeType?.startsWith('video/')">
-      <!-- Show video on hover: only the active clip loads and plays -->
+    <ng-container *ngIf="item.mimeType?.startsWith('video/') && !isYoutubeVideo">
+      <!-- Show video on hover -->
       <ng-container *ngIf="hoveredVideoId === item.id">
-        <video
-          *ngIf="activeVideoUrl as videoUrl"
-          class="media-element active"
-          [src]="videoUrl"
-          [attr.aria-label]="getShortPrompt(item.prompt)"
-          draggable="false"
-          muted
-          playsinline
-          loop
-          autoplay
-          (canplay)="onVideoCanPlay($event)"
-        ></video>
-      </ng-container>
-
-      <!-- Show thumbnail (or a first-frame poster) by default -->
-      <ng-container *ngIf="hoveredVideoId !== item.id">
-        <ng-container *ngIf="hasThumbnail; else videoPosterFallback">
-          <img
-            *ngFor="let url of item.presignedThumbnailUrls; let i = index"
+        <ng-container
+          *ngFor="let url of item.presignedUrls; let i = index; trackBy: trackByIndex"
+        >
+          <video
+            *ngIf="currentImageIndex === i"
             class="media-element"
-            loading="lazy"
-            [src]="url"
-            [alt]="getShortPrompt(item.prompt)"
             [class.active]="currentImageIndex === i"
             [class.inactive]="currentImageIndex !== i"
             draggable="false"
-            (load)="onMediaLoad(i)"
-          />
-        </ng-container>
-        <!-- No thumbnail available: render the active clip's first frame as a poster -->
-        <ng-template #videoPosterFallback>
-          <video
-            *ngIf="activeVideoUrl as posterUrl"
-            class="media-element active"
-            [src]="posterUrl + '#t=0.1'"
-            role="img"
-            [attr.aria-label]="getShortPrompt(item.prompt)"
-            draggable="false"
-            preload="metadata"
+            oncanplay="this.play()"
+            onloadedmetadata="this.muted = true"
             muted
             playsinline
-          ></video>
-        </ng-template>
+            loop
+            autoplay
+          >
+            <source [src]="url" [type]="item.mimeType" />
+          </video>
+        </ng-container>
+      </ng-container>
+
+      <!-- Show thumbnail by default -->
+      <ng-container *ngIf="hoveredVideoId !== item.id">
+        <ng-container *ngIf="hasThumbnail">
+          <ng-container
+            *ngFor="let url of item.presignedThumbnailUrls; let i = index; trackBy: trackByIndex"
+          >
+            <img
+              *ngIf="shouldRenderSlide(i)"
+              class="media-element"
+              [loading]="i > 0 ? 'eager' : 'lazy'"
+              [src]="url"
+              [alt]="getShortPrompt(item.prompt)"
+              [class.active]="currentImageIndex === i"
+              [class.inactive]="currentImageIndex !== i"
+              draggable="false"
+              (load)="onMediaLoad(i)"
+            />
+          </ng-container>
+        </ng-container>
+        <ng-container *ngIf="!hasThumbnail">
+          <ng-container
+            *ngFor="let url of item.presignedUrls; let i = index; trackBy: trackByIndex"
+          >
+            <video
+              *ngIf="shouldRenderSlide(i)"
+              class="media-element"
+              [class.active]="currentImageIndex === i"
+              [class.inactive]="currentImageIndex !== i"
+              draggable="false"
+              preload="metadata"
+              muted
+              playsinline
+            >
+              <source [src]="url" [type]="item.mimeType" />
+            </video>
+          </ng-container>
+        </ng-container>
         <!-- Play Button Overlay -->
         <div class="video-play-overlay">
           <svg
@@ -113,16 +134,56 @@
       </ng-container>
 
       <!-- A "spacer" div that defines the aspect ratio of the container -->
-      <div class="spacer" [style.padding-bottom]="displayPaddingBottom"></div>
+      <div
+        class="spacer"
+        [style.padding-bottom]="displayPaddingBottom"
+      ></div>
     </ng-container>
 
     <ng-container *ngIf="item.mimeType?.startsWith('audio/')">
-      <div class="audio-card-preview">
-        <mat-icon [class.playing-icon]="hoveredAudioId === item.id">
-          graphic_eq
-        </mat-icon>
+      <div
+        class="audio-card-preview"
+        [class.has-waveform]="hoveredAudioId === item.id && !!currentAudioWaveform()"
+      >
+        <div
+          *ngIf="hoveredAudioId === item.id && currentAudioWaveform() as bars; else audioIconFallback"
+          class="audio-card-waveform"
+          aria-hidden="true"
+        >
+          <span
+            *ngFor="let bar of bars; trackBy: trackByIndex"
+            class="audio-card-waveform-bar"
+            [style.height.%]="bar * 100"
+          ></span>
+        </div>
+        <ng-template #audioIconFallback>
+          <mat-icon [class.playing-icon]="hoveredAudioId === item.id">
+            graphic_eq
+          </mat-icon>
+        </ng-template>
+        <div
+          *ngIf="hoveredAudioId === item.id && (currentAudioDurationLabel() || currentAudioBpmLabel())"
+          class="audio-hover-meta"
+        >
+          <span *ngIf="currentAudioDurationLabel()" class="audio-meta-item">
+            {{ currentAudioDurationLabel() }}
+          </span>
+          <span
+            *ngIf="currentAudioDurationLabel() && currentAudioBpmLabel()"
+            class="audio-meta-sep"
+            aria-hidden="true"
+          >
+            &middot;
+          </span>
+          <span *ngIf="currentAudioBpmLabel()" class="audio-meta-item">
+            {{ currentAudioBpmLabel() }}
+          </span>
+        </div>
       </div>
-      <div class="spacer" [style.padding-bottom]="displayPaddingBottom"></div>
+      <div
+        class="spacer"
+        [style.padding-bottom]="displayPaddingBottom"
+      ></div>
     </ng-container>
 
     <!-- Glassmorphism Overlay -->
@@ -130,36 +191,7 @@
       [itemType]="item.itemType"
       [mimeType]="item.mimeType"
     ></app-gallery-item-overlay>
-    <div
-      class="selection-indicator"
-      [class.selected]="isSelected"
-      draggable="false"
-      (click)="toggleSelection($event)"
-    >
-      <mat-icon *ngIf="isSelected">check</mat-icon>
-    </div>
-
-    <!-- Tags Section -->
-    <div class="tags-section" *ngIf="(item.tags?.length ?? 0) > 0 || isAdmin">
-      <mat-chip-set>
-        <mat-chip
-          *ngFor="let tag of displayedTags"
-          class="!min-h-[16px] !text-[9px] !px-1"
-          [style.--tag-color]="tag.color || '#E8EAED'"
-        >
-          {{ tag.name }}
-        </mat-chip>
-        <mat-chip
-          *ngIf="hiddenTagsCount > 0"
-          class="!min-h-[16px] !text-[9px] !px-1 !bg-neutral-800 !text-white"
-        >
-          +{{ hiddenTagsCount }} more
-        </mat-chip>
-      </mat-chip-set>
-    </div>
-  </a>
-
-  <!-- Favorite Toggle -->
+      <!-- Favorite Toggle -->
   <button
     type="button"
     class="favorite-btn"
@@ -175,14 +207,53 @@
     <mat-icon>{{ item.isFavorite ? 'favorite' : 'favorite_border' }}</mat-icon>
   </button>
 
-  <!-- Carousel Controls: Only show if there's more than one image -->
-  <ng-container *ngIf="displayUrls && displayUrls.length > 1">
+  <div
+    class="selection-indicator"
+    [class.selected]="isSelected"
+    (click)="toggleSelection($event)"
+  >
+    <mat-icon *ngIf="isSelected">check</mat-icon>
+  </div>
+
+  <!-- Inline revision status -->
+  <div
+    *ngIf="isInPersonalWorkspace && !isSelectorMode && cardStatusText"
+    class="card-status-line tabular-nums"
+    [class.with-tags]="(item.tags?.length ?? 0) > 0"
+  >
+    {{ cardStatusText }}
+  </div>
+
+  <!-- Tags Section -->
+  <div class="tags-section" *ngIf="(item.tags?.length ?? 0) > 0 || isAdmin">
+    <mat-chip-set>
+      <mat-chip *ngFor="let tag of displayedTags" class="!min-h-[16px] !text-[9px] !px-1" [style.--tag-color]="tag.color || '#E8EAED'">
+        {{ tag.name }}
+      </mat-chip>
+      <mat-chip *ngIf="hiddenTagsCount > 0" class="!min-h-[16px] !text-[9px] !px-1 !bg-neutral-800 !text-white">
+        +{{ hiddenTagsCount }} more
+      </mat-chip>
+    </mat-chip-set>
+  </div>
+  
+  </a>
+
+  <button
+    *ngIf="isInPersonalWorkspace && !isSelectorMode && !isSelectionMode && !anyItemSelected"
+    type="button"
+    class="quick-promote-btn"
+    matTooltip="Promote to shared workspace"
+    aria-label="Promote to shared workspace"
+    (click)="openQuickPromote($event)"
+  >
+    <mat-icon>publish</mat-icon>
+  </button>
+
+  <!-- Carousel Controls: Only show if there's more than one image and the
+       consumer can address more than the first index -->
+  <ng-container *ngIf="!firstIndexOnly && displayUrls && displayUrls.length > 1">
     <!-- Previous Button -->
-    <button
-      (click)="prevImageItem($event)"
-      class="carousel-control prev"
-      draggable="false"
-    >
+    <button (click)="prevImageItem($event)" class="carousel-control prev">
       <svg
         xmlns="http://www.w3.org/2000/svg"
         fill="none"
@@ -199,11 +270,7 @@
     </button>
 
     <!-- Next Button -->
-    <button
-      (click)="nextImageItem($event)"
-      class="carousel-control next"
-      draggable="false"
-    >
+    <button (click)="nextImageItem($event)" class="carousel-control next">
       <svg
         xmlns="http://www.w3.org/2000/svg"
         fill="none"

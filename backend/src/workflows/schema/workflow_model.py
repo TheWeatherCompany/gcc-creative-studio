@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Mapping
 import datetime
 from enum import Enum
 from typing import (
@@ -23,14 +24,26 @@ from typing import (
     Union,
 )
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+)
 from sqlalchemy import DateTime, ForeignKey, String, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from src.common.base_dto import BaseDto, normalize_retired_text_model
+from src.common.base_dto import (
+    NANO_BANANA_3_MODEL_ALIASES,
+    RETIRED_TEXT_MODEL_REPLACEMENTS,
+    BaseDto,
+    GenerationModelEnum,
+    normalize_retired_text_model,
+)
 from src.common.base_repository import BaseStringDocument
 from src.database import Base
+from src.workflows.step_state_keys import validate_step_id_chars
 
 
 class NodeTypes(str, Enum):
@@ -38,12 +51,11 @@ class NodeTypes(str, Enum):
 
     USER_INPUT = "user_input"
     GENERATE_TEXT = "generate_text"
-    GENERATE_IMAGE = "generate_image"
-    EDIT_IMAGE = "edit_image"
     GENERATE_VIDEO = "generate_video"
     CROP_IMAGE = "crop_image"
-    VIRTUAL_TRY_ON = "virtual_try_on"
     GENERATE_AUDIO = "generate_audio"
+    IMAGE = "image"
+    LOOP = "loop"
 
 
 # =========================================
@@ -52,12 +64,14 @@ class NodeTypes(str, Enum):
 
 
 class SourceMediaItemLink(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     mediaItemId: int
     mediaIndex: int
     role: str
 
 
 class ReferenceMediaOrAsset(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     previewUrl: str
     sourceAssetId: int | None = None
     sourceMediaItem: SourceMediaItemLink | None = None
@@ -66,8 +80,13 @@ class ReferenceMediaOrAsset(BaseModel):
 class StepOutputReference(BaseModel):
     """Reference to an output from a previous step."""
 
+    model_config = ConfigDict(extra="forbid")
     step: str
     output: str
+
+
+# Media Gallery folder id: a positive JSON number only (no string coercion).
+FolderId = Annotated[int, Field(strict=True, gt=0)]
 
 
 # =========================================
@@ -92,6 +111,13 @@ class StepStatusEnum(str, Enum):
     SKIPPED = "skipped"  # Useful for conditional workflows later on
 
 
+class Point(BaseDto):
+    """Represents 2D coordinates for a step node on the workflow canvas."""
+
+    x: float
+    y: float
+
+
 class BaseStep(BaseDto, Generic[InputT, SettingsT]):
     """Abstract-like base step.
     It defines that every step MUST have 'inputs' and 'settings',
@@ -99,6 +125,8 @@ class BaseStep(BaseDto, Generic[InputT, SettingsT]):
     """
 
     step_id: str
+    position: Point = Field(default_factory=lambda: Point(x=100.0, y=100.0))
+    collapsed: bool = Field(default=False)
 
     # --- Execution State ---
     # These fields are populated during a Workflow Run.
@@ -112,6 +140,12 @@ class BaseStep(BaseDto, Generic[InputT, SettingsT]):
     # --- Definition ---
     inputs: InputT
     settings: SettingsT
+
+    @field_validator("step_id")
+    @classmethod
+    def _reject_iteration_separator(cls, value: str) -> str:
+        """'#' is reserved for '<step_id>#<iteration>' step state keys."""
+        return validate_step_id_chars(value)
 
 
 # =========================================
@@ -129,30 +163,41 @@ WorkflowInputItem = Union[
 
 # --- User Input ---
 class UserInputInputs(BaseModel):
-    pass
+    model_config = ConfigDict(extra="forbid")
+
+
+class UserInputDefinition(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str | None = None
+    name: str
+    type: str
 
 
 class UserInputSettings(BaseModel):
-    pass
+    model_config = ConfigDict(extra="forbid")
+    definitions: list[UserInputDefinition] = Field(default_factory=list)
 
 
 # We inherit from BaseStep and pass in the concrete types for [InputT, SettingsT]
 class UserInputStep(BaseStep[UserInputInputs, UserInputSettings]):
-    type: Literal[NodeTypes.USER_INPUT]
+    type: Literal[NodeTypes.USER_INPUT] = NodeTypes.USER_INPUT
     inputs: UserInputInputs = Field(default_factory=UserInputInputs)
     settings: UserInputSettings = Field(default_factory=UserInputSettings)
 
 
 # --- Generate Text ---
 class GenerateTextInputs(BaseModel):
+    model_config = ConfigDict(extra="allow")
     prompt: StepOutputReference | str
     input_images: WorkflowInputItem | None = None
     input_videos: WorkflowInputItem | None = None
 
 
 class GenerateTextSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     model: str
     temperature: float
+    google_search: bool = False
 
     @field_validator("model", mode="before")
     @classmethod
@@ -163,96 +208,52 @@ class GenerateTextSettings(BaseModel):
 
 
 class GenerateTextStep(BaseStep[GenerateTextInputs, GenerateTextSettings]):
-    type: Literal[NodeTypes.GENERATE_TEXT]
+    type: Literal[NodeTypes.GENERATE_TEXT] = NodeTypes.GENERATE_TEXT
     # We must redeclare them here for Pydantic to know *exactly* which model to use for validation at runtime
     inputs: GenerateTextInputs
     settings: GenerateTextSettings
 
 
-# --- Generate Image ---
-class GenerateImageInputs(BaseModel):
-    prompt: StepOutputReference | str
-
-
-class GenerateImageSettings(BaseModel):
-    model: str
-    brand_guidelines: bool
-    aspect_ratio: str
-    resolution: Literal["1K", "2K", "4K"] = "1K"
-
-
-class GenerateImageStep(BaseStep[GenerateImageInputs, GenerateImageSettings]):
-    type: Literal[NodeTypes.GENERATE_IMAGE]
-    inputs: GenerateImageInputs
-    settings: GenerateImageSettings
-
-
-# --- Edit Image ---
-class EditImageInputs(BaseModel):
-    input_images: WorkflowInputItem
-    prompt: StepOutputReference | str
-
-
-class EditImageSettings(BaseModel):
-    model: str
-    brand_guidelines: bool
-    aspect_ratio: str
-    resolution: Literal["1K", "2K", "4K"] = "1K"
-
-
-class EditImageStep(BaseStep[EditImageInputs, EditImageSettings]):
-    type: Literal[NodeTypes.EDIT_IMAGE]
-    inputs: EditImageInputs
-    settings: EditImageSettings
-
-
 # --- Generate Video ---
 class GenerateVideoInputs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     prompt: StepOutputReference | str
     input_images: WorkflowInputItem | None = None
+    input_video: WorkflowInputItem | None = None
+    input_audio: WorkflowInputItem | None = None
     start_frame: WorkflowInputItem | None = None
     end_frame: WorkflowInputItem | None = None
+    source_video: WorkflowInputItem | None = None
+    # Gallery folder for the generated media; None means the root folder.
+    output_folder: StepOutputReference | FolderId | None = None
 
 
 class GenerateVideoSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     model: str
-    brand_guidelines: bool
-    aspect_ratio: str
+    brand_guidelines: bool = False
+    aspect_ratio: str = "16:9"
+    duration_seconds: int = 8
     input_mode: str | None = None
     resolution: Literal["1K", "2K", "4K"] = "1K"
 
 
 class GenerateVideoStep(BaseStep[GenerateVideoInputs, GenerateVideoSettings]):
-    type: Literal[NodeTypes.GENERATE_VIDEO]
+    type: Literal[NodeTypes.GENERATE_VIDEO] = NodeTypes.GENERATE_VIDEO
     inputs: GenerateVideoInputs
     settings: GenerateVideoSettings
 
 
-# --- Virtual Try-On ---
-class VirtualTryOnInputs(BaseModel):
-    model_image: WorkflowInputItem
-    top_image: WorkflowInputItem | None = None
-    bottom_image: WorkflowInputItem | None = None
-    dress_image: WorkflowInputItem | None = None
-    shoes_image: WorkflowInputItem | None = None
-
-
-class VirtualTryOnSettings(BaseModel):
-    pass
-
-
-class VirtualTryOnStep(BaseStep[VirtualTryOnInputs, VirtualTryOnSettings]):
-    type: Literal[NodeTypes.VIRTUAL_TRY_ON]
-    inputs: VirtualTryOnInputs
-    settings: VirtualTryOnSettings
-
-
 # --- Generate Audio ---
 class GenerateAudioInputs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     prompt: StepOutputReference | str
+    # Gallery folder for the generated media; None means the root folder.
+    output_folder: StepOutputReference | FolderId | None = None
 
 
 class GenerateAudioSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     model: str
     voice_name: str | None = None
     language_code: str | None = None
@@ -268,9 +269,214 @@ class GenerateAudioSettings(BaseModel):
 
 
 class GenerateAudioStep(BaseStep[GenerateAudioInputs, GenerateAudioSettings]):
-    type: Literal[NodeTypes.GENERATE_AUDIO]
+    type: Literal[NodeTypes.GENERATE_AUDIO] = NodeTypes.GENERATE_AUDIO
     inputs: GenerateAudioInputs
     settings: GenerateAudioSettings
+
+
+# --- Image (Unified) ---
+class ImageInputs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Text to Image / Edit Image inputs
+    prompt: StepOutputReference | str | None = None
+    input_images: WorkflowInputItem | None = None
+
+    # Upscale Image input
+    input_image: WorkflowInputItem | None = None
+
+    # Virtual Try-On inputs
+    model_image: WorkflowInputItem | None = None
+    top_image: WorkflowInputItem | None = None
+    bottom_image: WorkflowInputItem | None = None
+    dress_image: WorkflowInputItem | None = None
+    shoes_image: WorkflowInputItem | None = None
+
+    # Gallery folder for the generated media (all modes); None means root.
+    output_folder: StepOutputReference | FolderId | None = None
+
+
+class ImageSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: str = "generate_image"
+    model: str | None = "gemini-3.1-flash-image"
+    aspect_ratio: str | None = "1:1"
+    brand_guidelines: bool = False
+    resolution: Literal["1K", "2K", "4K", "8K"] = "1K"
+    upscale_factor: Literal["x2", "x3", "x4"] = "x2"
+    upscale_resolution: Literal["2K", "4K", "8K"] | None = None
+    enhance_input_image: bool = False
+    image_preservation_factor: float | None = None
+    background: Literal["AUTO", "OPAQUE", "TRANSPARENT"] | None = None
+    output_format: (
+        Literal["PNG", "JPEG", "AUTO", "image/png", "image/jpeg"] | None
+    ) = None
+    thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"] | None = None
+    ultra_high_reference_detail: bool = False
+    google_search: bool = False
+    image_search: bool = False
+    url_context: bool = False
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _normalize_model(cls, value: object) -> object:
+        if (
+            isinstance(value, str)
+            and value.strip().lower() in NANO_BANANA_3_MODEL_ALIASES
+        ):
+            return GenerationModelEnum.GEMINI_NANO_BANANA_3.value
+        return value
+
+    @field_validator("background", "thinking_level", mode="before")
+    @classmethod
+    def _normalize_upper_choice(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned.upper() if cleaned else None
+        return value
+
+    @field_validator("output_format", mode="before")
+    @classmethod
+    def _normalize_output_format(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        lowered = cleaned.lower()
+        if "/" in lowered:
+            return lowered
+        upper = cleaned.upper()
+        return "JPEG" if upper == "JPG" else upper
+
+
+class ImageStep(BaseStep[ImageInputs, ImageSettings]):
+    type: Literal[NodeTypes.IMAGE] = NodeTypes.IMAGE
+    inputs: ImageInputs = Field(default_factory=ImageInputs)
+    settings: ImageSettings = Field(default_factory=ImageSettings)
+
+
+# --- Loop ---
+LoopMode = Literal["folder", "text_input", "linked_items"]
+LoopItemType = Literal["image", "video", "audio"]
+
+
+class LoopInputs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Comma-separated items (text_input mode): fixed text or a reference.
+    items_text: StepOutputReference | str | None = None
+    # Linked Items mode: upstream media output references and Media Gallery
+    # picks (same values as the other media inputs), in iteration order.
+    linked_items: WorkflowInputItem | None = None
+    # Loop-closing back-edge from the last step of the loop body.
+    loop_ending: StepOutputReference | None = None
+    # Folder mode: the Media Gallery folder (id) or a link to a Folder
+    # parameter. Never the root folder.
+    folder: StepOutputReference | FolderId | None = None
+
+
+class LoopSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: LoopMode = "folder"
+    item_type: LoopItemType = "image"
+
+
+class LoopStep(BaseStep[LoopInputs, LoopSettings]):
+    type: Literal[NodeTypes.LOOP] = NodeTypes.LOOP
+    inputs: LoopInputs = Field(default_factory=LoopInputs)
+    settings: LoopSettings = Field(default_factory=LoopSettings)
+
+
+# =========================================
+# Legacy Step Translation Helper
+# =========================================
+
+
+def translate_legacy_step(raw_step: dict | Any) -> dict | Any:
+    """Translates legacy image step dictionaries into unified ImageStep format."""
+    if not isinstance(raw_step, dict):
+        if isinstance(raw_step, BaseModel):
+            raw_step = raw_step.model_dump(by_alias=True)
+        else:
+            return raw_step
+
+    step_type = raw_step.get("type")
+    if step_type in (
+        "generate_image",
+        "edit_image",
+        "upscale_image",
+        "virtual_try_on",
+    ):
+        raw_inputs = raw_step.get("inputs") or {}
+        if isinstance(raw_inputs, BaseModel):
+            raw_inputs = raw_inputs.model_dump(by_alias=True)
+        raw_settings = raw_step.get("settings") or {}
+        if isinstance(raw_settings, BaseModel):
+            raw_settings = raw_settings.model_dump(by_alias=True)
+
+        new_settings = dict(raw_settings)
+        new_inputs = dict(raw_inputs)
+
+        if step_type == "generate_image":
+            new_settings.setdefault("mode", "generate_image")
+            new_settings.setdefault("model", "gemini-3.1-flash-image")
+            new_settings.setdefault("aspect_ratio", "1:1")
+        elif step_type == "edit_image":
+            new_settings.setdefault("mode", "edit_image")
+            new_settings.setdefault("model", "gemini-2.5-flash-image")
+            new_settings.setdefault("aspect_ratio", "1:1")
+        elif step_type == "upscale_image":
+            new_settings.setdefault("mode", "upscale_image")
+            new_settings.setdefault("upscale_factor", "x2")
+        elif step_type == "virtual_try_on":
+            new_settings.setdefault("mode", "virtual_try_on")
+
+        raw_outputs = raw_step.get("outputs")
+        new_outputs = {}
+        if isinstance(raw_outputs, dict):
+            img_val = (
+                raw_outputs.get("generated_image")
+                or raw_outputs.get("edited_image")
+                or raw_outputs.get("upscaled_image")
+                or raw_outputs.get("image_output")
+            )
+            if img_val is not None:
+                new_outputs = {"generated_image": img_val}
+            else:
+                new_outputs = raw_outputs
+
+        translated = {
+            **raw_step,
+            "type": NodeTypes.IMAGE.value,
+            "settings": new_settings,
+            "inputs": new_inputs,
+            "outputs": new_outputs,
+        }
+        return translated
+
+    if step_type == NodeTypes.GENERATE_TEXT.value:
+        raw_settings = raw_step.get("settings")
+        if isinstance(raw_settings, BaseModel):
+            settings_dict = raw_settings.model_dump(by_alias=True)
+        elif isinstance(raw_settings, dict):
+            settings_dict = raw_settings
+        else:
+            return raw_step
+        model_val = settings_dict.get("model")
+        model_key = (
+            model_val.value
+            if isinstance(model_val, Enum)
+            else model_val if isinstance(model_val, str) else None
+        )
+        if model_key in RETIRED_TEXT_MODEL_REPLACEMENTS:
+            return {
+                **raw_step,
+                "settings": {
+                    **settings_dict,
+                    "model": normalize_retired_text_model(model_key),
+                },
+            }
+
+    return raw_step
 
 
 # =========================================
@@ -280,15 +486,117 @@ class GenerateAudioStep(BaseStep[GenerateAudioInputs, GenerateAudioSettings]):
 WorkflowStepUnion = Union[
     UserInputStep,
     GenerateTextStep,
-    GenerateImageStep,
-    EditImageStep,
     GenerateVideoStep,
-    VirtualTryOnStep,
     GenerateAudioStep,
+    ImageStep,
+    LoopStep,
 ]
 
 # Discriminated union based on the 'type' field in each step
 WorkflowStep = Annotated[WorkflowStepUnion, Field(discriminator="type")]
+
+_PERSISTED_STEP_SCHEMAS: dict[
+    str, tuple[type[BaseModel], type[BaseModel], type[BaseModel]]
+] = {
+    NodeTypes.USER_INPUT.value: (
+        UserInputStep,
+        UserInputInputs,
+        UserInputSettings,
+    ),
+    NodeTypes.GENERATE_TEXT.value: (
+        GenerateTextStep,
+        GenerateTextInputs,
+        GenerateTextSettings,
+    ),
+    NodeTypes.GENERATE_VIDEO.value: (
+        GenerateVideoStep,
+        GenerateVideoInputs,
+        GenerateVideoSettings,
+    ),
+    NodeTypes.GENERATE_AUDIO.value: (
+        GenerateAudioStep,
+        GenerateAudioInputs,
+        GenerateAudioSettings,
+    ),
+    NodeTypes.IMAGE.value: (ImageStep, ImageInputs, ImageSettings),
+    NodeTypes.LOOP.value: (LoopStep, LoopInputs, LoopSettings),
+}
+
+
+def _allowed_field_keys(model_cls: type[BaseModel]) -> set[str]:
+    keys: set[str] = set()
+    alias_gen = model_cls.model_config.get("alias_generator")
+    for fname, finfo in model_cls.model_fields.items():
+        keys.add(fname)
+        if finfo.alias:
+            keys.add(finfo.alias)
+        if isinstance(finfo.validation_alias, str):
+            keys.add(finfo.validation_alias)
+        if callable(alias_gen):
+            keys.add(alias_gen(fname))
+    return keys
+
+
+def _filter_model_dict(
+    raw: Mapping[str, Any], model_cls: type[BaseModel]
+) -> dict[str, Any]:
+    allowed = _allowed_field_keys(model_cls)
+    return {k: v for k, v in raw.items() if k in allowed}
+
+
+def _sanitize_input_item(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_sanitize_input_item(el) for el in value]
+    if isinstance(value, Mapping):
+        if "step" in value and "output" in value:
+            return _filter_model_dict(value, StepOutputReference)
+        if "previewUrl" in value or "preview_url" in value:
+            cleaned = _filter_model_dict(value, ReferenceMediaOrAsset)
+            smi = cleaned.get("sourceMediaItem")
+            if isinstance(smi, Mapping):
+                cleaned["sourceMediaItem"] = _filter_model_dict(
+                    smi, SourceMediaItemLink
+                )
+            return cleaned
+        if "mediaItemId" in value or "media_item_id" in value:
+            return _filter_model_dict(value, SourceMediaItemLink)
+    return value
+
+
+def _sanitize_persisted_step(raw_step: Any) -> Any:
+    if not isinstance(raw_step, Mapping):
+        return raw_step
+    schema_tuple = _PERSISTED_STEP_SCHEMAS.get(str(raw_step.get("type") or ""))
+    if schema_tuple is None:
+        return raw_step
+    step_cls, inputs_cls, settings_cls = schema_tuple
+    cleaned = _filter_model_dict(raw_step, step_cls)
+    if isinstance(cleaned.get("position"), Mapping):
+        cleaned["position"] = _filter_model_dict(cleaned["position"], Point)
+    if isinstance(cleaned.get("settings"), Mapping):
+        settings_clean = _filter_model_dict(cleaned["settings"], settings_cls)
+        if settings_cls is UserInputSettings and isinstance(
+            settings_clean.get("definitions"), list
+        ):
+            settings_clean["definitions"] = [
+                (
+                    _filter_model_dict(d, UserInputDefinition)
+                    if isinstance(d, Mapping)
+                    else d
+                )
+                for d in settings_clean["definitions"]
+            ]
+        cleaned["settings"] = settings_clean
+    if isinstance(cleaned.get("inputs"), Mapping):
+        inputs_src = (
+            dict(cleaned["inputs"])
+            if inputs_cls is GenerateTextInputs
+            else _filter_model_dict(cleaned["inputs"], inputs_cls)
+        )
+        cleaned["inputs"] = {
+            k: _sanitize_input_item(val) for k, val in inputs_src.items()
+        }
+    return cleaned
 
 
 # =========================================
@@ -297,18 +605,23 @@ WorkflowStep = Annotated[WorkflowStepUnion, Field(discriminator="type")]
 
 
 class WorkflowRunStatusEnum(str, Enum):
-    """Defines the states for a long-running generation Workflow *run*."""
+    """Defines the states for a long-running generation Workflow *run*.
 
-    # QUEUED, STEP_FAILED and NEEDS_ATTENTION are written by upstream's
-    # release (its migration backfills NEEDS_ATTENTION); nothing here sets
-    # them, they only have to read back.
+    Upstream parks every unrecovered failure in ``NEEDS_ATTENTION`` and has no
+    ``FAILED`` or ``SCHEDULED``. Rows written by this fork before the
+    upgrade still carry those two values, so they stay readable; nothing new
+    sets them.
+    """
+
     QUEUED = "queued"
     RUNNING = "running"
+    # Short-lived: set by the failure callback, then classified.
     STEP_FAILED = "step_failed"
     NEEDS_ATTENTION = "needs_attention"
     COMPLETED = "completed"
-    FAILED = "failed"
     CANCELED = "canceled"
+    # Legacy values from rows written before the upstream upgrade.
+    FAILED = "failed"
     SCHEDULED = "scheduled"
 
 
@@ -343,6 +656,16 @@ class WorkflowBase(BaseModel):
     description: str | None = None
     steps: list[WorkflowStep]
 
+    @field_validator("steps", mode="before")
+    @classmethod
+    def translate_legacy_steps(cls, v: Any) -> Any:
+        if isinstance(v, list):
+            translated = [translate_legacy_step(step) for step in v]
+            if not issubclass(cls, BaseDto):
+                return [_sanitize_persisted_step(step) for step in translated]
+            return translated
+        return v
+
 
 class WorkflowModel(BaseStringDocument, WorkflowBase):
     """The editable workflow *definition* (template).
@@ -356,28 +679,16 @@ class WorkflowCreateDto(WorkflowBase, BaseDto):
     """DTO for creating a new workflow. Inherits fields from WorkflowBase."""
 
 
+class WorkflowValidateDto(WorkflowBase, BaseDto):
+    """DTO for validating a workflow structure without persistence."""
+
+
+class WorkflowValidationResponseDto(BaseModel):
+    """Response model for workflow validation."""
+
+    valid: bool = True
+    message: str = "Workflow structure is valid."
+
+
 class WorkflowExecuteDto(BaseModel):
     args: dict[str, Any]
-
-
-class WorkflowRunModel(BaseStringDocument):
-    """A record of a single, immutable workflow *execution*.
-    This is the "history" item.
-    """
-
-    # --- Contextual Info ---
-    workflow_id: str  # ID of the WorkflowModel definition this run was based on
-    user_id: int
-    workspace_id: int  # Denormalized for easier querying
-
-    # --- Execution Status ---
-    status: WorkflowRunStatusEnum = Field(default=WorkflowRunStatusEnum.RUNNING)
-    started_at: datetime.datetime = Field(
-        default_factory=lambda: datetime.datetime.now(datetime.UTC),
-    )
-    completed_at: datetime.datetime | None = None
-
-    # --- THE SNAPSHOT ---
-    # A copy of the WorkflowBase at the time of the run.
-    # The 'outputs' field in each step will be populated as the run executes.
-    workflow_snapshot: WorkflowBase

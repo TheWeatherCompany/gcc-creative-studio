@@ -21,10 +21,27 @@ on:
       - main
       - develop
       - test
+      # Upstream-sync integration branches, such as merge/v26.12.08.
+      - 'merge/**'
     paths:
       - 'scripts/upstream-sync/**'
       - '.github/workflows/upstream-sync.yml'
       - '.github/workflows/upstream-sync-tooling.yml'
+      # Files the merge tripwires and the substitution test read.
+      - 'backend/main.py'
+      - 'backend/src/**'
+      - 'backend/alembic/**'
+      - 'backend/bootstrap/**'
+      - 'backend/cloudbuild.yaml'
+      - 'frontend/cloudbuild-deploy.yaml'
+      - 'frontend/firebase.json'
+      - 'infra/**'
+      # Read by test_fork_surface.py (it checks the tests FORK_SURFACE.md cites)
+      # and test_migration_checkpoints.py.
+      - 'backend/tests/**'
+      - 'frontend/src/**/*.spec.ts'
+      - 'FORK_SURFACE.md'
+      - 'docs/phase-3-handoff.md'
 
 permissions:
   contents: read
@@ -43,3 +60,6 @@ jobs:
 
     - name: Run tests
       run: uv run --python 3.12 --with pytest pytest scripts/upstream-sync/tests -q
+
+    - name: Check merge tripwires
+      run: uv run --python 3.12 python scripts/upstream-sync/check_merge_tripwires.py

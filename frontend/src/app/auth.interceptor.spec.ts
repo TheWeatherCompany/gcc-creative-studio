@@ -14,14 +14,20 @@
  * limitations under the License.
  */
 
-import {HTTP_INTERCEPTORS, HttpClient} from '@angular/common/http';
-import {
-  HttpClientTestingModule,
-  HttpTestingController,
-} from '@angular/common/http/testing';
 import {TestBed} from '@angular/core/testing';
-import {of} from 'rxjs';
-import {environment} from '../environments/environment';
+import {
+  HTTP_INTERCEPTORS,
+  HttpClient,
+  HttpHeaders,
+  provideHttpClient,
+  withInterceptorsFromDi,
+} from '@angular/common/http';
+import {
+  HttpTestingController,
+  provideHttpClientTesting,
+} from '@angular/common/http/testing';
+import {EMPTY, of, throwError} from 'rxjs';
+
 import {AuthInterceptor} from './auth.interceptor';
 import {AuthService} from './common/services/auth.service';
 
@@ -31,18 +37,18 @@ describe('AuthInterceptor', () => {
   let authService: jasmine.SpyObj<AuthService>;
 
   beforeEach(() => {
-    authService = jasmine.createSpyObj('AuthService', [
-      'getApiToken$',
-      'login',
+    authService = jasmine.createSpyObj<AuthService>('AuthService', [
+      'getValidIdentityPlatformToken$',
+      'renewAfterUnauthorized$',
+      'onSessionRenewalFailed',
+      'recordRejectedRenewedToken',
     ]);
-    authService.getApiToken$.and.returnValue(of('a-token'));
-    authService.login.and.returnValue(Promise.resolve());
-
     TestBed.configureTestingModule({
-      imports: [HttpClientTestingModule],
       providers: [
         {provide: AuthService, useValue: authService},
         {provide: HTTP_INTERCEPTORS, useClass: AuthInterceptor, multi: true},
+        provideHttpClient(withInterceptorsFromDi()),
+        provideHttpClientTesting(),
       ],
     });
     http = TestBed.inject(HttpClient);
@@ -51,84 +57,163 @@ describe('AuthInterceptor', () => {
 
   afterEach(() => httpMock.verify());
 
-  // Deployed builds set backendURL to the relative '/api' so the SPA follows
-  // whichever host served it. The suite otherwise only exercises the absolute
-  // localhost value from environment.ts, so pin the deployed shape too.
-  describe('with a relative backendURL, as deployed', () => {
-    let originalBackendUrl: string;
+  it('adds the bearer token to backend requests', () => {
+    authService.getValidIdentityPlatformToken$.and.returnValue(of('tok'));
 
-    beforeEach(() => {
-      originalBackendUrl = environment.backendURL;
-      (environment as {backendURL: string}).backendURL = '/api';
-    });
+    http.get('/api/thing').subscribe();
 
-    afterEach(() => {
-      (environment as {backendURL: string}).backendURL = originalBackendUrl;
-    });
-
-    it('attaches the bearer token to a relative backend request', () => {
-      http.get('/api/users/me').subscribe();
-
-      const req = httpMock.expectOne('/api/users/me');
-      expect(req.request.headers.get('Authorization')).toBe('Bearer a-token');
-      req.flush({});
-    });
-
-    it('leaves a third-party absolute URL untouched', () => {
-      http.get('https://example.com/api/users/me').subscribe();
-
-      const req = httpMock.expectOne('https://example.com/api/users/me');
-      expect(req.request.headers.has('Authorization')).toBeFalse();
-      req.flush({});
-    });
-  });
-
-  it('attaches the bearer token to backend requests', () => {
-    http.get(`${environment.backendURL}/users/me`).subscribe();
-
-    const req = httpMock.expectOne(`${environment.backendURL}/users/me`);
-    expect(req.request.headers.get('Authorization')).toBe('Bearer a-token');
+    const req = httpMock.expectOne('/api/thing');
+    expect(req.request.headers.get('Authorization')).toBe('Bearer tok');
     req.flush({});
   });
 
-  it('leaves non-backend requests alone', () => {
-    http.get('https://storage.googleapis.com/some-asset.png').subscribe();
+  it('passes through requests that already carry an explicit Authorization header', () => {
+    const headers = new HttpHeaders().set('Authorization', 'Bearer explicit');
 
-    const req = httpMock.expectOne(
-      'https://storage.googleapis.com/some-asset.png',
+    http.get('/api/users/me', {headers}).subscribe();
+
+    const req = httpMock.expectOne('/api/users/me');
+    expect(req.request.headers.get('Authorization')).toBe('Bearer explicit');
+    expect(authService.getValidIdentityPlatformToken$).not.toHaveBeenCalled();
+    req.flush({});
+  });
+
+  it('drops requests quietly when there is no session (no sign-out)', () => {
+    authService.getValidIdentityPlatformToken$.and.returnValue(EMPTY);
+
+    http.get('/api/thing').subscribe();
+
+    httpMock.expectNone('/api/thing');
+    expect(authService.onSessionRenewalFailed).not.toHaveBeenCalled();
+  });
+
+  it('reports renewal errors and rethrows them to the caller', () => {
+    authService.getValidIdentityPlatformToken$.and.returnValue(
+      throwError(() => new Error('silent sign-in failed')),
     );
-    expect(req.request.headers.has('Authorization')).toBeFalse();
-    expect(authService.getApiToken$).not.toHaveBeenCalled();
-    req.flush({});
+    const onError = jasmine.createSpy('onError');
+
+    http.get('/api/thing').subscribe({error: onError});
+
+    expect(onError).toHaveBeenCalled();
+    expect(authService.onSessionRenewalFailed).toHaveBeenCalled();
   });
 
-  it('sends the request unauthenticated rather than blocking it when there is no token', () => {
-    authService.getApiToken$.and.returnValue(of(null));
+  it('does not report 500, 403 or 503 backend HTTP errors as session failures', () => {
+    authService.getValidIdentityPlatformToken$.and.returnValue(of('tok'));
+    const on500 = jasmine.createSpy('on500');
+    const on403 = jasmine.createSpy('on403');
+    const on503 = jasmine.createSpy('on503');
 
-    http.get(`${environment.backendURL}/gallery`).subscribe({error: () => {}});
+    http.get('/api/thing').subscribe({error: on500});
+    httpMock
+      .expectOne('/api/thing')
+      .flush('boom', {status: 500, statusText: 'Server Error'});
 
-    const req = httpMock.expectOne(`${environment.backendURL}/gallery`);
-    expect(req.request.headers.has('Authorization')).toBeFalse();
-    req.flush({});
+    http.get('/api/admin-only').subscribe({error: on403});
+    httpMock
+      .expectOne('/api/admin-only')
+      .flush({detail: 'Forbidden'}, {status: 403, statusText: 'Forbidden'});
+
+    // The backend's answer when Okta's signing keys cannot be fetched. The
+    // token was never judged, so signing in again would only loop.
+    http.get('/api/users/me').subscribe({error: on503});
+    httpMock.expectOne('/api/users/me').flush(
+      {
+        detail: 'The sign-in service could not be reached. Try again shortly.',
+      },
+      {status: 503, statusText: 'Service Unavailable'},
+    );
+
+    expect(on500).toHaveBeenCalled();
+    expect(on403).toHaveBeenCalled();
+    expect(on503).toHaveBeenCalled();
+    expect(authService.renewAfterUnauthorized$).not.toHaveBeenCalled();
+    expect(authService.onSessionRenewalFailed).not.toHaveBeenCalled();
   });
 
-  it('triggers re-authentication on a 401 from the backend', () => {
-    http.get(`${environment.backendURL}/users/me`).subscribe({error: () => {}});
+  it('renews once and retries once on a backend 401 (e.g. slow client clock)', () => {
+    authService.getValidIdentityPlatformToken$.and.returnValue(of('stale-tok'));
+    authService.renewAfterUnauthorized$.and.returnValue(of('fresh-tok'));
+    let responseBody: unknown;
+
+    http.get('/api/thing').subscribe(res => (responseBody = res));
+
+    const first = httpMock.expectOne('/api/thing');
+    expect(first.request.headers.get('Authorization')).toBe('Bearer stale-tok');
+    first.flush(
+      {detail: 'Token expired'},
+      {status: 401, statusText: 'Unauthorized'},
+    );
+
+    expect(authService.renewAfterUnauthorized$).toHaveBeenCalledOnceWith(
+      'stale-tok',
+    );
+    const retried = httpMock.expectOne('/api/thing');
+    expect(retried.request.headers.get('Authorization')).toBe(
+      'Bearer fresh-tok',
+    );
+    retried.flush({ok: true});
+    expect(responseBody).toEqual({ok: true});
+    expect(authService.onSessionRenewalFailed).not.toHaveBeenCalled();
+  });
+
+  it('does not loop if the retried request also returns 401', () => {
+    authService.getValidIdentityPlatformToken$.and.returnValue(of('stale-tok'));
+    authService.renewAfterUnauthorized$.and.returnValue(of('fresh-tok'));
+    const onError = jasmine.createSpy('onError');
+
+    http.get('/api/thing').subscribe({error: onError});
 
     httpMock
-      .expectOne(`${environment.backendURL}/users/me`)
-      .flush({}, {status: 401, statusText: 'Unauthorized'});
+      .expectOne('/api/thing')
+      .flush(
+        {detail: 'Token expired'},
+        {status: 401, statusText: 'Unauthorized'},
+      );
+    httpMock
+      .expectOne('/api/thing')
+      .flush(
+        {detail: 'Still unauthorized'},
+        {status: 401, statusText: 'Unauthorized'},
+      );
 
-    expect(authService.login).toHaveBeenCalled();
+    expect(authService.renewAfterUnauthorized$).toHaveBeenCalledTimes(1);
+    expect(authService.recordRejectedRenewedToken).toHaveBeenCalledOnceWith(
+      'fresh-tok',
+    );
+    expect(onError).toHaveBeenCalled();
   });
 
-  it('does not re-authenticate on other backend errors', () => {
-    http.get(`${environment.backendURL}/users/me`).subscribe({error: () => {}});
+  it('skips 401 renewal when backend rejects an unauthorized organization', () => {
+    authService.getValidIdentityPlatformToken$.and.returnValue(of('tok'));
+    const onError = jasmine.createSpy('onError');
 
+    http.get('/api/thing').subscribe({error: onError});
     httpMock
-      .expectOne(`${environment.backendURL}/users/me`)
-      .flush({}, {status: 500, statusText: 'Server Error'});
+      .expectOne('/api/thing')
+      .flush(
+        {detail: 'User is not authorized to access this application.'},
+        {status: 401, statusText: 'Unauthorized'},
+      );
 
-    expect(authService.login).not.toHaveBeenCalled();
+    expect(authService.renewAfterUnauthorized$).not.toHaveBeenCalled();
+    expect(authService.onSessionRenewalFailed).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalled();
+  });
+
+  it('leaves non-backend requests untouched', () => {
+    http.get('https://example.com/asset.json').subscribe();
+    http.get('//evil.example/asset.json').subscribe();
+
+    const httpsReq = httpMock.expectOne('https://example.com/asset.json');
+    expect(httpsReq.request.headers.has('Authorization')).toBeFalse();
+    httpsReq.flush({});
+
+    const protoRelReq = httpMock.expectOne('//evil.example/asset.json');
+    expect(protoRelReq.request.headers.has('Authorization')).toBeFalse();
+    protoRelReq.flush({});
+
+    expect(authService.getValidIdentityPlatformToken$).not.toHaveBeenCalled();
   });
 });

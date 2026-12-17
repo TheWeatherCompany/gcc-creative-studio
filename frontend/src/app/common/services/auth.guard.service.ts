@@ -23,17 +23,19 @@ import {
   UrlTree,
 } from '@angular/router';
 import {AuthService} from './auth.service';
+import {canActivateWithSilentRenewal} from './auth-token.utils';
+import {LoadingService} from './loading.service';
 import {UserService} from './user.service';
 import {UserRolesEnum} from '../models/user.model';
 import {isPlatformBrowser} from '@angular/common';
-import {Observable, of} from 'rxjs';
+import {Observable} from 'rxjs';
 
-const LOGIN_ROUTE = '/login';
 @Injectable({
   providedIn: 'root',
 })
 export class AuthGuardService implements CanActivate {
   private platformId = inject(PLATFORM_ID);
+  private loadingService = inject(LoadingService);
 
   constructor(
     private authService: AuthService,
@@ -49,27 +51,22 @@ export class AuthGuardService implements CanActivate {
     | Promise<boolean | UrlTree>
     | boolean
     | UrlTree {
-    // Vestigial: SSR was removed, so this always runs in the browser and the
-    // server-side branch below is now unreachable. Left in place for now.
     if (!isPlatformBrowser(this.platformId)) {
       // --- SERVER SIDE ---
       // Allow navigation to render the basic app shell.
       // The client will verify localStorage and redirect if necessary.
-      console.log(
-        'AuthGuard (SSR): Allowing shell render. Client will verify auth.',
-      );
       return true;
     }
 
-    // --- BROWSER SIDE ---
-    if (!this.authService.isLoggedIn()) {
-      // Carry the attempted URL so the Okta round trip lands the user where
-      // they were going rather than on the home page.
-      return this.router.createUrlTree([LOGIN_ROUTE], {
-        queryParams: {returnUrl: state.url},
-      });
-    }
+    return canActivateWithSilentRenewal(
+      this.authService,
+      this.loadingService,
+      state?.url ?? '',
+      () => this.hasRequiredRoles(route),
+    );
+  }
 
+  private hasRequiredRoles(route: ActivatedRouteSnapshot): boolean {
     const requiredRoles = route.data?.['requiredRoles'] as UserRolesEnum[];
     if (requiredRoles && requiredRoles.length > 0) {
       const userDetails = this.userService.getUserDetails();
@@ -78,7 +75,8 @@ export class AuthGuardService implements CanActivate {
 
       if (!hasRole) {
         console.warn('Access denied. Required roles:', requiredRoles);
-        return this.router.createUrlTree(['/']);
+        void this.router.navigate(['/']);
+        return false;
       }
     }
     return true;

@@ -23,6 +23,14 @@ logger = logging.getLogger(__name__)
 # Register SQLAlchemy event listeners
 from src.common import events  # noqa: F401
 
+# The hidden features' tables stay registered while their routers are not
+# mounted: alembic/env.py autogenerates from Base.metadata after importing
+# main, and would otherwise propose dropping them. Models only, no services.
+from src.agents import agent_chat_event_model  # noqa: F401
+from src.agents import agent_session_model  # noqa: F401
+from src.projects.schema import project_model  # noqa: F401
+from src.workbench.schema import timeline_model  # noqa: F401
+
 from contextlib import asynccontextmanager
 from os import getenv
 
@@ -35,8 +43,8 @@ from src.audios.audio_controller import router as audio_router
 from src.brand_guidelines.brand_guideline_controller import (
     router as brand_guideline_router,
 )
-from src.common.log_utils import sanitize_for_log
 from src.common.generation_executor import fail_inflight_jobs
+from src.common.log_utils import sanitize_for_log
 from src.config.config_service import config_service
 from src.galleries.gallery_controller import router as gallery_router
 from src.generation_options.generation_options_controller import (
@@ -55,7 +63,6 @@ from src.source_assets.source_asset_controller import (
 from src.tags.tags_controller import router as tags_router
 from src.users.user_controller import router as user_router
 from src.videos.veo_controller import router as video_router
-from src.workbench.router import router as workbench_router
 from src.workflows.workflow_controller import router as workflow_router
 from src.workflows_executor.workflows_executor_controller import (
     router as workflows_executor_router,
@@ -146,19 +153,54 @@ async def lifespan(app: FastAPI):
     # quota guard. Brand guidelines still run on this pool.
     app.state.executor = build_executor()
 
-    yield
+    # Register workflow session store + dispatcher hooks.
+    from src.auth.auth_guard import (
+        clear_post_auth_hooks,
+        register_post_auth_hook,
+    )
+    from src.auth.iam_signer_credentials_service import (
+        shutdown_signing_executor,
+    )
+    from src.workflows.queue.run_state_service import set_dispatch_hook
+    from src.workflows.queue.workflow_dispatcher import (
+        drain_post_auth_tasks,
+        run_default_dispatch,
+        schedule_post_auth_session,
+    )
 
-    logger.info("Application shutdown terminating")
+    # The post-auth hook stores every caller's token for Cloud Workflows, so
+    # it only runs while workflows are enabled.
+    if config_service.ENABLE_WORKFLOWS:
+        register_post_auth_hook(schedule_post_auth_session)
+        set_dispatch_hook(run_default_dispatch)
 
-    # Fail this process's in-flight jobs first: shutdown(wait=True) blocks
-    # until running jobs return, and on Cloud Run SIGKILL usually lands before
-    # that. The shared engine is never disposed here, so it is still usable.
-    await fail_inflight_jobs(app.state.executor.inflight_job_ids())
+    try:
+        yield
+    finally:
+        clear_post_auth_hooks()
+        set_dispatch_hook(None)
 
-    logger.info("Closing ThreadPoolExecutor...")
-    # Queued jobs were just marked failed, so don't start them.
-    app.state.executor.shutdown(wait=True, cancel_futures=True)
-    # Your shutdown logic here, e.g., closing database connections
+        logger.info("Application shutdown terminating")
+
+        # Fail this process's in-flight jobs before anything that can wait:
+        # the post-auth drain and shutdown(wait=True) both block, and on
+        # Cloud Run SIGKILL usually lands first. The shared engine is never
+        # disposed here, so it is still usable.
+        await fail_inflight_jobs(app.state.executor.inflight_job_ids())
+
+        await drain_post_auth_tasks()
+        shutdown_signing_executor()
+
+        logger.info("Closing ThreadPoolExecutor...")
+        # Queued jobs were just marked failed, so don't start them.
+        app.state.executor.shutdown(wait=True, cancel_futures=True)
+        logger.info("Closing Cloud SQL Python Connector...")
+        try:
+            from src.database import cleanup_connector
+
+            await cleanup_connector()
+        except Exception as e:
+            logger.error(f"Error during database connector cleanup: {e}")
 
 
 app = FastAPI(
@@ -195,11 +237,6 @@ async def root():
     return "You are calling Creative Studio Backend"
 
 
-@app.get("/api/version", tags=["Health Check"])
-def version():
-    return "v0.0.1"
-
-
 configure_cors(app)
 
 app.include_router(imagen_router)
@@ -215,8 +252,22 @@ app.include_router(source_asset_router)
 app.include_router(tags_router)
 app.include_router(workspace_router)
 app.include_router(brand_guideline_router)
-app.include_router(workflow_router)
-app.include_router(workflows_executor_router)
-app.include_router(workbench_router)
+if config_service.ENABLE_WORKFLOWS:
+    app.include_router(workflow_router)
+    app.include_router(workflows_executor_router)
+# Imported only when enabled: the agent service calls vertexai.init at import,
+# and the projects controller imports it.
+if config_service.ENABLE_AGENTS:
+    from src.agents.agent_controller import router as agent_router
+    from src.projects.project_controller import (
+        projects_router,
+        storyboards_router,
+    )
+    from src.workbench.workbench_controller import router as workbench_router
+
+    app.include_router(workbench_router)
+    app.include_router(agent_router)
+    app.include_router(storyboards_router)
+    app.include_router(projects_router)
 app.include_router(folder_router)
 app.include_router(internal_jobs_router)

@@ -23,6 +23,8 @@ on:
       - main
       - develop
       - test
+      # Upstream-sync integration branches, such as merge/v26.12.08.
+      - 'merge/**'
     paths:
       - 'scripts/ci/**'
       - 'backend/cloudbuild.yaml'

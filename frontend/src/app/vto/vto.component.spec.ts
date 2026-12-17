@@ -30,7 +30,7 @@ import {
   provideHttpClientTesting,
 } from '@angular/common/http/testing';
 import {provideRouter} from '@angular/router';
-import {CUSTOM_ELEMENTS_SCHEMA, Injector} from '@angular/core';
+import {CUSTOM_ELEMENTS_SCHEMA} from '@angular/core';
 import {of} from 'rxjs';
 
 import {VtoComponent} from './vto.component';
@@ -38,9 +38,11 @@ import {SearchService} from '../services/search/search.service';
 import {VtoStateService} from '../services/vto-state.service';
 import {WorkspaceStateService} from '../services/workspace/workspace-state.service';
 import {GalleryService} from '../gallery/gallery.service';
-import {NotificationService} from '../common/services/notification.service';
 import {SourceAssetService} from '../common/services/source-asset.service';
-import {setAppInjector} from '../app-injector';
+import {AssetScopeEnum} from '../admin/source-assets-management/source-asset.model';
+import {NotificationService} from '../common/services/notification.service';
+import {useTestBedAppInjector} from '../testing/app-injector.testing';
+import {ROUTING_CASES} from '../testing/workspace-routing.testing';
 import {FileDropDirective} from '../common/upload/file-drop.directive';
 import {FilePasteDirective} from '../common/upload/file-paste.directive';
 
@@ -95,6 +97,9 @@ describe('VtoComponent', () => {
           provide: WorkspaceStateService,
           useValue: {
             getActiveWorkspaceId: () => 1,
+            personalWorkspaceId: () => 1,
+            getOutputWorkspaceId: () => 1,
+            getReferencedGenerationWorkspaceParams: () => ({workspaceId: 1}),
           },
         },
         {provide: SourceAssetService, useValue: {uploadAsset}},
@@ -109,7 +114,7 @@ describe('VtoComponent', () => {
       schemas: [CUSTOM_ELEMENTS_SCHEMA],
     }).compileComponents();
 
-    setAppInjector(TestBed.inject(Injector));
+    useTestBedAppInjector();
     fixture = TestBed.createComponent(VtoComponent);
     component = fixture.componentInstance;
     fixture.detectChanges();
@@ -200,4 +205,95 @@ describe('VtoComponent', () => {
       expect(uploadAsset).not.toHaveBeenCalled();
     });
   });
+
+  for (const c of ROUTING_CASES) {
+    it(`sends tryOn to the output workspace with ${c.name} active`, () => {
+      const searchService = TestBed.inject(SearchService) as any;
+      c.route(TestBed.inject(WorkspaceStateService));
+      component.firstFormGroup.get('model')?.setValue({
+        id: 'model-1',
+        name: 'Model',
+        imageUrl: 'https://example.com/model.png',
+        size: 'M',
+        inputLink: {sourceAssetId: 101},
+      });
+      component.secondFormGroup.get('top')?.setValue({
+        id: 'top-1',
+        name: 'Shirt',
+        imageUrl: 'https://example.com/shirt.png',
+        type: 'top',
+        inputLink: {sourceMediaItem: {mediaItemId: 202, mediaIndex: 0}},
+      });
+
+      component.tryOn();
+
+      const payload =
+        searchService.startVtoGeneration.calls.mostRecent().args[0];
+      expect(payload.workspaceId).toBe(c.workspaceId);
+      expect(payload.contextWorkspaceId).toBe(c.contextWorkspaceId);
+      expect('parentMediaItemId' in payload).toBeFalse();
+      expect(payload.personImage).toEqual({sourceAssetId: 101});
+      expect(payload.topImage).toEqual({
+        sourceMediaItem: {mediaItemId: 202, mediaIndex: 0},
+      });
+    });
+  }
+
+  it('should set parentMediaItemId when personImage references a sourceMediaItem', () => {
+    const searchService = TestBed.inject(SearchService) as any;
+    const workspaceStateService = TestBed.inject(WorkspaceStateService) as any;
+    workspaceStateService.getReferencedGenerationWorkspaceParams = () => ({
+      workspaceId: 11,
+      contextWorkspaceId: 22,
+    });
+    component.firstFormGroup.get('model')?.setValue({
+      id: 'model-2',
+      name: 'Generated Model',
+      imageUrl: 'https://example.com/model2.png',
+      size: 'M',
+      inputLink: {sourceMediaItem: {mediaItemId: 55, mediaIndex: 0}},
+    });
+    component.secondFormGroup.get('top')?.setValue({
+      id: 'top-1',
+      name: 'Shirt',
+      imageUrl: 'https://example.com/shirt.png',
+      type: 'top',
+      inputLink: {sourceMediaItem: {mediaItemId: 202, mediaIndex: 0}},
+    });
+
+    component.tryOn();
+
+    const payload = searchService.startVtoGeneration.calls.mostRecent().args[0];
+    expect(payload.parentMediaItemId).toBe(55);
+    expect(payload.personImage).toEqual({
+      sourceMediaItem: {mediaItemId: 55, mediaIndex: 0},
+    });
+  });
+
+  for (const c of ROUTING_CASES) {
+    it(`uploads a dropped person image to the output workspace with ${c.name} active`, () => {
+      c.route(TestBed.inject(WorkspaceStateService));
+      uploadAsset.and.returnValue(
+        of({id: 7, originalFilename: 'person.png', presignedUrl: 'u'}),
+      );
+      const file = new File(['img'], 'person.png', {type: 'image/png'});
+      const dt = new DataTransfer();
+      dt.items.add(file);
+
+      fixture.nativeElement.querySelector('.drop-zone').dispatchEvent(
+        new DragEvent('drop', {
+          dataTransfer: dt,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+
+      expect(uploadAsset).toHaveBeenCalledOnceWith(
+        file,
+        {assetType: undefined, scope: AssetScopeEnum.PRIVATE},
+        c.workspaceId,
+        null,
+      );
+    });
+  }
 });
