@@ -629,15 +629,15 @@ export class GenerationsFeedComponent
   }
 
   /**
-   * A viewer's generation goes to My Workspace, which this feed is not
-   * showing, so its row never appears here: say where it went.
+   * A viewer's generation goes to My Workspace (the only place output is
+   * ever moved to), which this feed is not showing, so its row never appears
+   * here: say where it went.
    */
   private noteSavedToMyWorkspace(item?: MediaItem): void {
     const outputId = item?.workspaceId;
     if (
       outputId === undefined ||
-      outputId === this.workspaceStateService.getActiveWorkspaceId() ||
-      !this.workspaceStateService.isPersonalItem(item)
+      outputId === this.workspaceStateService.getActiveWorkspaceId()
     ) {
       return;
     }
