@@ -40,7 +40,9 @@ import {MatMenuModule} from '@angular/material/menu';
 import {MatSnackBar} from '@angular/material/snack-bar';
 import {By} from '@angular/platform-browser';
 import {Router, provideRouter} from '@angular/router';
-import {of} from 'rxjs';
+import {of, Subject} from 'rxjs';
+import {WorkspaceRole} from '../../common/models/workspace-member.model';
+import {WorkspaceScope} from '../../common/models/workspace.model';
 import {environment} from '../../../environments/environment';
 import {stubAppInjectorGet} from '../../testing/app-injector.testing';
 import {MediaItem} from '../../common/models/media-item.model';
@@ -976,6 +978,75 @@ describe('GenerationsFeedComponent', () => {
           fixture.detectChanges();
 
           expect(inFlight()).toBe('1 generating');
+          closeFeed();
+        }));
+      }
+    });
+
+    // The feed searches the active workspace, so a viewer's result, saved to
+    // My Workspace, would otherwise vanish without a word.
+    describe('when the prompt bar output lands in My Workspace', () => {
+      const cases = [
+        {who: 'a viewer', activeId: 1, outputId: 11, says: true},
+        {who: 'an editor', activeId: 1, outputId: 1, says: false},
+        {who: 'My Workspace itself', activeId: 11, outputId: 11, says: false},
+      ];
+      for (const c of cases) {
+        it(`${c.says ? 'says so and offers to open it' : 'says nothing'} for ${c.who}`, fakeAsync(() => {
+          answerSearch(start(), 3);
+          answerActive([], []);
+          workspaceState.setWorkspaces([
+            {
+              id: 11,
+              name: 'My Workspace',
+              ownerId: '7',
+              scope: WorkspaceScope.PERSONAL,
+              members: [],
+              memberIds: [],
+            },
+            {
+              id: 1,
+              name: 'Team',
+              ownerId: '2',
+              scope: WorkspaceScope.PRIVATE,
+              currentUserRole: c.says
+                ? WorkspaceRole.VIEWER
+                : WorkspaceRole.EDITOR,
+              members: [],
+              memberIds: [],
+            },
+          ]);
+          if (c.activeId !== 1) {
+            workspaceState.setActiveWorkspaceId(c.activeId);
+            tick(50);
+            httpMock.match(searchUrl);
+          }
+          const action = new Subject<void>();
+          const open = spyOn(
+            TestBed.inject(MatSnackBar),
+            'open',
+          ).and.returnValue({onAction: () => action} as never);
+
+          composer().componentInstance.submitted.emit({
+            id: 101,
+            workspaceId: c.outputId,
+          } as MediaItem);
+          tick();
+
+          if (!c.says) {
+            expect(open).not.toHaveBeenCalled();
+            closeFeed();
+            return;
+          }
+          expect(open).toHaveBeenCalledOnceWith(
+            jasmine.stringContaining('Saved to My Workspace'),
+            'Open My Workspace',
+            jasmine.anything(),
+          );
+          action.next();
+          expect(workspaceState.getActiveWorkspaceId()).toBe(11);
+          tick(50);
+          httpMock.match(searchUrl);
           closeFeed();
         }));
       }
