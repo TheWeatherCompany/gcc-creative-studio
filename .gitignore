@@ -37,3 +37,4 @@ genmedia-izumi-agent
 *.cstudio_bootstrap.conf
 cstudio_profiles/
 **/infrastructure/profiles/
+cutover-state/
