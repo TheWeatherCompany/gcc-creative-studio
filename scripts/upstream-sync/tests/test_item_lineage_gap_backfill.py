@@ -52,6 +52,14 @@ def _migration_backfill_sql() -> str:
     raise AssertionError(f"BACKFILL_ITEM_LINEAGE_SQL not found in {MIGRATION}")
 
 
+def _without_comments(sql: str) -> str:
+    """Drops -- and /* */ comments, so a commented-out guard does not count.
+
+    The file has no string literal that contains either marker.
+    """
+    return re.sub(r"--[^\n]*", "", re.sub(r"/\*.*?\*/", "", sql, flags=re.DOTALL))
+
+
 def _insert(sql: str) -> str:
     matches = INSERT.findall(sql)
     assert len(matches) == 1, "expected exactly one item_lineage INSERT"
@@ -76,7 +84,7 @@ def test_gap_backfill_reads_only_the_windows_rows_without_edges_under_a_lock():
     the lock taken first, a lineage write could land between the check and the
     insert.
     """
-    sql = " ".join(GAP_SQL.read_text(encoding="utf-8").split())
+    sql = " ".join(_without_comments(GAP_SQL.read_text(encoding="utf-8")).split())
     lock = "LOCK TABLE item_lineage IN SHARE ROW EXCLUSIVE MODE;"
     temp = re.search(
         r"CREATE TEMP TABLE _gap_media_items ON COMMIT DROP AS (.*?);", sql
