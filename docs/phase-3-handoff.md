@@ -536,7 +536,9 @@ the rehearsal.
    at every stop (see above). Another backup marker before step 3 (the lossy one). The locks each
    step holds, and what waits on them, are in "Locks per step"; sign-ins that create or change a user wait at
    steps 1, 2, 3, 7 and 9, writes to `workspaces` at steps 1, 6, 7 and 8, and `media_items` writes at steps 1,
-   5, 6 and 10 (reads too at 1, 6 and 10).
+   5, 6 and 10 (reads too at 1, 6 and 10). Just before migration step 8 (`c8d4e2f1a9b0`), record the
+   lineage cutoff: `SELECT now() - interval '1 minute';` (the minute covers a transaction that started
+   earlier and had not committed). The invariant in C.5 and the gap backfill in C.13 both take it.
 5. Run the invariant after step 8 (with the cutoff, see above), and when step 10 is done confirm the
    database is at the head with `alembic current` (prints `d4f9a2b7c1e3 (head)`) or
    `SELECT version_num FROM alembic_version`, which returns only `d4f9a2b7c1e3`. Do not use
@@ -573,7 +575,9 @@ the rehearsal.
      --region=us-central1 --format='value(disabled)'   # must print True
    ```
 
-   The console's Disable action on the trigger does the same. Terraform does not know about this: an
+   The exported file carries the trigger's `id`, so `import` patches the existing trigger in place
+   rather than creating a second one (confirmed in review of this runbook; the `describe` above checks
+   it). The console's Disable action on the trigger does the same. Terraform does not know about this: an
    infra-config apply before C.11 would set it back to enabled (`google_cloudbuild_trigger` has a
    `disabled` argument that defaults to false). None of these commands were run in this phase.
 8. Check the merge method before merging (see [The merge commit rule](#the-merge-commit-rule)): restrict
@@ -581,24 +585,70 @@ the rehearsal.
    from the CLI with `--merge`.
 9. Merge the integration PR with a merge commit. **This is the deploy**: the API and worker builds start
    on the push. Then confirm the merge base on `main` (it no longer stops anything; see the rule).
-10. Wait for the API and the worker at 100 percent on the new revision. Follow the builds with
-   `gcloud builds list --project=twco-creative-studio --region=us-central1 --limit=5`; then, for each of
-   `cstudio-be` and `cstudio-worker`,
-   `gcloud run services describe <service> --project=twco-creative-studio --region=us-central1 --format=json | jq '{traffic: .status.traffic, image: .spec.template.spec.containers[0].image}'`
-   must show one revision at 100 percent and an image tag equal to the merge commit's 7-character SHA (or
-   a newer commit's; see the deploy guard above). With the old SPA still live, start one image and one video
-   generation from it: each request must be accepted (no 422); the jobs themselves wait in the paused
-   queue. Keep the queue and the sweep paused until then.
-11. Deploy the frontend by hand: re-enable the trigger (import `fe-trigger.yaml` again with
-   `disabled: false`, or the console's Enable action), then
-   `gcloud builds triggers run twco-creative-studio-trigger --project=twco-creative-studio --region=us-central1 --branch=main`,
-   and wait for its build to finish. Re-enabling first means the run does not depend on whether a disabled
-   trigger accepts a manual run, which I have not checked. As far as I know, enabling a trigger does not
-   replay the push it missed, and nothing else should push to `main` in the window.
+10. Wait for the API and the worker at 100 percent on the new revision. Reading the service template is
+   not enough: `gcloud run deploy --image` writes the new image into the template even when the new
+   revision fails its startup probe, and traffic then stays on the old revision
+   (`infra/modules/cloud-run-service/main.tf`, the `startup_probe` comment). Check the builds, then the
+   revision that actually serves:
+
+   ```
+   git fetch origin
+   sha=$(git rev-parse origin/main | cut -c1-7)   # Cloud Build's SHORT_SHA: the merge commit, or a newer one
+   for trig in cstudio-be-trigger cstudio-worker-trigger; do
+     id=$(gcloud builds triggers describe "$trig" --project=twco-creative-studio --region=us-central1 --format='value(id)')
+     echo "== $trig"
+     gcloud builds list --project=twco-creative-studio --region=us-central1 \
+       --filter="trigger_id=\"$id\" AND substitutions.SHORT_SHA=\"$sha\"" --format='table(id,status,createTime)'
+   done
+   for svc in cstudio-be cstudio-worker; do
+     gcloud run services describe "$svc" --project=twco-creative-studio --region=us-central1 --format=json >"$svc.json"
+     rev=$(jq -r '.status.traffic[] | select(.percent == 100) | .revisionName' "$svc.json")
+     echo "== $svc serving=$rev $(jq -r '"created=\(.status.latestCreatedRevisionName) ready=\(.status.latestReadyRevisionName)"' "$svc.json")"
+     gcloud run revisions describe "$rev" --project=twco-creative-studio --region=us-central1 \
+       --format='value(spec.containers[0].image)'
+   done
+   ```
+
+   Every check must hold, for the API **and** the worker, before C.11:
+   - each trigger has a build for `$sha` with status `SUCCESS`. A build that is still `WORKING` means
+     wait; `FAILURE` or `TIMEOUT` means the deploy did not happen. A `SUCCESS` build can also be one the
+     deploy guard skipped, which is why the revision checks follow;
+   - `created` equals `ready` (the newest revision passed its startup probe);
+   - one revision serves 100 percent, and it is that revision;
+   - its image ends in `:$sha`.
+
+   If a build failed or `created` differs from `ready`, the new code is not serving: do not go on to
+   C.11, read the build or revision logs, and treat it as an API or worker failure (fix forward, or
+   restore the backup; see C.15).
+
+   Then, with the old SPA still live, start one image and one video generation from it. The jobs wait
+   in the paused queue; what matters is that the request is accepted. If one gets a **422** while the API
+   itself is healthy (the checks above hold, other requests succeed), go straight to C.11: the new SPA
+   matches the new API, and the old SPA in open browsers goes away on reload. Do not restore the backup for
+   a 422. Save the request (endpoint and body, from the browser's network panel) and the response body,
+   which names the rejected or missing field, for a follow-up after the window. Restoring the backup is
+   only for a failure of the API or the worker themselves. Keep the queue and the sweep paused until then.
+11. Deploy the frontend by hand. Re-enable the trigger (import `fe-trigger.yaml` again with
+   `disabled: false`, or the console's Enable action), and confirm it before running it:
+
+   ```
+   gcloud builds triggers describe twco-creative-studio-trigger --project=twco-creative-studio \
+     --region=us-central1 --format='value(disabled)'   # must print False or nothing
+   gcloud builds triggers run twco-creative-studio-trigger --project=twco-creative-studio \
+     --region=us-central1 --branch=main
+   ```
+
+   If `describe` still prints `True`, the import did not take; fix that first, because a disabled trigger
+   would also miss every later push to `main`. Wait for the run's build to finish. Re-enabling first means
+   the run does not depend on whether a disabled trigger accepts a manual run, which I have not checked.
+   As far as I know, enabling a trigger does not replay the push it missed, and nothing else should push to
+   `main` in the window.
 12. Resume the queue, then (once its backlog has drained) the sweep scheduler job.
-13. Once the backlog has drained, run `item_lineage_gap_backfill.sql` with the step 8 cutoff (see
+13. Once the backlog has drained, run `item_lineage_gap_backfill.sql` with the cutoff recorded before
+   migration step 8 (`c8d4e2f1a9b0`) in C.4 (see
    [Rows written during the window](#rows-written-during-the-window)): dry run, then the real run.
-14. Put back the repository's merge methods if C.8 restricted them.
+14. Put back the repository's merge methods if C.8 restricted them, and run the `describe` from C.11
+   again: the frontend trigger must still print `False` or nothing.
 15. Smoke tests, then a stated point-of-no-return window: after it, restoring the backup discards every
    generation and favorite written since cutover.
 

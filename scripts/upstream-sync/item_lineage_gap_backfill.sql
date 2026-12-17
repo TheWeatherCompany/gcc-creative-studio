@@ -24,7 +24,8 @@
 -- get_item_lineage reads nothing else.
 --
 -- Run once on prod after the queue has resumed and its backlog has drained,
--- with the same lineage_cutoff the invariant used:
+-- with the same lineage_cutoff the invariant used (recorded as now() minus one
+-- minute just before migration step 8, c8d4e2f1a9b0; cutover step C.4):
 --     psql -v ON_ERROR_STOP=1 -v lineage_cutoff='2026-12-17 03:00:00+00' \
 --       -f item_lineage_gap_backfill.sql "$DATABASE_URL"
 -- Add -v dry_run=1 to print the counts and roll back.
@@ -46,7 +47,7 @@
 
 \if :{?lineage_cutoff}
 \else
-    \warn 'lineage_cutoff is required: the time recorded just before step 8 (c8d4e2f1a9b0) ran.'
+    \warn 'lineage_cutoff is required: now() minus one minute, recorded just before migration step 8 (c8d4e2f1a9b0) ran.'
     DO $$ BEGIN RAISE EXCEPTION 'lineage_cutoff is not set'; END $$;
 \endif
 
