@@ -18,6 +18,10 @@ What you run:
 | `scripts/upstream-sync/item_lineage_gap_backfill.sql` | Run once on prod after the queue has drained: lineage for the rows the old API wrote after step 8. See [Rows written during the window](#rows-written-during-the-window). |
 | `scripts/upstream-sync/old_code_schema_probe.py` | The database half of the first script; it also runs on its own against any database. |
 | `scripts/upstream-sync/old_code_seed.sql` | Synthetic rows the first script loads at `651c4819409e`. Not prod data. |
+| `scripts/upstream-sync/restore_marker.sql` | Taken before each cutover backup (C.2, C.4): the time, the revision, and the row count per table. See [Restoring the database](#restoring-the-database). |
+| `scripts/upstream-sync/restore_lost_rows.sql`, `restore_sequence_floor.sql` | Run before a restore: what it will throw away, and the SQL that keeps lost IDs from being reused. |
+| `scripts/upstream-sync/restore_check.sh` | Run after a restore: the revision and row counts against the marker. |
+| `scripts/upstream-sync/restore_rehearsal.sh` | The database half of the restore, rehearsed on a local Postgres. Local only, no Cloud SQL. |
 
 ## Owner checks before the rehearsal
 
@@ -168,11 +172,12 @@ fork-owned migration, which this stack does not do).
 `needs_attention`, and `execution_ids` is filled in where it was NULL. Its `downgrade()` maps
 `needs_attention` and `step_failed` back to `failed` and `queued` to `canceled`, then drops the new
 columns, so the original `failed` versus `scheduled` split and anything written into the new columns
-are gone (its own docstring says so). Take a backup and a point-in-time marker before step 3 as well
-as before step 1. Workflows ship hidden and prod has had one workflow run (see "Decisions this handoff relies on"), so the data at risk is small, but the step is kept apart so a problem in it can be
-undone by restore without losing steps 1 and 2.
+are gone (its own docstring says so). Take a backup and a restore marker before step 3 (C.4) as well
+as before step 1 (C.2). Workflows ship hidden and prod has had one workflow run (see "Decisions this handoff relies on"), so the data at risk is small, but the step is kept apart so a problem in it can be
+undone by restoring the C.4 backup without losing steps 1 and 2.
 
-I have not run any `downgrade()` in this phase. Treat a restore from the backup as the only rollback.
+I have not run any `downgrade()` in this phase. Treat a restore from the backup as the only rollback; the
+procedure is [Restoring the database](#restoring-the-database).
 
 ### What the old code does at each stop
 
@@ -518,6 +523,23 @@ rehearsal comes first and is Max's, with an agent writing the scripts.
    `ENABLE_AGENTS` is true, and it ships `false` (section B), so nothing can start one. The plan assumed
    2 GiB is enough and left it unmeasured; resize before workbench or agents are enabled.
 5. Rerun `old_code_on_new_schema.sh` locally on the final tip of the integration branch.
+6. Rerun `restore_rehearsal.sh` locally on the same tip (see
+   [Rehearsing the restore](#rehearsing-the-restore)). It must end with
+   `The restore procedure's database steps held at both backups.`
+7. **Max only: restore the throwaway instance from its own backup, and time it.** This is the one part of
+   the restore that cannot run locally, and the restore's duration is the length of the outage. Run it
+   last, because it puts the instance back to `651c4819409e`. Use a second worktree of
+   `merge/v26.12.08`, so its `cutover-state/` cannot be mistaken for the real one, and point
+   `DATABASE_URL` and the `DB_*` variables at the throwaway instance:
+   1. Before migration step 1 on the instance: write the instance's name to `cutover-state/instance.txt`
+      (do not run C.2's first block: it reads prod's name from `cstudio-be`) and run C.2's marker and
+      backup block. Note how long `gcloud sql backups create` takes.
+   2. Run the migration steps (item 2 above), then R.3, R.4, R.5 and R.7's `restore_check.sh` and probe
+      blocks against the instance, with `label=c2`. Time R.4 from the command to `RESTORE-DONE`; the
+      `startTime` and `endTime` it prints are the operation's own.
+   3. Record both durations in the rehearsal log, with check 3's row counts and the instance's storage
+      size. Every verdict must be OK. R.1, R.6 and the reopening in R.8 touch prod services and are not
+      part of this item.
 
 **B. Infra-config** (a separate repo and its own change window): `RUN_MIGRATIONS_ON_STARTUP=false`,
 `ENABLE_WORKFLOWS=false`, `ENABLE_AGENTS=false`, `WORKFLOW_TOKEN_ENCRYPTION_KEY` unset, worker memory from
@@ -532,12 +554,69 @@ read them. They work in bash and in zsh as they are (no `#` comments, which a zs
 1. Slack notice to the creative team, drafted for the stakeholder channel: the window, upstream's folder
    ownership gates (non-admins manage only folders they created and move only items they own), Nano
    Banana 3 as the new default image model if the smoke test passed, workflows hidden for now.
-2. Backup and a point-in-time marker.
+2. Backup and restore marker. The backup is an on-demand Cloud SQL backup and the marker is the
+   output of `restore_marker.sql`, saved next to it; [What the backup is](#what-the-backup-is) says why
+   and [Restoring the database](#restoring-the-database) is how they are used. Run these blocks from
+   the root of a checkout of `merge/v26.12.08`, with `DATABASE_URL` pointing at prod through the Cloud
+   SQL Auth Proxy (as for the invariant). They keep what they record in `cutover-state/` under that
+   directory; keep the directory until the point-of-no-return window in C.15 has passed.
+
+   First find the instance and read how its backups are set up:
+
+   ```
+   P=(--project=twco-creative-studio --region=us-central1)
+   mkdir -p cutover-state
+   if ! conn=$(gcloud run services describe cstudio-be "${P[@]}" --format=json \
+     | jq -er '.spec.template.spec.containers[0].env[]? | select(.name == "INSTANCE_CONNECTION_NAME") | .value'); then
+     echo "INSTANCE-UNKNOWN: read the error above"
+   elif ! cfg=$(gcloud sql instances describe "${conn##*:}" --project=twco-creative-studio \
+     --format='value(settings.backupConfiguration.enabled,settings.backupConfiguration.pointInTimeRecoveryEnabled,settings.backupConfiguration.backupTier)'); then
+     echo "GCLOUD-ERROR (sql instances describe ${conn##*:})"
+   else
+     printf '%s\n' "${conn##*:}" > cutover-state/instance.txt
+     echo "INSTANCE-OK (${conn##*:}; automated backups, PITR, tier: $cfg)"
+   fi
+   ```
+
+   Go on only on `INSTANCE-OK`. The other three values are for the record: the procedure does not need
+   automated backups or point-in-time recovery. If the tier reads `ENHANCED`, backups are managed by
+   Backup and DR and restore by a Backup and DR ID instead; stop and tell me.
+
+   Then the marker and the backup. The same block runs again in C.4 with `label=c4`:
+
+   ```
+   label=c2
+   inst=$(cat cutover-state/instance.txt)
+   desc="cutover-$label-$(date -u +%Y%m%dT%H%M%SZ)"
+   if [ -z "$inst" ]; then
+     echo "INSTANCE-NOT-SET: run the block above first"
+   elif ! psql -X -At -v ON_ERROR_STOP=1 -f scripts/upstream-sync/restore_marker.sql "$DATABASE_URL" \
+     > "cutover-state/marker-$label.txt"; then
+     echo "MARKER-FAILED ($label): read the error above; take no backup until it passes"
+   elif ! gcloud sql backups create --instance="$inst" --project=twco-creative-studio --description="$desc"; then
+     echo "BACKUP-FAILED ($label): read the error above"
+   else
+     bid=$(gcloud sql backups list --instance="$inst" --project=twco-creative-studio --limit=50 \
+       --format='value(id,description,status)' | awk -v d="$desc" '$2 == d && $3 == "SUCCESSFUL" {print $1; exit}')
+     if [ -n "$bid" ]; then
+       printf '%s\n' "$bid" > "cutover-state/backup-$label.txt"
+       echo "BACKUP-OK ($label: id $bid, $(sed -n 's/^alembic_version|//p' "cutover-state/marker-$label.txt"))"
+     else
+       echo "BACKUP-NOT-FOUND ($label): no SUCCESSFUL backup is described $desc; list the backups and look"
+     fi
+   fi
+   ```
+
+   Go on to C.3 only on `BACKUP-OK (c2: id <id>, 651c4819409e)`. `gcloud sql backups create` waits for
+   the backup to finish; the old API keeps serving while it runs. The marker is taken first, on purpose:
+   it counts only rows created at least a minute before it ran, so every row it counts is in the backup,
+   and R.7 can require the restored counts to match it exactly.
 3. Pause the Cloud Tasks queue `cs-<env>-generation` **and** the Cloud Scheduler job
    `cs-<env>-sweep-stuck-jobs`, then wait for in-flight jobs to finish. A job gets 2 attempts of 900
    seconds plus backoff, about 31 minutes at most.
 4. Steps 1 to 10, one `alembic upgrade` each. The old API and worker keep serving; the old code is safe
-   at every stop (see above). Another backup marker before step 3 (the lossy one). The locks each
+   at every stop (see above). Before step 3 (the lossy one), run C.2's marker and backup block again
+   with `label=c4`; it must print `BACKUP-OK (c4: id <id>, 8fc57c521452)`. The locks each
    step holds, and what waits on them, are in "Locks per step"; sign-ins that create or change a user wait at
    steps 1, 2, 3, 7 and 9, writes to `workspaces` at steps 1, 6, 7 and 8, and `media_items` writes at steps 1,
    5, 6 and 10 (reads too at 1, 6 and 10). Just before migration step 8 (`c8d4e2f1a9b0`), record the
@@ -617,7 +696,38 @@ read them. They work in bash and in zsh as they are (no `#` comments, which a zs
 8. Check the merge method before merging (see [The merge commit rule](#the-merge-commit-rule)): restrict
    the repository to merge commits for the window, or at least confirm `allow_merge_commit` and merge
    from the CLI with `--merge`.
-9. Merge the integration PR with a merge commit. **This is the deploy**: the API and worker builds start
+9. Just before merging, record the revisions that serve now and the commit `main` is at. A rollback
+   after the merge sends traffic back to exactly these revisions and rebuilds the SPA from that commit
+   ([R.6](#r6-roll-the-apps-back)); nothing else records them:
+
+   ```
+   P=(--project=twco-creative-studio --region=us-central1)
+   mkdir -p cutover-state
+   : > cutover-state/revisions.txt
+   for svc in cstudio-be cstudio-worker; do
+     if ! json=$(gcloud run services describe "$svc" "${P[@]}" --format=json); then
+       echo "$svc GCLOUD-ERROR (services describe)"; continue
+     fi
+     rev=$(jq -r '[.status.traffic[]? | select(.percent == 100) | .revisionName] | first // empty' <<<"$json")
+     if [ -z "$rev" ]; then
+       echo "$svc NO-100-PERCENT-REVISION"; continue
+     fi
+     printf '%s %s\n' "$svc" "$rev" >> cutover-state/revisions.txt
+     echo "$svc RECORDED ($rev)"
+   done
+   if git fetch -q origin main && old_main=$(git rev-parse origin/main); then
+     printf 'main %s\n' "$old_main" >> cutover-state/revisions.txt
+     echo "MAIN-RECORDED ($old_main)"
+   else
+     echo "MAIN-UNKNOWN: read the error above"
+   fi
+   ```
+
+   Merge only when both services print `RECORDED` and `main` prints `MAIN-RECORDED` with the commit
+   C.6 saw serving (today `8c09b52`, the merge of the Phase 1 stack). The revisions should be the ones
+   C.6 printed `ENV-OK` for.
+
+   Merge the integration PR with a merge commit. **This is the deploy**: the API and worker builds start
    on the push. Then record the merge commit, which C.10 and C.11 check against, and confirm the merge
    base on `main` (it no longer stops anything; see the rule):
 
@@ -722,8 +832,9 @@ read them. They work in bash and in zsh as they are (no `#` comments, which a zs
      covers (see "Jobs that need the queue paused, and why"). Either way: keep the queue and the sweep paused, read the
      build or revision logs, and fix forward with a new push to `main` (the frontend trigger is still
      disabled). Restoring the backup is the only rollback of the database
-     ([The lossy step](#the-lossy-step); the markers are from C.2 and C.4); use it only if the database
-     itself is the problem.
+     ([Restoring the database](#restoring-the-database); the backups are from C.2 and C.4); use it only
+     if the database itself is the problem
+     ([When to restore, and when to fix forward](#when-to-restore-and-when-to-fix-forward)).
 
    Then, with the old SPA still live, start one image and one video generation from it. The jobs wait
    in the paused queue; what matters is that the request is accepted. If one gets a **422** while the API
@@ -731,7 +842,9 @@ read them. They work in bash and in zsh as they are (no `#` comments, which a zs
    matches the new API, and the old SPA in open browsers goes away on reload. Do not restore the backup for
    a 422. Save the request (endpoint and body, from the browser's network panel) and the response body,
    which names the rejected or missing field, for a follow-up after the window. Restoring the backup is
-   only for a failure of the API or the worker themselves. Keep the queue and the sweep paused until then.
+   only for a failure of the new API or worker that the database causes or that damages it, and that
+   cannot be fixed forward ([When to restore, and when to fix forward](#when-to-restore-and-when-to-fix-forward)).
+   Keep the queue and the sweep paused until then.
 11. Deploy the frontend by hand. Re-enable the trigger (import `fe-trigger.yaml` again with
    `disabled: false`, or the console's Enable action), confirm it, run it, and wait for that build:
 
@@ -812,8 +925,10 @@ read them. They work in bash and in zsh as they are (no `#` comments, which a zs
    [Rows written during the window](#rows-written-during-the-window)): dry run, then the real run.
 14. Put back the repository's merge methods if C.8 restricted them, and run C.11's trigger check again:
    it must print `frontend trigger ENABLED`.
-15. Smoke tests, then a stated point-of-no-return window: after it, restoring the backup discards every
-   generation and favorite written since cutover.
+15. Smoke tests, then a stated point-of-no-return window. Until it ends, a restore is still possible
+   ([Restoring the database](#restoring-the-database)) and discards every generation, upload and
+   favorite written since the C.2 backup; once it ends, fix forward only. Say in the stakeholder channel
+   when it ends. Keep `cutover-state/` and the cutover backups at least until then.
 
 **D. After** (not part of this stack): enable the `FORK_SURFACE.md` CI gate on `git diff v26.12.08 HEAD`;
 rebuild the sync bot to build "upstream tag plus manifest plus codemod" and open a PR with the hazard
@@ -827,10 +942,586 @@ The fork's startup check is still in place on the integration branch: `run_pendi
 `backend/tests/test_database_migrations.py::test_lifespan_never_serves_behind_the_head` guards it). So
 deploying before step 10 fails to start instead of half working.
 
+## Restoring the database
+
+Restoring a cutover backup is the only way to roll the database back ([The lossy step](#the-lossy-step)).
+This section is the procedure: when to use it, what to do before, the restore, the app rollback, how to
+tell it worked, and what it costs the creative team. Nothing here has run against Cloud SQL; the
+database steps were rehearsed on a local Postgres ([Rehearsing the restore](#rehearsing-the-restore)),
+and A.7 times the Cloud SQL restore on the throwaway instance.
+
+### When to restore, and when to fix forward
+
+A restore overwrites prod's database with the backup and throws away everything written since, for
+every user. Use it only when the database is the problem and cannot be fixed forward. Max decides.
+
+| Where you are | What happened | Do |
+| --- | --- | --- |
+| C.4, a migration step fails | The step's transaction rolled back; the database is at the previous checkpoint and the old code serves on it. | Do not restore. Fix the step and run it again, or stop the cutover at that checkpoint. |
+| C.4 or C.5, before the merge | A step committed but left wrong data (for example the invariant fails after step 8, or step 3's rewrite is wrong). | Restore the newest backup taken before the bad step: C.4's for steps 3 to 10, C.2's for steps 1 and 2. Run R.1 to R.5, R.7 and R.8; skip R.6, because the old code never stopped serving. Or stop and decide: the old code is safe at every stop, so there is no hurry. |
+| C.10, a build fails or a revision is `NOT-READY` | The old revision keeps serving; the database is fine. | Do not restore. Fix forward with a new push to `main` (C.10). |
+| C.10, the old SPA gets a 422 | The old SPA sends what the new API rejects. | Do not restore. Go to C.11 (C.10). |
+| C.11, the frontend build fails | The old SPA stays live, and the new API accepts it. | Do not restore. Fix the build and run it again (C.11). |
+| C.10 to C.15, after the merge | The new API or worker cannot serve against the migrated database, or is damaging data, and no fix forward is quick. | Restore the C.2 backup and roll the apps back: R.1 to R.10. |
+| After the C.15 window has ended | Anything. | Do not restore. Fix forward. |
+
+After the merge, restore C.2's backup, not C.4's. C.4's puts the database at `8fc57c521452`, where the
+old code works but reads the schema as ahead of it, the next cutover attempt would start halfway, and
+the checks below expect `651c4819409e`. The only gain would be the rows written while steps 1 and 2
+ran; with the queue paused those are few.
+
+If you stop the cutover before the merge, also put back what C.7 and C.8 changed: re-enable the
+frontend trigger and the merge methods (C.14), or the next push to `main` does not deploy the SPA.
+
+### What the backup is
+
+C.2 and C.4 each take an **on-demand Cloud SQL backup** (`gcloud sql backups create`) and save a
+**restore marker** just before it (`restore_marker.sql`: the time minus one minute, `alembic_version`,
+and how many rows each table the old code uses held before that time). The restore is
+`gcloud sql backups restore` of that backup.
+
+Why that mechanism, from the Terraform:
+
+- The instance is `google_sql_database_instance.default` in `infra/modules/postgresql/main.tf`:
+  `creative-studio-db-<suffix>`, where the suffix is a `random_id` that lives only in Terraform state,
+  so C.2 reads the name from `cstudio-be`'s `INSTANCE_CONNECTION_NAME` instead. `POSTGRES_18`, tier
+  `db-custom-2-7680`, `ENTERPRISE`, public IP, database `creative_studio`, user `studio_user`. Project
+  `twco-creative-studio` and region `us-central1` come from `creative-studio-infra-config`
+  `prod/prod.tfvars` on its `main` (`eba192a`, the worker rollout's stage 2 config), which sets nothing
+  else about the database.
+- It has **no `backup_configuration` block**. Terraform therefore neither turns on automated backups nor
+  point-in-time recovery, and whatever the live instance has was set some other way. I have not read the
+  live values; C.2's first block prints them. On-demand backups need neither, so the procedure does not
+  depend on them. A point-in-time clone would need PITR, which nothing guarantees, and makes a new
+  instance (see [Restoring to a new instance instead](#restoring-to-a-new-instance-instead)). An export
+  (`gcloud sql export sql`) would have to be imported back into a database by hand; it is not used.
+- `deletion_protection = false` (Terraform's own guard, with the comment "Set to true for production"),
+  and the API's `settings.deletion_protection_enabled` is not set. Neither affects a restore. It does
+  mean nothing stops the instance being deleted, so never delete it as part of a rollback.
+
+What the restore does: it **overwrites the instance in place**. All data on it is replaced by the
+backup's; its name, connection name, IP and settings stay, so nothing has to be repointed. The instance is unavailable while it runs, every open connection is dropped (the API,
+the worker, your Auth Proxy session), and new connections fail until it is back. The old code's pool uses
+`pool_pre_ping` (`backend/src/database.py` on `8c09b52`), so instances reconnect on their own afterwards.
+
+How long: I have no figure for this instance. A restore's length grows with the data on the instance,
+and check 3 gives row counts, not bytes. A.7 measures it on the throwaway instance restored from a prod
+snapshot, which has the same data; use that figure for the outage notice. The outage runs from R.1
+(the API closed) to R.8 (open again): the restore, plus R.6's old revisions starting, plus the checks.
+
+### Before you start
+
+- Run the blocks from the root of a checkout of `merge/v26.12.08`, in the terminal that holds
+  `cutover-state/` (C.2 and C.9 wrote it). Each block reads what it needs from there, so a new terminal
+  works too. The blocks have no `#` comments and print a verdict word per check, like C.10 and C.11.
+- `DATABASE_URL` points at prod through the Cloud SQL Auth Proxy, as for the invariant. R.4 drops the
+  proxy's connections; the proxy reconnects on the next command.
+- `label` names the backup: `c2` (always, after the merge) or `c4`. R.2's block sets `label=c2`;
+  change that one line for `c4`, and the later blocks follow.
+- The queue and the scheduler job are `cs-development-generation` and `cs-development-sweep-stuck-jobs`
+  on prod, the names C.3 paused (`environment = "development"` in `prod.tfvars`; see
+  [The stuck-job sweep](#the-stuck-job-sweep-must-be-paused-with-the-queue)).
+
+### R.1 Freeze
+
+Pause the queue and the sweep (they are paused already unless C.12 resumed them), and stop the traffic
+that writes to the database by closing the API to the internet:
+
+```
+P=(--project=twco-creative-studio --region=us-central1)
+L=(--project=twco-creative-studio --location=us-central1)
+gcloud tasks queues pause cs-development-generation "${L[@]}"
+gcloud scheduler jobs pause cs-development-sweep-stuck-jobs "${L[@]}"
+gcloud run services update cstudio-be "${P[@]}" --ingress=internal
+q=$(gcloud tasks queues describe cs-development-generation "${L[@]}" --format='value(state)')
+s=$(gcloud scheduler jobs describe cs-development-sweep-stuck-jobs "${L[@]}" --format='value(state)')
+ing=$(gcloud run services describe cstudio-be "${P[@]}" --format=json | jq -r '.metadata.annotations["run.googleapis.com/ingress"] // empty')
+code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "https://gcs.corp.weather.com/api/version?r=$RANDOM")
+[ "$q" = PAUSED ] && echo "QUEUE-PAUSED" || echo "QUEUE-NOT-PAUSED (${q:-describe failed})"
+[ "$s" = PAUSED ] && echo "SWEEP-PAUSED" || echo "SWEEP-NOT-PAUSED (${s:-describe failed})"
+[ "$ing" = internal ] && echo "INGRESS-INTERNAL" || echo "INGRESS-NOT-INTERNAL (${ing:-describe failed})"
+case "$code" in
+  200) echo "API-STILL-REACHABLE" ;;
+  000) echo "API-CHECK-FAILED: curl could not connect at all; check your network and run the curl again" ;;
+  *) echo "API-CLOSED (http $code)" ;;
+esac
+```
+
+Go on only on `QUEUE-PAUSED`, `SWEEP-PAUSED`, `INGRESS-INTERNAL` and `API-CLOSED`. A pause command
+that reports the job is already paused is fine; the verdicts read the state, not the command.
+
+- `--ingress=internal` changes a setting of the service, not of a revision, so no revision is created and
+  traffic stays where it is. The browser reaches the API through Firebase Hosting's `/api/**` rewrite
+  (`frontend/firebase.json`), which comes from outside the project, so with internal ingress the site's
+  API calls fail. I have not tried that against this setup; `API-CLOSED` is the check, through the same
+  domain users use (`frontend_custom_domain` in `prod.tfvars`). On `API-STILL-REACHABLE` it did not
+  work; take away the public invoker role instead, which Firebase Hosting needs because it proxies
+  without credentials (`allow_unauthenticated` in `infra/modules/cloud-run-service/variables.tf`):
+  `gcloud run services remove-iam-policy-binding cstudio-be --project=twco-creative-studio
+  --region=us-central1 --member=allUsers --role=roles/run.invoker`, and run the `curl` line and its
+  `case` again. R.8 then adds it back (`add-iam-policy-binding` with the same flags) as well as opening
+  ingress.
+- The worker already has internal ingress (`infra/modules/platform/main.tf`, `module "worker_service"`)
+  and takes only queue and scheduler requests, which are now paused.
+- Jobs already running on the worker finish or fail; there is no need to wait for them. Anything they
+  write is lost in the restore anyway.
+- Terraform does not know about the ingress change. An infra-config apply before R.8 would open the API
+  again; do not run one until R.10 is done.
+- Post the first notice in [R.9](#r9-tell-the-creative-team), so users know the errors are expected.
+
+Then the frontend trigger. Run C.11's trigger check. If it prints `ENABLED` (C.11 already ran), disable it
+again exactly as in C.7, and run the check until it prints `DISABLED`. Until `main` is reverted (R.10),
+any push to `main` would otherwise deploy the new SPA over the old API. If it prints `DISABLED`, leave
+it. The backend triggers can stay as they are: a push to `main` before the revert builds the new code,
+whose revision refuses to start on the restored schema (its startup check sees the database behind its
+head) and gets no traffic.
+
+### R.2 Choose the backup
+
+```
+label=c2
+inst=$(cat cutover-state/instance.txt)
+bid=$(cat "cutover-state/backup-$label.txt")
+want=$(sed -n 's/^alembic_version|//p' "cutover-state/marker-$label.txt")
+if [ -z "$inst" ] || [ -z "$bid" ] || [ -z "$want" ]; then
+  echo "STATE-MISSING: cutover-state/ has no instance, backup or marker for $label"
+elif ! st=$(gcloud sql backups describe "$bid" --instance="$inst" --project=twco-creative-studio --format='value(status)'); then
+  echo "GCLOUD-ERROR (backups describe $bid)"
+elif [ "$st" = SUCCESSFUL ]; then
+  echo "BACKUP-READY ($label: id $bid on $inst, restores to $want)"
+else
+  echo "BACKUP-NOT-USABLE ($label: backup $bid is $st)"
+fi
+```
+
+Go on only on `BACKUP-READY`. On `STATE-MISSING`, `cutover-state/` is not the one C.2 wrote: find it.
+If it is lost, `gcloud sql backups list --instance=<instance> --project=twco-creative-studio` lists the
+backups with their descriptions (`cutover-c2-<UTC time>`), but the marker file cannot be rebuilt, and
+R.7's row check then has nothing to compare with.
+
+### R.3 Before overwriting: what will be lost
+
+Three things, all from the database as it is now, before R.4 replaces it:
+
+```
+m=$(sed -n 's/^marker_at|//p' "cutover-state/marker-$label.txt")
+if [ -z "$m" ]; then
+  echo "MARKER-MISSING: run R.2 first"
+elif psql -X -v ON_ERROR_STOP=1 -v marker_at="$m" -f scripts/upstream-sync/restore_lost_rows.sql "$DATABASE_URL" \
+  > "cutover-state/lost-rows-$label.txt"; then
+  echo "LOST-ROWS-OK (cutover-state/lost-rows-$label.txt)"
+else
+  echo "LOST-ROWS-FAILED: read the error above"
+fi
+if psql -X -At -v ON_ERROR_STOP=1 -f scripts/upstream-sync/restore_sequence_floor.sql "$DATABASE_URL" \
+  > cutover-state/sequence-floor.sql && grep -q media_items_id_seq cutover-state/sequence-floor.sql; then
+  echo "SEQUENCE-FLOOR-SAVED"
+else
+  echo "SEQUENCE-FLOOR-FAILED: read the error above"
+fi
+pre="cutover-prerestore-$(date -u +%Y%m%dT%H%M%SZ)"
+if gcloud sql backups create --instance="$inst" --project=twco-creative-studio --description="$pre"; then
+  echo "PRE-RESTORE-BACKUP-OK ($pre)"
+else
+  echo "PRE-RESTORE-BACKUP-FAILED: read the error above"
+fi
+```
+
+Go on only when all three are OK.
+
+- `restore_lost_rows.sql` lists every generation, upload, favorite and folder created at or after the
+  marker, and every generation created before it and changed since, with a per-person summary: what
+  [What a restore loses](#what-a-restore-loses) and the notice are written from. It runs now, with the
+  API closed, so the list is final. The marker is up to a minute before the backup, so a row from that
+  minute can be listed and still survive; read the list as "may be lost".
+- `restore_sequence_floor.sql` writes the SQL R.5 runs. A restore puts every ID sequence back to its
+  value at the backup, so the next generation would reuse the ID of one the restore threw away. The
+  paused queue still holds tasks for those lost IDs; the worker runs a task only while its row is
+  `PROCESSING`, so a task for a lost ID is skipped while the ID is unused, but would run its old
+  arguments into a new row that reused it. R.5 moves each sequence above every ID used here.
+- The pre-restore backup keeps the database as it is now. Nothing in this procedure uses it; it is what
+  lets anything in the lost list be recovered later (restored to a scratch instance and copied across),
+  and what any investigation of the failure reads. It takes about as long as C.2's backup did.
+
+### R.4 Restore
+
+`gcloud sql backups restore` asks for confirmation: it is about to replace all data on prod's instance.
+
+```
+t0=$(date -u +%Y-%m-%dT%H:%M:%S)
+if gcloud sql backups restore "$bid" --restore-instance="$inst" --project=twco-creative-studio --timeout=unlimited; then
+  echo "RESTORE-COMMAND-RETURNED"
+else
+  echo "RESTORE-COMMAND-FAILED: read the error above; the operation below says whether a restore started"
+fi
+gcloud sql operations list --instance="$inst" --project=twco-creative-studio --filter='operationType=RESTORE_VOLUME' \
+  --limit=1 --format='value(status,error.errors[0].code,startTime,endTime)' \
+  | awk -F '\t' -v t0="$t0" -v i="$inst" '
+      { seen = 1 }
+      $3 < t0 { print "RESTORE-NOT-FOUND: the newest restore started before " t0; next }
+      $1 != "DONE" { print "RESTORE-RUNNING (" $1 "): run the list again until it is DONE"; next }
+      $2 != "" { print "RESTORE-FAILED (" $2 ")"; next }
+      { print "RESTORE-DONE (" $3 " to " $4 ")" }
+      END { if (!seen) print "RESTORE-NOT-FOUND: no restore operation on " i }'
+```
+
+Go on only on `RESTORE-DONE`. Without the backup instance flag, the restore source is the same instance
+(`--backup-instance` in `gcloud sql backups restore --help`, SDK 594.0.1). `--timeout=unlimited` makes the
+command wait however long the restore takes instead of handing it off after an hour; if you interrupt
+it, the restore carries on, and the `operations list` above tells you when it is `DONE`. On
+`RESTORE-FAILED`, read the operation (`gcloud sql operations describe <name>`) and stop: the instance
+state is unknown, and the pre-restore backup from R.3 is the way back to where you were.
+
+### R.5 Sequence floor
+
+```
+if psql -X -v ON_ERROR_STOP=1 -f cutover-state/sequence-floor.sql "$DATABASE_URL"; then
+  echo "SEQUENCE-FLOOR-OK"
+else
+  echo "SEQUENCE-FLOOR-FAILED: read the error above; do not reopen the API until it passes"
+fi
+```
+
+It prints each sequence and the value it moved to. Run it before anything can write: it only ever
+moves a sequence up, and it skips sequences that only the new schema has.
+
+### R.6 Roll the apps back
+
+Only after the merge (C.9). Before it, the old code is still the code: skip to R.7.
+
+The backend: traffic goes back to the revisions C.9 recorded. Old revisions are kept, and their
+environment is C.6's (`RUN_MIGRATIONS_ON_STARTUP=false`), so they start against the restored schema,
+which is the head their code knows.
+
+```
+P=(--project=twco-creative-studio --region=us-central1)
+for svc in cstudio-be cstudio-worker; do
+  rev=$(awk -v s="$svc" '$1 == s {print $2}' cutover-state/revisions.txt)
+  if [ -z "$rev" ]; then
+    echo "$svc NO-RECORDED-REVISION"; continue
+  fi
+  if ! gcloud run services update-traffic "$svc" "${P[@]}" --to-revisions="$rev=100"; then
+    echo "$svc TRAFFIC-UPDATE-FAILED ($rev)"; continue
+  fi
+  if ! json=$(gcloud run services describe "$svc" "${P[@]}" --format=json); then
+    echo "$svc GCLOUD-ERROR (services describe)"; continue
+  fi
+  serving=$(jq -r '[.status.traffic[]? | select(.percent == 100) | .revisionName] | first // empty' <<<"$json")
+  [ "$serving" = "$rev" ] && echo "$svc ROLLED-BACK ($rev at 100)" \
+    || echo "$svc ROLLBACK-MISMATCH (serving ${serving:-none}, expected $rev)"
+done
+```
+
+Both services must print `ROLLED-BACK`. On `NO-RECORDED-REVISION`, find the old revision by its image
+tag, the first seven characters of the `main` line in `cutover-state/revisions.txt` (`8c09b52` today):
+`gcloud run revisions list --service=<svc> --project=twco-creative-studio --region=us-central1
+--format='value(metadata.name,spec.containers[0].image)'`, and pick the newest revision with that tag.
+Traffic stays on that revision until something moves it. I have not checked whether a later
+`gcloud run deploy` (the build's deploy step) moves it, so R.10 checks and moves it back to latest.
+
+The SPA. If C.11 never printed `FRONTEND-BUILD-OK`, the old SPA is still live: nothing to do. If it did,
+the new SPA is live and sends fields the old API rejects (422), so put the old one back before R.8 opens
+the API:
+
+- Preferred: the Firebase console, Hosting, site `twco-creative-studio`, release history: roll back to
+  the release that was live before C.11. That changes no trigger and builds nothing.
+- Or rebuild the old commit. Enable the frontend trigger as in C.11, run the block below, then disable
+  it again as in C.7 and run C.11's trigger check until it prints `DISABLED`. The deploy guard lets this
+  build deploy because it is the newest build of the trigger (`scripts/ci/deploy_guard.py` compares
+  creation times, not commits). I have not run `gcloud builds triggers run --sha` against this trigger.
+
+```
+P=(--project=twco-creative-studio --region=us-central1)
+old_main=$(awk '$1 == "main" {print $2}' cutover-state/revisions.txt)
+old_sha=$(printf '%s' "$old_main" | cut -c1-7)
+if [ -z "$old_main" ]; then
+  echo "MAIN-NOT-RECORDED: cutover-state/revisions.txt has no main line"
+elif ! bid=$(gcloud builds triggers run twco-creative-studio-trigger "${P[@]}" --sha="$old_main" \
+  --format='value(metadata.build.id)') || [ -z "$bid" ]; then
+  echo "OLD-FRONTEND-RUN-FAILED: is the trigger enabled? Read the error above"
+else
+  echo "build $bid"
+  while :; do
+    st=$(gcloud builds describe "$bid" "${P[@]}" --format='value(status)')
+    case "$st" in
+      QUEUED|PENDING|WORKING) sleep 20 ;;
+      "") echo "status unknown (describe failed), retrying"; sleep 20 ;;
+      *) break ;;
+    esac
+  done
+  bsha=$(gcloud builds describe "$bid" "${P[@]}" --format='value(substitutions.SHORT_SHA)')
+  if [ "$st" = SUCCESS ] && [ -n "$bsha" ] && [ "$bsha" = "$old_sha" ]; then
+    echo "OLD-FRONTEND-OK ($old_sha)"
+  else
+    echo "OLD-FRONTEND-FAILED ($st, built ${bsha:-unknown}, expected $old_sha)"
+  fi
+fi
+```
+
+`bid` here is the frontend build, not the backup; run R.2 again if you need the backup ID after this.
+
+### R.7 Check the restore
+
+```
+scripts/upstream-sync/restore_check.sh "cutover-state/marker-$label.txt"
+```
+
+It prints `RESTORE-VERSION-OK (651c4819409e)` (or `8fc57c521452` for `c4`) and `RESTORE-ROWS-OK`, then
+`INFO` lines for the three tables with no timestamp (`media_item_tags`, `source_asset_tags`,
+`workspace_members`), which it does not judge. It reruns `restore_marker.sql` with the marker's own
+time and compares line for line.
+
+- `RESTORE-VERSION-FAILED`: the database is not at the backup's revision. Do not go on; the restore did
+  not do what R.4 said. Read the operation.
+- `RESTORE-ROWS-FAILED`: it names each table whose count of rows created before the marker differs. A
+  table that is short by a few rows can be a hard delete in the minute between the marker and the backup
+  (unfavoriting deletes the row, and so does removing a tag); compare with the lost-rows file. Anything
+  else, or a large difference, means the restore is not the backup you think it is: stop.
+- `RESTORE-CHECK-ERROR`: the check could not run (no `DATABASE_URL`, psql failed, the marker file is not
+  one). Fix it and run it again; it is not a result.
+
+Then the old code's probe, with the old tree from [Against the rehearsal snapshot](#against-the-rehearsal-snapshot)
+and the `DB_*` variables set as there. This is the one time it runs against prod: the API is closed and
+the queue paused, so nothing else writes, its write check rolls back, and with
+`RUN_MIGRATIONS_ON_STARTUP=false` its startup check only reads `alembic_version`. It reads every row of
+the tables it checks, so on prod it takes longer than locally.
+
+```
+repo=$PWD
+if [ ! -d /tmp/old-8c09b52/backend ]; then
+  echo "OLD-TREE-MISSING: create it as in 'Against the rehearsal snapshot'"
+elif (cd /tmp/old-8c09b52/backend && RUN_MIGRATIONS_ON_STARTUP=false PYTHONPATH=. \
+  uv run --frozen python "$repo/scripts/upstream-sync/old_code_schema_probe.py" --label "after the restore"); then
+  echo "PROBE-OK"
+else
+  echo "PROBE-FAILED: read the FAIL lines above"
+fi
+```
+
+Go on to R.8 only on `RESTORE-VERSION-OK`, `RESTORE-ROWS-OK` (or a difference the lost-rows file
+explains) and `PROBE-OK`, with R.6's `ROLLED-BACK` for both services if R.6 applied.
+
+### R.8 Reopen, smoke test, resume
+
+Open the API again and check the site reaches it:
+
+```
+P=(--project=twco-creative-studio --region=us-central1)
+gcloud run services update cstudio-be "${P[@]}" --ingress=all
+code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "https://gcs.corp.weather.com/api/version?r=$RANDOM")
+[ "$code" = 200 ] && echo "API-OPEN" || echo "API-NOT-OPEN (http $code)"
+```
+
+Then, in a browser with the site reloaded (so it runs the SPA that is live now), start one image and one
+video generation. Both requests must be accepted; the jobs wait in the paused queue. A user the restore
+removed (the lost-rows list has them) is created again on their next sign-in.
+
+Then resume the queue, and once the smoke jobs have finished and the backlog has drained, the sweep:
+
+```
+L=(--project=twco-creative-studio --location=us-central1)
+gcloud tasks queues resume cs-development-generation "${L[@]}"
+q=$(gcloud tasks queues describe cs-development-generation "${L[@]}" --format='value(state)')
+[ "$q" = RUNNING ] && echo "QUEUE-RUNNING" || echo "QUEUE-NOT-RUNNING (${q:-describe failed})"
+```
+
+Wait for both smoke generations to finish in the UI, then check the backlog:
+
+```
+L=(--project=twco-creative-studio --location=us-central1)
+if ! left=$(gcloud tasks list --queue=cs-development-generation "${L[@]}" --limit=1 --format='value(name)'); then
+  echo "GCLOUD-ERROR (tasks list)"
+elif [ -n "$left" ]; then
+  echo "QUEUE-NOT-DRAINED: wait and run this again"
+else
+  echo "QUEUE-DRAINED"
+fi
+```
+
+On `QUEUE-DRAINED` resume the sweep:
+
+```
+L=(--project=twco-creative-studio --location=us-central1)
+gcloud scheduler jobs resume cs-development-sweep-stuck-jobs "${L[@]}"
+s=$(gcloud scheduler jobs describe cs-development-sweep-stuck-jobs "${L[@]}" --format='value(state)')
+[ "$s" = ENABLED ] && echo "SWEEP-RESUMED" || echo "SWEEP-NOT-RESUMED (${s:-describe failed})"
+```
+
+What the backlog does: tasks for generations the restore removed find no row and are skipped (the
+worker checks that the row exists and is `PROCESSING` before it binds any argument, `run_job` in
+`backend/src/jobs/internal_jobs_controller.py` on `8c09b52`, so a task the new API sent is skipped too).
+Tasks for generations from before the backup that are still `PROCESSING` run. A generation that was
+`PROCESSING` at the backup and finished after it is `PROCESSING` again with no task left; the sweep
+fails it 40 minutes after it was created, which is why the sweep resumes last. Those are the "changed
+since" rows of the lost-rows file; their outputs are still in Cloud Storage.
+
+### R.9 Tell the creative team
+
+Use the lost-rows file from R.3. The templates are for pasting into the stakeholder channel; fill in
+the angle brackets and drop lines that do not apply.
+
+When R.1 closes the API:
+
+```text
+**Creative Studio is down for a rollback.** We are undoing today's upgrade because of <one line on what broke>. Expect errors until we post again here, about <minutes from A.7, plus 15> minutes. Please do not start new work until then.
+```
+
+When R.8 is done:
+
+```text
+**Creative Studio is back on the previous version.**
+
+Anything created between **<C.2 backup time, local>** and **<R.4 time, local>** is no longer in the library:
+- <n> generations (<names, or "list in the thread">)
+- <n> uploads
+- <n> favorites
+- <n> folders
+
+If you made something in that window, please run it again. We still have the generated files and can send them on request. Anything you deleted in that window is back. The folder rules and model defaults from the upgrade are gone with it, and we will post here before the upgrade is tried again.
+```
+
+### R.10 `main`, PR #146 and getting back to normal
+
+`main` still holds #146's merge commit. Prod now runs the old code over the old schema, and the two only
+stay that way while nothing deploys from `main`. Leave the merge commit alone during the window (as
+[The merge commit rule](#the-merge-commit-rule) says) and revert it in a PR afterwards. A PR is
+outward-facing, so these are the steps for Max, not something this runbook does:
+
+```
+git fetch origin
+git switch -c revert/v26.12.08-cutover origin/main
+git revert -m 1 --no-edit "$merge_sha"
+git diff --quiet "$(awk '$1 == "main" {print $2}' cutover-state/revisions.txt)" HEAD \
+  && echo "REVERT-TREE-OK" || echo "REVERT-TREE-DIFFERS: main moved after the merge; read git diff before pushing"
+```
+
+`-m 1` keeps the first parent, `main` before the merge. With nothing else merged since, the revert's tree
+is exactly the commit C.9 recorded, which is what `REVERT-TREE-OK` checks. Then push the branch and open
+the PR against `main` (`gh pr create --repo TheWeatherCompany/gcc-creative-studio --base main`), and merge
+it once reviewed. Any merge method is fine for the revert: the merge commit stays in `main`'s history, so
+`v26.12.08` stays an ancestor (the merge base stays `8a8a5f7`).
+
+Merging the revert is a push to `main` that touches `backend/**` and `frontend/**`:
+
+1. The API and worker triggers build and deploy the old tree. Set `merge_sha` and `sha` to the revert's
+   commit and run the C.10 block once both builds are done. If a service prints `TRAFFIC-MISMATCH` and
+   `IMAGE-MISMATCH` with traffic still on the revision R.6 pinned, move it with `gcloud run services
+   update-traffic <svc> --project=twco-creative-studio --region=us-central1 --to-latest`, and run the
+   block again until every line is OK.
+2. The frontend trigger is disabled (R.1), so the revert does not deploy the SPA. Re-enable it as in
+   C.11, then run C.11's run block with `sha` set to the revert's commit. The SPA it builds is the same as
+   the one R.6 restored.
+3. Put back the merge methods if C.8 restricted them, and run C.11's trigger check: `ENABLED` (C.14).
+4. Only now is an infra-config apply safe again: it would otherwise reopen ingress early (R.1) or
+   disturb the traffic pin.
+
+#146 stays merged; add a comment that links the revert PR. `merge/v26.12.08` stays as it is.
+
+Trying the cutover again later: `main` then contains #146's commits and their revert, so merging
+`merge/v26.12.08` again would bring in nothing (git counts those commits as merged already). The retry
+starts with a revert of the revert on a branch from `main`, plus whatever fixes the failure needed, and
+runs this whole runbook again from C.1 against a database back at `651c4819409e`.
+
+### Restoring to a new instance instead
+
+Not recommended, but it is the alternative Max may prefer: it keeps the broken database untouched for
+investigation (the pre-restore backup in R.3 does that too). The restore itself needs an instance to
+restore into, with the same database version:
+
+```
+new="creative-studio-db-restore-$(date -u +%Y%m%d%H%M)"
+gcloud sql instances create "$new" --project=twco-creative-studio --region=us-central1 \
+  --database-version=POSTGRES_18 --tier=db-custom-2-7680 --edition=ENTERPRISE \
+  --database-flags=cloudsql.iam_authentication=on
+gcloud sql backups restore "$bid" --restore-instance="$new" --backup-instance="$inst" \
+  --project=twco-creative-studio --timeout=unlimited
+```
+
+or, only if C.2 showed point-in-time recovery on, `gcloud sql instances clone "$inst" "$new"
+--point-in-time=<marker time>`. Then both services have to be pointed at it, and that is where it costs
+more than it saves:
+
+- The Cloud SQL connection is in each service's template (the `cloudsql` volume, `INSTANCE_CONNECTION_NAME`
+  and `DB_HOST` in `infra/modules/cloud-run-service/main.tf`). Changing it makes a new revision from the
+  template's image, which after the merge is the **new** image. So each service needs a new revision
+  with the old image (from the recorded revision: `gcloud run revisions describe <rev>
+  --format='value(spec.containers[0].image)'`) and the new connection, instead of R.6's traffic move.
+  I have not checked that `gcloud run services update --set-cloudsql-instances` updates a connection
+  that Terraform defined as a v2 volume.
+- Terraform state still names the old instance, so the next infra-config apply points both services
+  back at it. The new instance would have to be imported into state, or the old one restored anyway.
+- R.7's checks run against the new instance; R.3's lost-rows list still comes from the old one.
+
+Restoring in place has none of these steps, which is why the procedure uses it.
+
+### What a restore loses
+
+Everything written to the database after the backup, by anyone:
+
+- generations (`media_items`) created after it: their rows are gone, their files stay in Cloud Storage
+  and are listed with their `gs://` URIs;
+- uploads (`source_assets`), favorites, folders and tags created after it;
+- changes after it to rows that existed before: a generation that finished goes back to `PROCESSING`
+  (then the sweep fails it), a rename or move is undone, and a delete is undone (the item comes back);
+- users who first signed in after it (created again at their next sign-in), and role, name or picture
+  changes;
+- after a C.2 restore, everything the new schema added: the personal workspaces step 6 creates,
+  `item_lineage`, projects and the other new tables. They do not exist at `651c4819409e`.
+
+`restore_lost_rows.sql` lists the first two groups row by row, counts per table every table with a
+`created_at` or `updated_at`, and cannot list deletes (the row is no longer there to read). Its
+summary per person is what goes in the notice.
+
+### Rehearsing the restore
+
+`scripts/upstream-sync/restore_rehearsal.sh` runs the database half of R.2 to R.7 on a local Postgres
+(the `pgserver` package, as `old_code_on_new_schema.sh` uses), with the same SQL files and
+`restore_check.sh` the runbook runs. A `pg_dump` stands in for the Cloud SQL backup, and dropping and
+reloading the database stands in for the restore onto the same instance.
+
+```
+scripts/upstream-sync/restore_rehearsal.sh [--old-ref REF] [--keep-work-dir]
+```
+
+Run it with the sandbox off. It needs `uv`, `git` and network access, takes about a minute and a half,
+and cleans up its worktree, Postgres and temporary directory in an `EXIT` trap. What it does:
+
+1. Builds a database at `651c4819409e` with `8c09b52`'s Alembic, loads `old_code_seed.sql`, and dates
+   the seed two hours back (prod's existing rows).
+2. Takes the C.2 marker, writes one row between the marker and the dump (the old API keeps writing while
+   C.2's backup runs), and dumps.
+3. Writes a generation and a favorite and finishes a `processing` generation (the old API during steps 1
+   and 2), migrates to `8fc57c521452`, takes the C.4 marker and dumps again.
+4. Runs steps 3 to 10 and writes a generation, an upload, a favorite and a folder at the new head.
+5. Requires `restore_lost_rows.sql` to list exactly the rows written after the C.2 marker in each
+   section, and the finished generation as changed; requires it to refuse without `marker_at`.
+6. Restores the C.2 dump, requires the sequence to have gone back below the lost IDs, applies the floor,
+   and requires `restore_check.sh` to print `RESTORE-VERSION-OK (651c4819409e)` and `RESTORE-ROWS-OK`,
+   the old code's probe to pass, the rows written after the dump to be gone, the row written between the
+   marker and the dump to be there, the finished generation to be `processing` again, and the next
+   generation to get an ID above every lost one.
+7. Restores the C.4 dump and requires `restore_check.sh` (`8fc57c521452`) and the probe to pass.
+
+Controls that must fail, and do: `restore_check.sh` on the database before the restore
+(`RESTORE-VERSION-FAILED`), and with one `media_items` count changed in the marker (`RESTORE-ROWS-FAILED`
+naming `media_items`). Breaking each guard in turn made the run fail: counting every `media_items` row
+in the marker instead of those before its time; dropping the "changed since" test or the marker filter in
+`restore_lost_rows.sql`; a sequence floor five below the real value, or none at all; a version check that
+always passes; a row comparison that never reports.
+
+Result on 2026-12-17, on this branch: every check passed.
+
+What it does not cover: Cloud SQL itself (the backup and restore commands, their timing, the instance
+restart and reconnects; A.7 is Max's), the gcloud blocks in R.1, R.4, R.6 and R.8 (run only against a
+stub `gcloud`, see the PR), Firebase Hosting, whether internal ingress blocks the Hosting rewrite, and
+prod-sized data.
+
 ## Not done here
 
 - The rehearsal numbers (lock waits, durations, worker memory) and every prod-only fact in the owner
   checks.
 - Running any `downgrade()`.
+- Any Cloud SQL backup or restore, and every gcloud command in "Restoring the database". A.7 is the
+  rehearsal of the Cloud SQL part; the database part ran locally (`restore_rehearsal.sh`).
 - The sync bot rebuild, the `FORK_SURFACE.md` CI gate on `git diff v26.12.08 HEAD`, and un-hiding
   workflows or agents (cutover order, D).
