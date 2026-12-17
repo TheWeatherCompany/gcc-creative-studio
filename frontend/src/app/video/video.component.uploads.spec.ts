@@ -53,6 +53,7 @@ import {
 import {AssetTypeEnum} from '../admin/source-assets-management/source-asset.model';
 
 import {VideoComponent} from './video.component';
+import {ImageCropperDialogComponent} from '../common/components/image-cropper-dialog/image-cropper-dialog.component';
 import {SearchService} from '../services/search/search.service';
 import {WorkspaceStateService} from '../services/workspace/workspace-state.service';
 import {VideoStateService} from '../services/video-state.service';
@@ -379,6 +380,45 @@ describe('VideoComponent takes, paste and drop', () => {
       expect(uploadAsset.calls.allArgs().map(args => args[2])).toEqual([
         SHARED_WORKSPACE_ID,
         SHARED_WORKSPACE_ID,
+        SHARED_WORKSPACE_ID,
+      ]);
+    });
+
+    it('open the cropper and take dropped videos in the active shared workspace, not My Workspace', () => {
+      routeWithSharedWorkspaceActive(TestBed.inject(WorkspaceStateService));
+      const cropper = spyOn(
+        ImageCropperDialogComponent,
+        'open',
+      ).and.returnValue(of(undefined));
+      const drop = (f: File) =>
+        ({
+          preventDefault: () => {},
+          dataTransfer: {files: [f]},
+        }) as unknown as DragEvent;
+      component.selectModel(veo);
+
+      component.openCropperDialog(file('crop.png'), 1);
+      component.image1Preview = 'https://storage.test/start.png';
+      component.onEditPromptImage({num: 1});
+      component.onEditPromptReferenceImage({
+        index: 0,
+        ref: {sourceAssetId: 1, previewUrl: 'https://storage.test/ref.png'},
+      });
+      component.onReferenceImageDrop(drop(file('drop.png')));
+      component.searchRequest.generationModel = MODEL_CONFIGS.find(
+        m => (m.capabilities.maxReferenceVideos ?? 0) > 0,
+      )!.value;
+      component.onReferenceVideoDrop(drop(file('ref.mp4', 'video/mp4')));
+
+      expect(
+        cropper.calls.allArgs().map(([, data]) => data.targetWorkspaceId),
+      ).toEqual([
+        SHARED_WORKSPACE_ID,
+        SHARED_WORKSPACE_ID,
+        SHARED_WORKSPACE_ID,
+        SHARED_WORKSPACE_ID,
+      ]);
+      expect(uploadAsset.calls.allArgs().map(args => args[2])).toEqual([
         SHARED_WORKSPACE_ID,
       ]);
     });

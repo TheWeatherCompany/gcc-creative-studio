@@ -32,6 +32,7 @@ import {BrandGuidelineService} from '../common/services/brand-guideline/brand-gu
 import {BrandGuidelineModel} from '../common/models/brand-guideline.model';
 import {NotificationService} from '../common/services/notification.service';
 import {SourceAssetService} from '../common/services/source-asset.service';
+import {ImageCropperDialogComponent} from '../common/components/image-cropper-dialog/image-cropper-dialog.component';
 import {useTestBedAppInjector} from '../testing/app-injector.testing';
 import {
   routeWithSharedWorkspaceActive,
@@ -666,19 +667,30 @@ describe('HomeComponent', () => {
     ).and.returnValue(
       of({id: 7, gcsUri: 'gs://b/ref.png', presignedUrl: 'u'} as any),
     );
-    mockMatDialog.open.and.returnValue({afterClosed: () => of(null)} as any);
-    component.currentMode = 'Ingredients to Image';
-
-    component.onReferenceFilesAdded([
-      new File(['x'], 'ref.png', {type: 'image/png'}),
-    ]);
-    component.openCropperDialog(
-      new File(['x'], 'crop.png', {type: 'image/png'}),
+    const cropper = spyOn(ImageCropperDialogComponent, 'open').and.returnValue(
+      of(undefined),
     );
+    component.currentMode = 'Ingredients to Image';
+    const png = (name: string) => new File(['x'], name, {type: 'image/png'});
 
-    expect(upload.calls.mostRecent().args[2]).toBe(SHARED_WORKSPACE_ID);
-    const dialogConfig = mockMatDialog.open.calls.mostRecent().args[1] as any;
-    expect(dialogConfig.data.targetWorkspaceId).toBe(SHARED_WORKSPACE_ID);
+    component.onReferenceFilesAdded([png('paste.png')]);
+    component.onDrop({
+      preventDefault: () => {},
+      dataTransfer: {files: [png('drop.png')]},
+    } as unknown as DragEvent);
+    component.openCropperDialog(png('crop.png'));
+    component.onEditPromptReferenceImage({
+      index: 0,
+      ref: {sourceAssetId: 7, previewUrl: 'https://storage.test/ref.png'},
+    });
+
+    expect(upload.calls.allArgs().map(args => args[2])).toEqual([
+      SHARED_WORKSPACE_ID,
+      SHARED_WORKSPACE_ID,
+    ]);
+    expect(
+      cropper.calls.allArgs().map(([, data]) => data.targetWorkspaceId),
+    ).toEqual([SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID]);
   });
 
   it('tracks and forwards parentMediaItemId on result edit and clears it when removing the parent reference', () => {
