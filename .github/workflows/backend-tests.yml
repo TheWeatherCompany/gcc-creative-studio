@@ -29,6 +29,8 @@ on:
       # Read by tests/images/test_default_model_agreement.py and
       # tests/videos/test_create_veo_dto.py.
       - 'frontend/src/app/common/config/model-config.ts'
+      # Read by tests/contracts/test_api_dto_contracts.py.
+      - 'frontend/src/app/**/*.service.ts'
 
 permissions:
   contents: read
