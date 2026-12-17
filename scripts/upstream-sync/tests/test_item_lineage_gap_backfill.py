@@ -99,3 +99,20 @@ def test_gap_backfill_reads_only_the_windows_rows_without_edges_under_a_lock():
         r"WHERE il.child_type = 'media_item' AND il.child_id = mi.id \)",
         rows,
     )
+
+
+def test_gap_backfill_runs_in_one_transaction_and_refuses_without_a_cutoff():
+    """A dry run must roll back, and a missing cutoff must stop psql.
+
+    Without BEGIN each statement commits on its own, so the dry run's ROLLBACK
+    undoes nothing. Without RAISE EXCEPTION the \\warn alone lets psql go on.
+    """
+    sql = " ".join(_without_comments(GAP_SQL.read_text(encoding="utf-8")).split())
+    assert "BEGIN;" in sql
+    dry = re.search(r"\\if :\{\?dry_run\} ROLLBACK; .*?\\else COMMIT; \\endif", sql)
+    assert dry, "ROLLBACK must be the dry_run branch and COMMIT the other"
+    assert sql.index("BEGIN;") < dry.start()
+    assert re.search(
+        r"\\if :\{\?lineage_cutoff\} \\else .*?RAISE EXCEPTION .*?\\endif", sql
+    )
+    assert sql.index("RAISE EXCEPTION") < sql.index("BEGIN;")
