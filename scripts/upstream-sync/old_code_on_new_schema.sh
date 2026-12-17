@@ -26,7 +26,8 @@
 #   3. applies the NEW checkout's migrations one checkpoint at a time, in the
 #      order docs/phase-3-handoff.md lists, and repeats the probe after each;
 #   4. runs item_lineage_invariant.sql, and a negative control proving it can
-#      fail;
+#      fail; then item_lineage_gap_backfill.sql on rows written after the
+#      backfill, twice, to show it fills only the gap and a rerun adds nothing;
 #   5. runs the old checkout's backend test suite with the DB_* environment
 #      pointing at that database, and reports how many connections the suite
 #      opened (the suite mocks the database; see the handoff doc).
@@ -254,6 +255,48 @@ elif ! psql_db -v ON_ERROR_STOP=1 -v lineage_cutoff="$cutoff" -c "BEGIN" -c "$la
 else
   echo "the late row fails the invariant without a cutoff and passes with one"
 fi
+
+step "Gap backfill: old-API video rows written after step 8 get their edges once, and nothing else changes"
+# Three rows with the same source references: one after the cutoff with no
+# edges (the gap), one after it that new code already gave an edge, one from
+# before the cutoff. Only the first may be filled, and a rerun adds nothing.
+gap_cutoff="$(psql_db -At -c "SELECT now()")"
+gap_row() {
+  printf "(1, 'gap@example.com', 1, 'video/mp4', 'veo-3.1-fast-generate-001', '16:9', 'processing', ARRAY[]::varchar[], ARRAY[]::varchar[], %s, %s, %s)" \
+    "'[{\"asset_id\": 1, \"role\": \"input\"}]'" \
+    "'[{\"media_item_id\": 5, \"media_index\": 0, \"role\": \"video_extension_source\"}]'" "$1"
+}
+gap_ids="$(psql_db -v ON_ERROR_STOP=1 -At -c "WITH r AS (INSERT INTO media_items (workspace_id, user_email, user_id, mime_type, model, aspect_ratio, status, gcs_uris, thumbnail_uris, source_assets, source_media_items, created_at) VALUES $(gap_row 'now()'), $(gap_row 'now()'), $(gap_row "timestamptz '$gap_cutoff' - interval '1 hour'") RETURNING id) SELECT string_agg(id::text, ' ' ORDER BY id) FROM r")"
+read -r gap_new gap_covered gap_early <<<"$gap_ids"
+psql_db -v ON_ERROR_STOP=1 -c "INSERT INTO item_lineage (workspace_id, child_type, child_id, parent_type, parent_id, role) VALUES (1, 'media_item', $gap_covered, 'media_item', 5, 'video_extension_source')" >/dev/null
+gap_edges() {
+  psql_db -At -c "SELECT string_agg(n::text, ' ') FROM (SELECT (SELECT count(*) FROM item_lineage WHERE child_type = 'media_item' AND child_id = c) AS n FROM unnest(ARRAY[$gap_new, $gap_covered, $gap_early]) WITH ORDINALITY AS u(c, o) ORDER BY o) s"
+}
+gap_run() { psql_db -v ON_ERROR_STOP=1 -v lineage_cutoff="$gap_cutoff" -f "$SCRIPT_DIR/item_lineage_gap_backfill.sql" 2>&1; }
+if gap_nocutoff=$(psql_db -v ON_ERROR_STOP=1 -f "$SCRIPT_DIR/item_lineage_gap_backfill.sql" 2>&1) \
+  || [[ "$gap_nocutoff" != *"lineage_cutoff is required"* || "$(gap_edges)" != "0 1 0" ]]; then
+  echo "$gap_nocutoff" | tail -5
+  fail "gap backfill without a lineage_cutoff did not refuse with its own message"
+elif ! gap_first=$(gap_run); then
+  echo "$gap_first" | tail -5
+  fail "item_lineage gap backfill (first run)"
+elif [[ "$gap_first" != *"inserted 2 edge(s)"* || "$(gap_edges)" != "2 1 0" ]]; then
+  echo "$gap_first" | tail -5
+  fail "gap backfill first run: expected 2 edges on the gap row only, got edge counts $(gap_edges) (gap, covered, before cutoff)"
+elif ! gap_second=$(gap_run) || [[ "$gap_second" != *"inserted 0 edge(s)"* || "$(gap_edges)" != "2 1 0" ]]; then
+  echo "$gap_second" | tail -5
+  fail "gap backfill rerun changed item_lineage (edge counts $(gap_edges))"
+else
+  psql_db -v ON_ERROR_STOP=1 -c "DELETE FROM item_lineage WHERE child_type = 'media_item' AND child_id IN ($gap_covered, $gap_early)" \
+    -c "DELETE FROM media_items WHERE id IN ($gap_covered, $gap_early)" >/dev/null
+  if psql_db -v ON_ERROR_STOP=1 -f "$SCRIPT_DIR/item_lineage_invariant.sql" >/dev/null 2>&1; then
+    echo "the gap row got the edges the invariant derives, the other rows were left alone, and a rerun inserted nothing"
+  else
+    fail "the invariant without a cutoff failed after the gap backfill"
+  fi
+fi
+psql_db -v ON_ERROR_STOP=1 -c "DELETE FROM item_lineage WHERE child_type = 'media_item' AND child_id IN ($gap_new, $gap_covered, $gap_early)" \
+  -c "DELETE FROM media_items WHERE id IN ($gap_new, $gap_covered, $gap_early)" >/dev/null
 
 # --- The old suite ----------------------------------------------------------
 if ((SKIP_SUITE)); then
