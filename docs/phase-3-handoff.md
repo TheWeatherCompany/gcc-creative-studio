@@ -554,19 +554,44 @@ read them. They work in bash and in zsh as they are (no `#` comments, which a zs
    `true` in the new code:
 
    ```
+   P=(--project=twco-creative-studio --region=us-central1)
    for svc in cstudio-be cstudio-worker; do
-     rev=$(gcloud run services describe "$svc" --project=twco-creative-studio --region=us-central1 \
-       --format=json | jq -r '.status.traffic[] | select(.percent == 100) | .revisionName')
-     echo "== $svc $rev"
-     gcloud run revisions describe "$rev" --project=twco-creative-studio --region=us-central1 --format=json \
-       | jq -r '.spec.containers[0] | (.env[] | select(.name | test("^(RUN_MIGRATIONS_ON_STARTUP|ENABLE_WORKFLOWS|ENABLE_AGENTS|WORKFLOW_TOKEN_ENCRYPTION_KEY|GENERATION_PRIVATE_FIRST)$")) | "\(.name)=\(.value // "(from a secret)")"), "memory=\(.resources.limits.memory)"'
+     if ! json=$(gcloud run services describe "$svc" "${P[@]}" --format=json); then
+       echo "$svc GCLOUD-ERROR (services describe)"; continue
+     fi
+     rev=$(jq -r '[.status.traffic[]? | select(.percent == 100) | .revisionName] | first // empty' <<<"$json")
+     if [ -z "$rev" ]; then
+       echo "$svc NO-100-PERCENT-REVISION"; continue
+     fi
+     if ! rj=$(gcloud run revisions describe "$rev" "${P[@]}" --format=json); then
+       echo "$svc GCLOUD-ERROR (revisions describe)"; continue
+     fi
+     env=$(jq -r '.spec.containers[0].env[]? | "\(.name)=\(.value // "(from a secret)")"' <<<"$rj")
+     ok=1
+     for want in RUN_MIGRATIONS_ON_STARTUP=false ENABLE_WORKFLOWS=false ENABLE_AGENTS=false; do
+       if ! printf '%s\n' "$env" | grep -qix "$want"; then
+         got=$(printf '%s\n' "$env" | grep "^${want%%=*}=")
+         echo "$svc ENV-WRONG ($want expected, got ${got:-nothing})"; ok=0
+       fi
+     done
+     if printf '%s\n' "$env" | grep -q '^WORKFLOW_TOKEN_ENCRYPTION_KEY='; then
+       echo "$svc ENV-WRONG (WORKFLOW_TOKEN_ENCRYPTION_KEY is set, expected absent)"; ok=0
+     fi
+     gpf=$(printf '%s\n' "$env" | grep '^GENERATION_PRIVATE_FIRST=')
+     if [ -n "$gpf" ] && ! printf '%s\n' "$gpf" | grep -qix 'GENERATION_PRIVATE_FIRST=false'; then
+       echo "$svc ENV-WRONG ($gpf, expected absent or false)"; ok=0
+     fi
+     [ "$ok" = 1 ] && echo "$svc ENV-OK ($rev)"
+     echo "$svc memory=$(jq -r '.spec.containers[0].resources.limits.memory // "unset"' <<<"$rj")"
    done
    ```
 
-   Expected on both: `RUN_MIGRATIONS_ON_STARTUP=false`, `ENABLE_WORKFLOWS=false`, `ENABLE_AGENTS=false`,
-   no `WORKFLOW_TOKEN_ENCRYPTION_KEY` line, `GENERATION_PRIVATE_FIRST` absent or `false`; on the worker, the
-   memory from the rehearsal. If a service has no 100 percent revision or a value is wrong, stop: apply
-   section B first. Do not apply infra-config again until C.11 is done (the next item explains why).
+   Both services must print `ENV-OK`. It checks `RUN_MIGRATIONS_ON_STARTUP`, `ENABLE_WORKFLOWS` and
+   `ENABLE_AGENTS` are `false`, `WORKFLOW_TOKEN_ENCRYPTION_KEY` is absent, and `GENERATION_PRIVATE_FIRST`
+   is absent or `false`; each `ENV-WRONG` line names the one that is not. Compare the worker's `memory`
+   with the rehearsal's figure by eye. On `ENV-WRONG` or `NO-100-PERCENT-REVISION`, stop: apply section B
+   first. `GCLOUD-ERROR` is not a result: read the error, fix it, run the block again. Do not apply
+   infra-config again until C.11 is done (the next item explains why).
 7. Disable the frontend trigger so the merge cannot deploy the SPA. There is no `--disabled` flag on
    `gcloud builds triggers update`; export, edit and import:
 
@@ -671,6 +696,16 @@ read them. They work in bash and in zsh as they are (no `#` comments, which a zs
    - `GCLOUD-ERROR (...)`: the named call failed, so nothing is known about that trigger or service. Read
      the error printed above it (credentials, project, region), fix it, and run the block again. It is
      not a result.
+   - `SHA-NOT-SET`: `sha` is empty in this shell. Run the C.9 block first; every other verdict in this run
+     is meaningless.
+   - `IMAGE-MISMATCH` while both builds print `BUILD-OK`: the deploy guard skipped this commit's deploy
+     because a newer push landed (`scripts/ci/deploy_gate.sh` exits 0 on a skip, so the build still
+     reads `SUCCESS`). Find the build that deployed (the image tag the line prints, or the newest
+     `SUCCESS` build in the list), confirm its commit contains the merge
+     (`git merge-base --is-ancestor "$merge_sha" <that commit>`), point `merge_sha` and `sha` at it, and
+     run the block again.
+   - `TRAFFIC-MISMATCH`: no revision serves 100 percent, or the one that does is not the latest ready
+     revision (a split, or a pinned old revision). Do not go on; find out who set the traffic.
    - `NO-BUILD-FOR-<sha>` or `NO-BUILDS-LISTED`: the trigger did not fire for that commit. Find out why
      before going on. If another commit reached `main` after the merge, the deploy guard may have let
      its builds deploy instead (see above): only then set `merge_sha` and `sha` to that commit, which
@@ -678,10 +713,13 @@ read them. They work in bash and in zsh as they are (no `#` comments, which a zs
    - Go on to C.11 only when both triggers print `BUILD-OK` and both services print `READY-OK`,
      `TRAFFIC-OK` and `IMAGE-OK`. A `SUCCESS` build can be one the deploy guard skipped, which is why
      the service lines are checked as well.
-   - `BUILD-FAILED`, or `NOT-READY` once both builds have finished: the new code is not serving. Do not
-     go on to C.11. A revision that failed its probe leaves traffic on the old revision, and the old code
-     works on the new schema at every stop (see "What the old code does at each stop"), so prod keeps
-     serving the old API, the old worker and the old SPA. Keep the queue and the sweep paused, read the
+   - `BUILD-FAILED`, or `NOT-READY` once both builds have finished: the new code is not serving
+     everywhere. Do not go on to C.11. A revision that failed its probe leaves traffic on the old
+     revision, and the old code works on the new schema at every stop (see "What the old code does at
+     each stop"). If both services failed, prod serves the old API, the old worker and the old SPA. If
+     only one failed, the other is already on the new revision (the service whose lines are all OK): a
+     new API with the old worker, or the other way round, which is the mismatch the paused queue
+     covers (see "Jobs that need the queue paused, and why"). Either way: keep the queue and the sweep paused, read the
      build or revision logs, and fix forward with a new push to `main` (the frontend trigger is still
      disabled). Restoring the backup is the only rollback of the database
      ([The lossy step](#the-lossy-step); the markers are from C.2 and C.4); use it only if the database
@@ -716,7 +754,9 @@ read them. They work in bash and in zsh as they are (no `#` comments, which a zs
    miss every later push to `main`. On `DESCRIBE-FAILED` read the error and run the check again.
 
    ```
-   if [ "$fe" != ENABLED ]; then
+   if [ -z "$sha" ]; then
+     echo "SHA-NOT-SET: run the C.9 block first"
+   elif [ "$fe" != ENABLED ]; then
      echo "FRONTEND-NOT-RUN: trigger is $fe"
    elif ! bid=$(gcloud builds triggers run twco-creative-studio-trigger "${P[@]}" --branch=main \
      --format='value(metadata.build.id)') || [ -z "$bid" ]; then
@@ -731,8 +771,9 @@ read them. They work in bash and in zsh as they are (no `#` comments, which a zs
          *) break ;;
        esac
      done
-     bsha=$(gcloud builds describe "$bid" "${P[@]}" --format='value(substitutions.SHORT_SHA)')
-     if [ "$st" = SUCCESS ] && [ "$bsha" = "$sha" ]; then
+     if ! bsha=$(gcloud builds describe "$bid" "${P[@]}" --format='value(substitutions.SHORT_SHA)'); then
+       echo "GCLOUD-ERROR (builds describe $bid): status $st, commit unknown; describe it again"
+     elif [ "$st" = SUCCESS ] && [ -n "$bsha" ] && [ "$bsha" = "$sha" ]; then
        echo "FRONTEND-BUILD-OK"
      elif [ "$st" = SUCCESS ]; then
        echo "FRONTEND-BUILD-OTHER-COMMIT (built ${bsha:-unknown}, expected $sha)"
@@ -748,10 +789,15 @@ read them. They work in bash and in zsh as they are (no `#` comments, which a zs
    wait for, and the last frontend build in the list is one from before the window, so do not pick a
    build from the list instead. Read the error, fix it, and run the block again. A describe that fails
    during the wait leaves the status unknown, so the loop retries rather than calling it a failure; press
-   Ctrl-C if it keeps failing and check the build in the console. `FRONTEND-BUILD-OTHER-COMMIT` means
-   `main` moved since C.9: check that the commit it built contains the merge before going on.
+   Ctrl-C if it keeps failing and check the build in the console.
 
-   Go on to C.12 only on `FRONTEND-BUILD-OK`. On `FRONTEND-RUN-FAILED` or `FRONTEND-BUILD-FAILED`, stop: the old SPA stays live
+   `FRONTEND-BUILD-OTHER-COMMIT` means `main` moved since C.9 and the build used the newer commit. The
+   rule: confirm that commit contains the merge (`git merge-base --is-ancestor "$merge_sha" <built commit>`),
+   set `merge_sha` and `sha` to it, and run the C.10 block again. If C.10 then passes for that commit, the
+   SPA matches the API and worker it serves, and this counts as `FRONTEND-BUILD-OK`. If it does not
+   contain the merge, or C.10 fails, stop.
+
+   Go on to C.12 only on `FRONTEND-BUILD-OK` (or `FRONTEND-BUILD-OTHER-COMMIT` once that rule passes). On `FRONTEND-RUN-FAILED` or `FRONTEND-BUILD-FAILED`, stop: the old SPA stays live
    (Firebase Hosting keeps the last release), which C.10 showed the new API accepts. Read the build log
    (`gcloud builds log "$bid" "${P[@]}"`), fix the cause, and run the trigger again. Keep the queue and the
    sweep paused until the frontend build succeeds. If the old SPA got a 422 in C.10, users cannot generate
