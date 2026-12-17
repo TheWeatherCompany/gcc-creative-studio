@@ -117,7 +117,14 @@ async def resolve_generation_context(
     brand_ws_id = context_workspace_id or requested_workspace_id
     ws_repo = WorkspaceRepository(db)
     ws_auth = WorkspaceAuth(ws_repo)
-    workspace = await ws_auth.authorize(requested_workspace_id, user)
+    # With the flag off the output stays where it was requested, so a PRIVATE
+    # viewer gets the 403 an upload there would get.
+    authorize = (
+        ws_auth.authorize
+        if config_service.GENERATION_PRIVATE_FIRST
+        else ws_auth.authorize_write
+    )
+    workspace = await authorize(requested_workspace_id, user)
 
     if (
         workspace.scope == WorkspaceScopeEnum.PERSONAL
