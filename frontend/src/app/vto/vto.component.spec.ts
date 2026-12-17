@@ -42,6 +42,10 @@ import {SourceAssetService} from '../common/services/source-asset.service';
 import {AssetScopeEnum} from '../admin/source-assets-management/source-asset.model';
 import {NotificationService} from '../common/services/notification.service';
 import {useTestBedAppInjector} from '../testing/app-injector.testing';
+import {
+  routeWithSharedWorkspaceActive,
+  SHARED_WORKSPACE_ID,
+} from '../testing/workspace-routing.testing';
 import {FileDropDirective} from '../common/upload/file-drop.directive';
 import {FilePasteDirective} from '../common/upload/file-paste.directive';
 
@@ -204,13 +208,9 @@ describe('VtoComponent', () => {
     });
   });
 
-  it('should send personal workspaceId and shared contextWorkspaceId on tryOn', () => {
+  it('sends the active shared workspace, not My Workspace, on tryOn', () => {
     const searchService = TestBed.inject(SearchService) as any;
-    const workspaceStateService = TestBed.inject(WorkspaceStateService) as any;
-    workspaceStateService.getReferencedGenerationWorkspaceParams = () => ({
-      workspaceId: 11,
-      contextWorkspaceId: 22,
-    });
+    routeWithSharedWorkspaceActive(TestBed.inject(WorkspaceStateService));
     component.firstFormGroup.get('model')?.setValue({
       id: 'model-1',
       name: 'Model',
@@ -229,8 +229,8 @@ describe('VtoComponent', () => {
     component.tryOn();
 
     const payload = searchService.startVtoGeneration.calls.mostRecent().args[0];
-    expect(payload.workspaceId).toBe(11);
-    expect(payload.contextWorkspaceId).toBe(22);
+    expect(payload.workspaceId).toBe(SHARED_WORKSPACE_ID);
+    expect(payload.contextWorkspaceId).toBeUndefined();
     expect('parentMediaItemId' in payload).toBeFalse();
     expect(payload.personImage).toEqual({sourceAssetId: 101});
     expect(payload.topImage).toEqual({

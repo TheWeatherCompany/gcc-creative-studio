@@ -32,6 +32,10 @@ import {BrandGuidelineService} from '../common/services/brand-guideline/brand-gu
 import {BrandGuidelineModel} from '../common/models/brand-guideline.model';
 import {NotificationService} from '../common/services/notification.service';
 import {useTestBedAppInjector} from '../testing/app-injector.testing';
+import {
+  routeWithSharedWorkspaceActive,
+  SHARED_WORKSPACE_ID,
+} from '../testing/workspace-routing.testing';
 import {MatTooltipModule} from '@angular/material/tooltip';
 import {MatSlideToggleModule} from '@angular/material/slide-toggle';
 import {MatChipsModule} from '@angular/material/chips';
@@ -637,14 +641,9 @@ describe('HomeComponent', () => {
     expect(event.stopPropagation).toHaveBeenCalled();
   });
 
-  it('should send personal workspaceId and shared contextWorkspaceId on searchTerm', () => {
+  it('sends the active shared workspace, not My Workspace, on searchTerm', () => {
     mockSearchService.startImagenGeneration.and.returnValue(of({} as any));
-    mockWorkspaceStateService.getReferencedGenerationWorkspaceParams.and.returnValue(
-      {
-        workspaceId: 11,
-        contextWorkspaceId: 22,
-      },
-    );
+    routeWithSharedWorkspaceActive(mockWorkspaceStateService);
     component.searchRequest.prompt = 'studio chair';
 
     component.searchTerm();
@@ -652,8 +651,8 @@ describe('HomeComponent', () => {
     expect(mockSearchService.startImagenGeneration).toHaveBeenCalled();
     const payload =
       mockSearchService.startImagenGeneration.calls.mostRecent().args[0];
-    expect(payload.workspaceId).toBe(11);
-    expect(payload.contextWorkspaceId).toBe(22);
+    expect(payload.workspaceId).toBe(SHARED_WORKSPACE_ID);
+    expect(payload.contextWorkspaceId).toBeUndefined();
   });
 
   it('tracks and forwards parentMediaItemId on result edit and clears it when removing the parent reference', () => {

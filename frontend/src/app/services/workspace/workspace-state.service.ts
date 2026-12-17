@@ -340,20 +340,15 @@ export class WorkspaceStateService {
     return false;
   }
 
+  // Generations land in the active workspace so the team sees them. Sending
+  // personal-first here would bypass GENERATION_PRIVATE_FIRST: the backend
+  // always honours a requested PERSONAL workspace, and with the flag on it
+  // reroutes a shared request to the caller's own workspace itself.
   getTargetWorkspaceParam(): TargetWorkspaceParam {
-    return {
-      workspaceId: this.personalWorkspaceId() ?? this.getActiveWorkspaceId(),
-    };
+    return {workspaceId: this.getActiveWorkspaceId()};
   }
 
   getReferencedGenerationWorkspaceParams(): ReferencedGenerationWorkspaceParams {
-    const activeId = this.getActiveWorkspaceId();
-    const personalId = this.personalWorkspaceId();
-    const workspaceId = personalId ?? activeId;
-    const contextWorkspaceId =
-      activeId && personalId && activeId !== personalId ? activeId : undefined;
-    return contextWorkspaceId !== undefined
-      ? {workspaceId, contextWorkspaceId}
-      : {workspaceId};
+    return {workspaceId: this.getActiveWorkspaceId()};
   }
 }

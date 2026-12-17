@@ -29,6 +29,10 @@ import {PromoteLauncherService} from '../common/services/promote-launcher.servic
 import {SourceAssetService} from '../common/services/source-asset.service';
 import {GalleryService} from '../gallery/gallery.service';
 import {WorkspaceStateService} from '../services/workspace/workspace-state.service';
+import {
+  routeWithSharedWorkspaceActive,
+  SHARED_WORKSPACE_ID,
+} from '../testing/workspace-routing.testing';
 import {UpscaleComponent} from './upscale.component';
 
 describe('UpscaleComponent', () => {
@@ -96,7 +100,8 @@ describe('UpscaleComponent', () => {
     fixture.detectChanges();
   });
 
-  it('should route upscale jobs to personal workspace while shared workspace is active', () => {
+  it('sends upscale jobs to the active shared workspace, not My Workspace', () => {
+    routeWithSharedWorkspaceActive(mockWorkspaceStateService);
     component.selectedAsset = {
       id: 42,
       gcsUri: 'gs://bucket/img.png',
@@ -114,7 +119,7 @@ describe('UpscaleComponent', () => {
       upscaleFactor: 'x2',
       enhance_input_image: component.enhanceInputImage,
       image_preservation_factor: component.imagePreservationFactor,
-      workspaceId: 11,
+      workspaceId: SHARED_WORKSPACE_ID,
     });
   });
 

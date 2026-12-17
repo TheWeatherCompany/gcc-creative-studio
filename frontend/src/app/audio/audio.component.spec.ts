@@ -45,6 +45,10 @@ import {MODEL_CONFIGS} from '../common/config/model-config';
 import {SearchService} from '../services/search/search.service';
 import {WorkspaceStateService} from '../services/workspace/workspace-state.service';
 import {
+  routeWithSharedWorkspaceActive,
+  SHARED_WORKSPACE_ID,
+} from '../testing/workspace-routing.testing';
+import {
   AudioStateService,
   DEFAULT_LYRIA_MODEL,
 } from '../services/audio-state.service';
@@ -923,11 +927,8 @@ describe('AudioComponent', () => {
     }
   });
 
-  it('should route generate to personal workspace without contextWorkspaceId when shared is active', () => {
-    workspaceStateServiceSpy.getActiveWorkspaceId.and.returnValue(22);
-    workspaceStateServiceSpy.getTargetWorkspaceParam.and.returnValue({
-      workspaceId: 11,
-    });
+  it('sends the active shared workspace, not My Workspace, on generate', () => {
+    routeWithSharedWorkspaceActive(workspaceStateServiceSpy);
     component.prompt = 'warm acoustic guitar';
 
     component.generate();
@@ -935,7 +936,7 @@ describe('AudioComponent', () => {
     expect(searchServiceSpy.startAudioGeneration).toHaveBeenCalledTimes(1);
     const request =
       searchServiceSpy.startAudioGeneration.calls.mostRecent().args[0];
-    expect(request.workspaceId).toBe(11);
+    expect(request.workspaceId).toBe(SHARED_WORKSPACE_ID);
     expect('contextWorkspaceId' in request).toBeFalse();
   });
 
