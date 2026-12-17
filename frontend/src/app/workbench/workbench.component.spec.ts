@@ -2245,7 +2245,7 @@ describe('WorkbenchComponent', () => {
       expect(el.querySelector('.cursor-ew-resize')).toBeNull();
     });
 
-    it('exports the saved timeline without saving it first', () => {
+    it('offers no export and renders nothing, since a render writes to the workspace', () => {
       const workbenchService = TestBed.inject(WorkbenchService);
       const render = spyOn(workbenchService, 'renderVideo').and.returnValue(
         NEVER,
@@ -2253,11 +2253,19 @@ describe('WorkbenchComponent', () => {
       const save = spyOn(component, 'saveTimeline');
       stateService.loadedTimelineId.set(42);
       component['hasPendingSave'] = true;
+      fixture.detectChanges();
 
       component.downloadVideo();
 
       expect(save).not.toHaveBeenCalled();
-      expect(render).toHaveBeenCalledOnceWith({timeline_id: 42});
+      expect(render).not.toHaveBeenCalled();
+      const download = Array.from(
+        (fixture.nativeElement as HTMLElement).querySelectorAll(
+          'studio-button',
+        ),
+      ).find(b => b.textContent?.includes('download'));
+      // Bound as a property: studio-button is not declared in this spec.
+      expect((download as unknown as {disabled: boolean}).disabled).toBeTrue();
     });
   });
 });
