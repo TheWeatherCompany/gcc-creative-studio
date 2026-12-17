@@ -396,9 +396,7 @@ export class VtoComponent implements OnInit, AfterViewInit {
     file: File,
     assetType?: AssetTypeEnum,
   ): Observable<SourceAssetResponseDto> {
-    const uploadWorkspaceId =
-      this.workspaceStateService.personalWorkspaceId() ??
-      this.workspaceStateService.getActiveWorkspaceId();
+    const uploadWorkspaceId = this.workspaceStateService.getOutputWorkspaceId();
     return this.sourceAssetService.uploadAsset(
       file,
       {

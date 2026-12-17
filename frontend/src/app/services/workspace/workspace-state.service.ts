@@ -357,15 +357,32 @@ export class WorkspaceStateService {
     return false;
   }
 
-  // Generations land in the active workspace so the team sees them. Sending
-  // personal-first here would bypass GENERATION_PRIVATE_FIRST: the backend
-  // always honours a requested PERSONAL workspace, and with the flag on it
-  // reroutes a shared request to the caller's own workspace itself.
+  /**
+   * Where new generations and uploads go: the active workspace, so the team
+   * sees them, or the caller's own workspace when they may only read the
+   * active one. Sending personal-first otherwise would bypass
+   * GENERATION_PRIVATE_FIRST: the backend always honours a requested PERSONAL
+   * workspace, and with the flag on it reroutes a shared request itself.
+   */
+  getOutputWorkspaceId(): number | null {
+    const activeId = this.getActiveWorkspaceId();
+    if (this.canEditActiveWorkspace()) {
+      return activeId;
+    }
+    return this.personalWorkspaceId() ?? activeId;
+  }
+
   getTargetWorkspaceParam(): TargetWorkspaceParam {
-    return {workspaceId: this.getActiveWorkspaceId()};
+    return {workspaceId: this.getOutputWorkspaceId()};
   }
 
   getReferencedGenerationWorkspaceParams(): ReferencedGenerationWorkspaceParams {
-    return {workspaceId: this.getActiveWorkspaceId()};
+    const activeId = this.getActiveWorkspaceId();
+    const workspaceId = this.getOutputWorkspaceId();
+    // Rerouted out of a read-only workspace: it still supplies the brand
+    // guidelines and the references.
+    return activeId && workspaceId !== activeId
+      ? {workspaceId, contextWorkspaceId: activeId}
+      : {workspaceId};
   }
 }

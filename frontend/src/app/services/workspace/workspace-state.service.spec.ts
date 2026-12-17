@@ -241,19 +241,29 @@ describe('WorkspaceStateService', () => {
 
   // A PERSONAL workspace id in the request is honoured whatever the backend's
   // GENERATION_PRIVATE_FIRST says, so the frontend must not pick it itself.
-  it('routes generations to the active workspace even when a personal one exists', () => {
+  it('routes generations and uploads to the active workspace even when a personal one exists', () => {
+    service.setWorkspaces([personalWs, publicWs, privateEditorWs]);
+
+    for (const id of [20, 40, 10]) {
+      service.setActiveWorkspaceId(id);
+      expect(service.getOutputWorkspaceId()).toBe(id);
+      expect(service.getTargetWorkspaceParam()).toEqual({workspaceId: id});
+      expect(service.getReferencedGenerationWorkspaceParams()).toEqual({
+        workspaceId: id,
+      });
+    }
+  });
+
+  // The backend refuses a viewer's output there, as it refuses an upload.
+  it('routes to My Workspace when the active workspace is read-only, keeping it as context', () => {
     service.setWorkspaces([personalWs, publicWs, privateViewerWs]);
-
     service.setActiveWorkspaceId(30);
-    expect(service.getTargetWorkspaceParam()).toEqual({workspaceId: 30});
-    expect(service.getReferencedGenerationWorkspaceParams()).toEqual({
-      workspaceId: 30,
-    });
 
-    service.setActiveWorkspaceId(10);
+    expect(service.getOutputWorkspaceId()).toBe(10);
     expect(service.getTargetWorkspaceParam()).toEqual({workspaceId: 10});
     expect(service.getReferencedGenerationWorkspaceParams()).toEqual({
       workspaceId: 10,
+      contextWorkspaceId: 30,
     });
   });
 

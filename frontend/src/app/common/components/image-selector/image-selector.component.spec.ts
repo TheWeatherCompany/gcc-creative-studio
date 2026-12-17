@@ -421,7 +421,7 @@ describe('ImageSelectorComponent', () => {
       });
     });
 
-    it('defaults source to active and upload target to personal in a shared workspace and switches both cleanly', () => {
+    it('defaults source and upload target to the active shared workspace and switches both cleanly', () => {
       const workspaceState = TestBed.inject(WorkspaceStateService);
       workspaceState.setWorkspaces([
         {
@@ -448,7 +448,10 @@ describe('ImageSelectorComponent', () => {
       expect(component.canSwitchSource()).toBeTrue();
       expect(component.canChooseUploadDestination()).toBeTrue();
       expect(component.selectedSourceWorkspaceId()).toBe(30);
-      expect(component.uploadTargetWorkspaceId()).toBe(10);
+      expect(component.uploadTargetWorkspaceId()).toBe(30);
+      expect(
+        query('#selector-upload-active-btn')?.getAttribute('aria-pressed'),
+      ).toBe('true');
 
       const personalSrcBtn = query('#selector-source-personal-btn');
       const activeSrcBtn = query('#selector-source-active-btn');
@@ -459,6 +462,13 @@ describe('ImageSelectorComponent', () => {
       fixture.detectChanges();
       expect(component.selectedSourceWorkspaceId()).toBe(10);
       expect(personalSrcBtn?.getAttribute('aria-pressed')).toBe('true');
+
+      component.setUploadTargetMode('personal');
+      fixture.detectChanges();
+      expect(component.uploadTargetWorkspaceId()).toBe(10);
+      expect(
+        query('#selector-upload-personal-btn')?.getAttribute('aria-pressed'),
+      ).toBe('true');
 
       component.setUploadTargetMode('active');
       fixture.detectChanges();

@@ -1042,9 +1042,7 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
 
   /** Reference images dropped or pasted onto the prompt box. */
   onReferenceFilesAdded(files: File[]) {
-    const uploadWorkspaceId =
-      this.workspaceStateService.personalWorkspaceId() ??
-      this.workspaceStateService.getActiveWorkspaceId();
+    const uploadWorkspaceId = this.workspaceStateService.getOutputWorkspaceId();
     uploadReferenceFiles(
       files,
       {
@@ -1618,9 +1616,7 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   openCropperDialog(file: File, index?: number) {
-    const targetWorkspaceId =
-      this.workspaceStateService.personalWorkspaceId() ??
-      this.workspaceStateService.getActiveWorkspaceId();
+    const targetWorkspaceId = this.workspaceStateService.getOutputWorkspaceId();
     ImageCropperDialogComponent.open(this.dialog, {
       imageFile: file,
       targetWorkspaceId,
@@ -1632,9 +1628,7 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   onEditPromptReferenceImage(data: {index: number; ref: ReferenceImage}) {
-    const targetWorkspaceId =
-      this.workspaceStateService.personalWorkspaceId() ??
-      this.workspaceStateService.getActiveWorkspaceId();
+    const targetWorkspaceId = this.workspaceStateService.getOutputWorkspaceId();
     ImageCropperDialogComponent.openEditPromptReferenceImage(
       this.dialog,
       data,
@@ -1736,8 +1730,7 @@ export class HomeComponent implements OnInit, AfterViewInit, OnDestroy {
         return;
       }
       const uploadWorkspaceId =
-        this.workspaceStateService.personalWorkspaceId() ??
-        this.workspaceStateService.getActiveWorkspaceId();
+        this.workspaceStateService.getOutputWorkspaceId();
       // Handle multiple files if dropped
       for (let i = 0; i < files.length; i++) {
         const file = files[i];

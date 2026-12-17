@@ -31,6 +31,7 @@ import {WorkspaceStateService} from '../services/workspace/workspace-state.servi
 import {BrandGuidelineService} from '../common/services/brand-guideline/brand-guideline.service';
 import {BrandGuidelineModel} from '../common/models/brand-guideline.model';
 import {NotificationService} from '../common/services/notification.service';
+import {SourceAssetService} from '../common/services/source-asset.service';
 import {useTestBedAppInjector} from '../testing/app-injector.testing';
 import {
   routeWithSharedWorkspaceActive,
@@ -124,6 +125,7 @@ describe('HomeComponent', () => {
       [
         'getActiveWorkspaceId',
         'personalWorkspaceId',
+        'getOutputWorkspaceId',
         'isPersonalWorkspaceActive',
         'getReferencedGenerationWorkspaceParams',
       ],
@@ -131,6 +133,7 @@ describe('HomeComponent', () => {
         activeWorkspaceId$: activeWorkspaceIdSubject.asObservable(),
       },
     );
+    mockWorkspaceStateService.getOutputWorkspaceId.and.returnValue(1);
     mockWorkspaceStateService.getActiveWorkspaceId.and.callFake(() =>
       activeWorkspaceIdSubject.getValue(),
     );
@@ -653,6 +656,29 @@ describe('HomeComponent', () => {
       mockSearchService.startImagenGeneration.calls.mostRecent().args[0];
     expect(payload.workspaceId).toBe(SHARED_WORKSPACE_ID);
     expect(payload.contextWorkspaceId).toBeUndefined();
+  });
+
+  it('uploads references and opens the cropper in the active shared workspace, not My Workspace', () => {
+    routeWithSharedWorkspaceActive(mockWorkspaceStateService);
+    const upload = spyOn(
+      TestBed.inject(SourceAssetService),
+      'uploadAsset',
+    ).and.returnValue(
+      of({id: 7, gcsUri: 'gs://b/ref.png', presignedUrl: 'u'} as any),
+    );
+    mockMatDialog.open.and.returnValue({afterClosed: () => of(null)} as any);
+    component.currentMode = 'Ingredients to Image';
+
+    component.onReferenceFilesAdded([
+      new File(['x'], 'ref.png', {type: 'image/png'}),
+    ]);
+    component.openCropperDialog(
+      new File(['x'], 'crop.png', {type: 'image/png'}),
+    );
+
+    expect(upload.calls.mostRecent().args[2]).toBe(SHARED_WORKSPACE_ID);
+    const dialogConfig = mockMatDialog.open.calls.mostRecent().args[1] as any;
+    expect(dialogConfig.data.targetWorkspaceId).toBe(SHARED_WORKSPACE_ID);
   });
 
   it('tracks and forwards parentMediaItemId on result edit and clears it when removing the parent reference', () => {

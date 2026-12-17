@@ -323,7 +323,8 @@ export class FeedComposerComponent {
       );
       return;
     }
-    const workspaceId = this.workspaces.getActiveWorkspaceId();
+    const {workspaceId, contextWorkspaceId} =
+      this.workspaces.getReferencedGenerationWorkspaceParams();
     if (!workspaceId) {
       handleErrorSnackbar(
         this.snackBar,
@@ -333,17 +334,19 @@ export class FeedComposerComponent {
       return;
     }
     const request$ = video
-      ? this.search.startVeoGeneration(
-          buildTextToVideoPayload(this.videoState.getState(), workspaceId),
-        )
-      : this.search.startImagenGeneration(
-          buildImagenPayload(
+      ? this.search.startVeoGeneration({
+          ...buildTextToVideoPayload(this.videoState.getState(), workspaceId),
+          contextWorkspaceId,
+        })
+      : this.search.startImagenGeneration({
+          ...buildImagenPayload(
             this.imageState.getState(),
             this.mode,
             this.references,
             workspaceId,
           ),
-        );
+          contextWorkspaceId,
+        });
     this.isSubmitting = true;
     request$.pipe(finalize(() => (this.isSubmitting = false))).subscribe({
       next: item => this.submitted.emit(item),

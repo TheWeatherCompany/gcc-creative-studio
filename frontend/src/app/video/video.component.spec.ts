@@ -100,6 +100,7 @@ describe('VideoComponent', () => {
       [
         'getActiveWorkspaceId',
         'personalWorkspaceId',
+        'getOutputWorkspaceId',
         'isPersonalWorkspaceActive',
         'getReferencedGenerationWorkspaceParams',
       ],
@@ -107,6 +108,7 @@ describe('VideoComponent', () => {
         activeWorkspaceId$: activeWorkspaceIdSubject.asObservable(),
       },
     );
+    mockWorkspaceStateService.getOutputWorkspaceId.and.returnValue(1);
     mockWorkspaceStateService.getActiveWorkspaceId.and.callFake(() =>
       activeWorkspaceIdSubject.getValue(),
     );

@@ -40,6 +40,10 @@ import {SourceAssetResponseDto} from '../../../common/services/source-asset.serv
 import {ImageStateService} from '../../../services/image-state.service';
 import {VideoStateService} from '../../../services/video-state.service';
 import {WorkspaceStateService} from '../../../services/workspace/workspace-state.service';
+import {
+  routeWithSharedWorkspaceActive,
+  SHARED_WORKSPACE_ID,
+} from '../../../testing/workspace-routing.testing';
 import {findModel} from './composer-payload';
 import {FeedComposerComponent} from './feed-composer.component';
 
@@ -163,6 +167,7 @@ describe('FeedComposerComponent', () => {
     ];
     for (const c of cases) {
       it(`posts one ${c.mode} request in the active workspace, shows loading, and reports it`, () => {
+        routeWithSharedWorkspaceActive(TestBed.inject(WorkspaceStateService));
         create();
         switchMode(c.mode);
         type('a supercell');
@@ -171,7 +176,8 @@ describe('FeedComposerComponent', () => {
         const req = http.expectOne(c.url);
         http.expectNone(c.other);
         expect(req.request.body.prompt).toBe('a supercell');
-        expect(req.request.body.workspaceId).toBe(5);
+        expect(req.request.body.workspaceId).toBe(SHARED_WORKSPACE_ID);
+        expect(req.request.body.contextWorkspaceId).toBeUndefined();
         expect(box().isLoading).toBeTrue();
         expect(submitted).not.toHaveBeenCalled();
 

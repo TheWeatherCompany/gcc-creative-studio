@@ -24,6 +24,10 @@ import {of, throwError} from 'rxjs';
 import {AssetTypeEnum} from '../../../../../../admin/source-assets-management/source-asset.model';
 import {SourceAssetService} from '../../../../../../common/services/source-asset.service';
 import {WorkspaceStateService} from '../../../../../../services/workspace/workspace-state.service';
+import {
+  routeWithSharedWorkspaceActive,
+  SHARED_WORKSPACE_ID,
+} from '../../../../../../testing/workspace-routing.testing';
 import {StepMediaInputComponent} from './step-media-input.component';
 
 describe('StepMediaInputComponent', () => {
@@ -58,9 +62,11 @@ describe('StepMediaInputComponent', () => {
     mockWorkspaceStateService = jasmine.createSpyObj('WorkspaceStateService', [
       'personalWorkspaceId',
       'getActiveWorkspaceId',
+      'getOutputWorkspaceId',
     ]);
     mockWorkspaceStateService.personalWorkspaceId.and.returnValue(null);
     mockWorkspaceStateService.getActiveWorkspaceId.and.returnValue(null);
+    mockWorkspaceStateService.getOutputWorkspaceId.and.returnValue(null);
     mockDialog = jasmine.createSpyObj('MatDialog', ['open']);
     mockDialog.open.and.returnValue({
       afterClosed: () => of(null),
@@ -460,11 +466,10 @@ describe('StepMediaInputComponent', () => {
       ]);
     });
 
-    it('should route dropped uploads to personal workspace while viewing shared workspace', () => {
+    it('uploads drops to the active shared workspace, not My Workspace', () => {
       component.type = 'image';
       component.control.setValue(null);
-      mockWorkspaceStateService.personalWorkspaceId.and.returnValue(11);
-      mockWorkspaceStateService.getActiveWorkspaceId.and.returnValue(22);
+      routeWithSharedWorkspaceActive(mockWorkspaceStateService);
       const mockFile = new File(['image content'], 'shared-drop.png', {
         type: 'image/png',
       });
@@ -485,7 +490,7 @@ describe('StepMediaInputComponent', () => {
       expect(mockSourceAssetService.uploadAsset).toHaveBeenCalledOnceWith(
         mockFile,
         {aspectRatio: 'other', assetType: AssetTypeEnum.GENERIC_IMAGE},
-        11,
+        SHARED_WORKSPACE_ID,
         null,
       );
     });

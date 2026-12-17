@@ -22,6 +22,7 @@ export const SHARED_WORKSPACE_ID = 22;
 
 const ROUTING_METHODS = [
   'getActiveWorkspaceId',
+  'getOutputWorkspaceId',
   'personalWorkspaceId',
   'getTargetWorkspaceParam',
   'getReferencedGenerationWorkspaceParams',

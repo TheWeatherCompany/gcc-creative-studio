@@ -101,6 +101,7 @@ describe('VtoComponent', () => {
           useValue: {
             getActiveWorkspaceId: () => 1,
             personalWorkspaceId: () => 1,
+            getOutputWorkspaceId: () => 1,
             getReferencedGenerationWorkspaceParams: () => ({workspaceId: 1}),
           },
         },
@@ -269,10 +270,8 @@ describe('VtoComponent', () => {
     });
   });
 
-  it('should route dropped person image uploads to personal workspace when shared is active', () => {
-    const workspaceStateService = TestBed.inject(WorkspaceStateService) as any;
-    workspaceStateService.personalWorkspaceId = () => 11;
-    workspaceStateService.getActiveWorkspaceId = () => 22;
+  it('uploads a dropped person image to the active shared workspace, not My Workspace', () => {
+    routeWithSharedWorkspaceActive(TestBed.inject(WorkspaceStateService));
     uploadAsset.and.returnValue(
       of({id: 7, originalFilename: 'person.png', presignedUrl: 'u'}),
     );
@@ -291,7 +290,7 @@ describe('VtoComponent', () => {
     expect(uploadAsset).toHaveBeenCalledOnceWith(
       file,
       {assetType: undefined, scope: AssetScopeEnum.PRIVATE},
-      11,
+      SHARED_WORKSPACE_ID,
       null,
     );
   });

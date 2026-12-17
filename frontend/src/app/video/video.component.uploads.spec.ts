@@ -46,6 +46,10 @@ import {
   SourceAssetService,
 } from '../common/services/source-asset.service';
 import {useTestBedAppInjector} from '../testing/app-injector.testing';
+import {
+  routeWithSharedWorkspaceActive,
+  SHARED_WORKSPACE_ID,
+} from '../testing/workspace-routing.testing';
 import {AssetTypeEnum} from '../admin/source-assets-management/source-asset.model';
 
 import {VideoComponent} from './video.component';
@@ -114,6 +118,7 @@ describe('VideoComponent takes, paste and drop', () => {
             activeWorkspaceId$: of(1),
             getActiveWorkspaceId: () => 1,
             personalWorkspaceId: () => 1,
+            getOutputWorkspaceId: () => 1,
             isPersonalWorkspaceActive: () => false,
             getReferencedGenerationWorkspaceParams: () => ({workspaceId: 1}),
           },
@@ -359,6 +364,23 @@ describe('VideoComponent takes, paste and drop', () => {
           expect(startVeoGeneration).withContext('landed').toHaveBeenCalled();
         });
       }
+    });
+
+    it('upload to the active shared workspace, not My Workspace', () => {
+      routeWithSharedWorkspaceActive(TestBed.inject(WorkspaceStateService));
+      component.selectModel(veo);
+      component.onModeChanged('Ingredients to Video');
+      component.onReferenceFilesAdded(pngs(1));
+      component.onModeChanged('Frames to Video');
+      component.onSlotFileAdded({num: 1, file: file('9.png')});
+      component.onModeChanged('Extend Video');
+      component.onSlotFileAdded({num: 1, file: file('1.mp4', 'video/mp4')});
+
+      expect(uploadAsset.calls.allArgs().map(args => args[2])).toEqual([
+        SHARED_WORKSPACE_ID,
+        SHARED_WORKSPACE_ID,
+        SHARED_WORKSPACE_ID,
+      ]);
     });
 
     describe('on a start or end slot', () => {
