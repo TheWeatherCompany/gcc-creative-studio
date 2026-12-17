@@ -252,12 +252,12 @@ after this run.
 
 `old_code_on_new_schema.sh` is a local run: it always starts its own Postgres and builds its own database,
 and has no option to point at Cloud SQL. Against the restored snapshot, run the probe alone, with the old
-tree, after each step:
+tree, after each step. Point `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASS` and `DB_NAME` at the snapshot
+instance (through the Cloud SQL Auth Proxy: `USE_CLOUD_SQL_AUTH_PROXY=true`); `PROJECT_ID` can be any
+value:
 
 ```
 git worktree add /tmp/old-8c09b52 8c09b52 && cd /tmp/old-8c09b52/backend && uv sync --all-extras --frozen
-# DB_HOST, DB_PORT, DB_USER, DB_PASS and DB_NAME point at the snapshot instance
-# (through the Cloud SQL Auth Proxy: USE_CLOUD_SQL_AUTH_PROXY=true); PROJECT_ID is any value
 PYTHONPATH=. uv run python <repo>/scripts/upstream-sync/old_code_schema_probe.py --label "after step N"
 ```
 
@@ -321,11 +321,11 @@ table is empty.
 checks, de-duplication, roles and primary-parent rules; `scripts/upstream-sync/tests/test_item_lineage_gap_backfill.py`
 fails if the two copies drift) over `media_items` rows created at or after the cutoff that have no
 `item_lineage` edge at all. Run it once the queue's backlog has drained, with the cutoff you recorded for
-step 8:
+step 8. The first run has `dry_run=1`: it prints the counts and rolls back.
 
 ```
 psql -v ON_ERROR_STOP=1 -v lineage_cutoff='2026-12-17 03:00:00+00' -v dry_run=1 \
-  -f scripts/upstream-sync/item_lineage_gap_backfill.sql "$DATABASE_URL"   # counts, then rolls back
+  -f scripts/upstream-sync/item_lineage_gap_backfill.sql "$DATABASE_URL"
 psql -v ON_ERROR_STOP=1 -v lineage_cutoff='2026-12-17 03:00:00+00' \
   -f scripts/upstream-sync/item_lineage_gap_backfill.sql "$DATABASE_URL"
 ```
@@ -477,12 +477,12 @@ This is a check **before** the merge (C.8). A check after it cannot stop anythin
 started the deploys. The repository allows all three methods (read with
 `gh api repos/TheWeatherCompany/gcc-creative-studio --jq '{allow_merge_commit,allow_squash_merge,allow_rebase_merge}'`
 on 2026-12-16: all `true`). Max can allow only
-merge commits for the window (repository admin; not run by this phase):
+merge commits for the window (repository admin; not run by this phase). The first command restricts
+them; the second, run after the cutover (C.14), puts back what the read above showed:
 
 ```
 gh api -X PATCH repos/TheWeatherCompany/gcc-creative-studio \
   -F allow_merge_commit=true -F allow_squash_merge=false -F allow_rebase_merge=false
-# after the cutover (C.14), put back what the read above showed:
 gh api -X PATCH repos/TheWeatherCompany/gcc-creative-studio \
   -F allow_squash_merge=true -F allow_rebase_merge=true
 ```
@@ -524,6 +524,10 @@ rehearsal comes first and is Max's, with an agent writing the scripts.
 the rehearsal.
 
 **C. Cutover:**
+
+Run the blocks below in one terminal, in order: C.9 sets `merge_sha` and `sha`, and C.10, C.11 and C.14
+read them. They work in bash and in zsh as they are (no `#` comments, which a zsh without
+`interactivecomments` would run as arguments), and they print a verdict word for each check.
 
 1. Slack notice to the creative team, drafted for the stakeholder channel: the window, upstream's folder
    ownership gates (non-admins manage only folders they created and move only items they own), Nano
@@ -569,10 +573,15 @@ the rehearsal.
    ```
    gcloud beta builds triggers export twco-creative-studio-trigger --project=twco-creative-studio \
      --region=us-central1 --destination=fe-trigger.yaml
-   # set `disabled: true` in fe-trigger.yaml (add the line if it is absent), then:
+   ```
+
+   Set `disabled: true` in `fe-trigger.yaml` (add the line if it is absent), then import it and check it.
+   The `describe` must print `True`:
+
+   ```
    gcloud builds triggers import --source=fe-trigger.yaml --project=twco-creative-studio --region=us-central1
    gcloud builds triggers describe twco-creative-studio-trigger --project=twco-creative-studio \
-     --region=us-central1 --format='value(disabled)'   # must print True
+     --region=us-central1 --format='value(disabled)'
    ```
 
    The exported file carries the trigger's `id`, so `import` patches the existing trigger in place
@@ -584,7 +593,16 @@ the rehearsal.
    the repository to merge commits for the window, or at least confirm `allow_merge_commit` and merge
    from the CLI with `--merge`.
 9. Merge the integration PR with a merge commit. **This is the deploy**: the API and worker builds start
-   on the push. Then confirm the merge base on `main` (it no longer stops anything; see the rule).
+   on the push. Then record the merge commit, which C.10 and C.11 check against, and confirm the merge
+   base on `main` (it no longer stops anything; see the rule):
+
+   ```
+   merge_sha=$(gh pr view 146 --repo TheWeatherCompany/gcc-creative-studio --json mergeCommit --jq .mergeCommit.oid)
+   sha=$(printf '%s' "$merge_sha" | cut -c1-7)
+   [ -n "$sha" ] && echo "MERGE-COMMIT $merge_sha" || echo "MERGE-COMMIT-UNKNOWN: is PR 146 merged?"
+   ```
+
+   `sha` is the first seven characters, which is what Cloud Build's `SHORT_SHA` and the image tags carry.
 10. Wait for the API and the worker at 100 percent on the new revision. Reading the service template is
    not enough: `gcloud run deploy --image` writes the new image into the template even when the new
    revision fails its startup probe, and traffic then stays on the old revision
@@ -593,15 +611,18 @@ the rehearsal.
    raw output:
 
    ```
-   git fetch origin
-   sha=$(git rev-parse origin/main | cut -c1-7)   # Cloud Build's SHORT_SHA: the merge commit, or a newer one
    P=(--project=twco-creative-studio --region=us-central1)
+   [ -n "$sha" ] || echo "SHA-NOT-SET: run the C.9 block first"
    for trig in cstudio-be-trigger cstudio-worker-trigger; do
-     id=$(gcloud builds triggers describe "$trig" "${P[@]}" --format='value(id)')
-     rows=$(gcloud builds list "${P[@]}" --filter="trigger_id=\"$id\"" --limit=20 \
-       --format='value(id,status,substitutions.SHORT_SHA,createTime)')
+     if ! id=$(gcloud builds triggers describe "$trig" "${P[@]}" --format='value(id)') || [ -z "$id" ]; then
+       echo "$trig GCLOUD-ERROR (triggers describe)"; continue
+     fi
+     if ! rows=$(gcloud builds list "${P[@]}" --filter="trigger_id=\"$id\"" --limit=20 \
+       --format='value(id,status,substitutions.SHORT_SHA,createTime)'); then
+       echo "$trig GCLOUD-ERROR (builds list)"; continue
+     fi
      printf '== %s\n%s\n' "$trig" "$rows"
-     st=$(printf '%s\n' "$rows" | awk -v s="$sha" '$3 == s {print $2; exit}')   # newest build of $sha
+     st=$(printf '%s\n' "$rows" | awk -v s="$sha" '$3 == s {print $2; exit}')
      case "$st" in
        SUCCESS) echo "$trig BUILD-OK" ;;
        QUEUED|PENDING|WORKING) echo "$trig BUILD-RUNNING ($st): wait, then run the block again" ;;
@@ -610,16 +631,30 @@ the rehearsal.
      esac
    done
    for svc in cstudio-be cstudio-worker; do
-     json=$(gcloud run services describe "$svc" "${P[@]}" --format=json)
-     created=$(jq -r '.status.latestCreatedRevisionName' <<<"$json")
-     ready=$(jq -r '.status.latestReadyRevisionName' <<<"$json")
-     rev=$(jq -r '[.status.traffic[] | select(.percent == 100) | .revisionName] | first // empty' <<<"$json")
-     [ "$created" = "$ready" ] && echo "$svc READY-OK ($ready)" || echo "$svc NOT-READY (created=$created ready=$ready)"
-     [ -n "$rev" ] && [ "$rev" = "$ready" ] && echo "$svc TRAFFIC-OK ($rev at 100)" || echo "$svc TRAFFIC-MISMATCH (serving=${rev:-none})"
-     img=$(gcloud run revisions describe "${rev:-none}" "${P[@]}" --format='value(spec.containers[0].image)')
-     [ "${img##*:}" = "$sha" ] && echo "$svc IMAGE-OK" || echo "$svc IMAGE-MISMATCH (${img:-none})"
+     if ! json=$(gcloud run services describe "$svc" "${P[@]}" --format=json); then
+       echo "$svc GCLOUD-ERROR (services describe)"; continue
+     fi
+     created=$(jq -r '.status.latestCreatedRevisionName // empty' <<<"$json")
+     ready=$(jq -r '.status.latestReadyRevisionName // empty' <<<"$json")
+     rev=$(jq -r '[.status.traffic[]? | select(.percent == 100) | .revisionName] | first // empty' <<<"$json")
+     [ -n "$created" ] && [ "$created" = "$ready" ] && echo "$svc READY-OK ($ready)" \
+       || echo "$svc NOT-READY (created=${created:-none} ready=${ready:-none})"
+     [ -n "$rev" ] && [ "$rev" = "$ready" ] && echo "$svc TRAFFIC-OK ($rev at 100)" \
+       || echo "$svc TRAFFIC-MISMATCH (serving=${rev:-none})"
+     if [ -z "$rev" ]; then
+       echo "$svc IMAGE-MISMATCH (no revision at 100 percent)"
+     elif ! img=$(gcloud run revisions describe "$rev" "${P[@]}" --format='value(spec.containers[0].image)'); then
+       echo "$svc GCLOUD-ERROR (revisions describe)"
+     elif [ -n "$sha" ] && [ "${img##*:}" = "$sha" ]; then
+       echo "$svc IMAGE-OK"
+     else
+       echo "$svc IMAGE-MISMATCH (${img:-none})"
+     fi
    done
    ```
+
+   The newest build of `$sha` is the one judged: the list is newest first and `awk` stops at the first
+   match.
 
    The build list filters on `trigger_id` alone on purpose. gcloud sends `trigger_id` to the server, but
    it cannot send `substitutions.SHORT_SHA`, and when only part of a filter goes to the server it applies
@@ -633,8 +668,13 @@ the rehearsal.
      to pass its startup probe, `infra/modules/cloud-run-service/main.tf`), and `NOT-READY` is expected
      meanwhile. Wait and run the block again. Judge the service lines only once both builds are
      `BUILD-OK` or `BUILD-FAILED`.
-   - `NO-BUILD-FOR-<sha>` or `NO-BUILDS-LISTED`: the trigger did not fire for that commit (or a newer
-     commit deployed; see the deploy guard above). Find out why before going on.
+   - `GCLOUD-ERROR (...)`: the named call failed, so nothing is known about that trigger or service. Read
+     the error printed above it (credentials, project, region), fix it, and run the block again. It is
+     not a result.
+   - `NO-BUILD-FOR-<sha>` or `NO-BUILDS-LISTED`: the trigger did not fire for that commit. Find out why
+     before going on. If another commit reached `main` after the merge, the deploy guard may have let
+     its builds deploy instead (see above): only then set `merge_sha` and `sha` to that commit, which
+     contains the merge, and run the block again.
    - Go on to C.11 only when both triggers print `BUILD-OK` and both services print `READY-OK`,
      `TRAFFIC-OK` and `IMAGE-OK`. A `SUCCESS` build can be one the deploy guard skipped, which is why
      the service lines are checked as well.
@@ -657,27 +697,61 @@ the rehearsal.
 11. Deploy the frontend by hand. Re-enable the trigger (import `fe-trigger.yaml` again with
    `disabled: false`, or the console's Enable action), confirm it, run it, and wait for that build:
 
+   The check prints `ENABLED`, `DISABLED` or `DESCRIBE-FAILED`; C.14 runs it again:
+
    ```
    P=(--project=twco-creative-studio --region=us-central1)
-   gcloud builds triggers describe twco-creative-studio-trigger "${P[@]}" \
-     --format='value(disabled)'   # must print False or nothing
-   bid=$(gcloud builds triggers run twco-creative-studio-trigger "${P[@]}" --branch=main \
-     --format='value(metadata.build.id)')
-   echo "build $bid"
-   while :; do
-     st=$(gcloud builds describe "$bid" "${P[@]}" --format='value(status)')
-     case "$st" in QUEUED|PENDING|WORKING) sleep 20 ;; *) break ;; esac
-   done
-   [ "$st" = SUCCESS ] && echo "FRONTEND-BUILD-OK" || echo "FRONTEND-BUILD-FAILED ($st)"
+   if ! dis=$(gcloud builds triggers describe twco-creative-studio-trigger "${P[@]}" --format='value(disabled)'); then
+     fe=DESCRIBE-FAILED
+   elif [ "$dis" = True ]; then
+     fe=DISABLED
+   else
+     fe=ENABLED
+   fi
+   echo "frontend trigger $fe"
+   ```
+
+   An empty `disabled` means enabled (the field is left out when false). Run the frontend only on
+   `ENABLED`. On `DISABLED` the import did not take; fix that first, because a disabled trigger would also
+   miss every later push to `main`. On `DESCRIBE-FAILED` read the error and run the check again.
+
+   ```
+   if [ "$fe" != ENABLED ]; then
+     echo "FRONTEND-NOT-RUN: trigger is $fe"
+   elif ! bid=$(gcloud builds triggers run twco-creative-studio-trigger "${P[@]}" --branch=main \
+     --format='value(metadata.build.id)') || [ -z "$bid" ]; then
+     echo "FRONTEND-RUN-FAILED: read the error above, fix it, run this block again"
+   else
+     echo "build $bid"
+     while :; do
+       st=$(gcloud builds describe "$bid" "${P[@]}" --format='value(status)')
+       case "$st" in
+         QUEUED|PENDING|WORKING) sleep 20 ;;
+         "") echo "status unknown (describe failed), retrying"; sleep 20 ;;
+         *) break ;;
+       esac
+     done
+     bsha=$(gcloud builds describe "$bid" "${P[@]}" --format='value(substitutions.SHORT_SHA)')
+     if [ "$st" = SUCCESS ] && [ "$bsha" = "$sha" ]; then
+       echo "FRONTEND-BUILD-OK"
+     elif [ "$st" = SUCCESS ]; then
+       echo "FRONTEND-BUILD-OTHER-COMMIT (built ${bsha:-unknown}, expected $sha)"
+     else
+       echo "FRONTEND-BUILD-FAILED ($st)"
+     fi
+   fi
    ```
 
    `gcloud builds triggers run` returns as soon as the build starts: its result is a long-running
-   operation whose `metadata.build` is the new build, hence `metadata.build.id`. If `bid` comes back
-   empty, take the newest id from `gcloud builds list "${P[@]}" --filter="trigger_id=\"<frontend trigger id>\"" --limit=1 --format='value(id)'`.
-   If `describe` still prints `True`, the import did not take; fix that first, because a disabled trigger
-   would also miss every later push to `main`.
+   operation whose `metadata.build` is the new build, hence `metadata.build.id`. An empty `bid` means the
+   run itself failed (a permission error, or a trigger that is still disabled); there is no build to
+   wait for, and the last frontend build in the list is one from before the window, so do not pick a
+   build from the list instead. Read the error, fix it, and run the block again. A describe that fails
+   during the wait leaves the status unknown, so the loop retries rather than calling it a failure; press
+   Ctrl-C if it keeps failing and check the build in the console. `FRONTEND-BUILD-OTHER-COMMIT` means
+   `main` moved since C.9: check that the commit it built contains the merge before going on.
 
-   Go on to C.12 only on `FRONTEND-BUILD-OK`. On `FRONTEND-BUILD-FAILED`, stop: the old SPA stays live
+   Go on to C.12 only on `FRONTEND-BUILD-OK`. On `FRONTEND-RUN-FAILED` or `FRONTEND-BUILD-FAILED`, stop: the old SPA stays live
    (Firebase Hosting keeps the last release), which C.10 showed the new API accepts. Read the build log
    (`gcloud builds log "$bid" "${P[@]}"`), fix the cause, and run the trigger again. Keep the queue and the
    sweep paused until the frontend build succeeds. If the old SPA got a 422 in C.10, users cannot generate
@@ -690,8 +764,8 @@ the rehearsal.
 13. Once the backlog has drained, run `item_lineage_gap_backfill.sql` with the cutoff recorded before
    migration step 8 (`c8d4e2f1a9b0`) in C.4 (see
    [Rows written during the window](#rows-written-during-the-window)): dry run, then the real run.
-14. Put back the repository's merge methods if C.8 restricted them, and run the `describe` from C.11
-   again: the frontend trigger must still print `False` or nothing.
+14. Put back the repository's merge methods if C.8 restricted them, and run C.11's trigger check again:
+   it must print `frontend trigger ENABLED`.
 15. Smoke tests, then a stated point-of-no-return window: after it, restoring the backup discards every
    generation and favorite written since cutover.
 
