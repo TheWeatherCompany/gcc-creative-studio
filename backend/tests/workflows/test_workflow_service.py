@@ -1278,6 +1278,69 @@ class TestBatchExecuteWorkflow:
         assert submitted_args["workspace_id"] == "1"
         assert submitted_args["image"]["sourceAssetId"] == 222
 
+    @pytest.mark.anyio
+    async def test_batch_execute_gcs_ingestion_reports_a_viewers_403(
+        self,
+        workflow_service,
+        sample_user,
+        sample_workflow_model,
+    ):
+        """A viewer's batch row fails with the access refusal, not as a bad
+        URI, and nothing is ingested or queued."""
+        from src.workflows.dto.batch_execution_dto import (
+            BatchExecutionItemDto,
+            BatchExecutionRequestDto,
+        )
+        from src.workspaces.schema.workspace_model import (
+            WorkspaceModel,
+            WorkspaceRoleEnum,
+            WorkspaceScopeEnum,
+        )
+
+        workflow_service.get_by_id = AsyncMock(
+            return_value=sample_workflow_model
+        )
+        workflow_service._ensure_gcp_workflow_is_current = AsyncMock()
+        workflow_service.submit_run = AsyncMock()
+        workflow_service.source_asset_service.create_from_gcs_uri = AsyncMock()
+        batch_dto = BatchExecutionRequestDto(
+            items=[
+                BatchExecutionItemDto(
+                    row_index=0,
+                    args={"image": "gs://bucket/a.png", "workspace_id": "30"},
+                ),
+            ]
+        )
+        with patch(
+            "src.workspaces.generation_workspace.WorkspaceRepository"
+        ) as repo_cls:
+            repo = repo_cls.return_value
+            repo.get_scope = AsyncMock(return_value=WorkspaceScopeEnum.PRIVATE)
+            repo.is_member = AsyncMock(return_value=True)
+            repo.get_by_id = AsyncMock(
+                return_value=WorkspaceModel(
+                    id=30,
+                    name="Team",
+                    owner_id=99,
+                    scope=WorkspaceScopeEnum.PRIVATE,
+                )
+            )
+            repo.get_member_role = AsyncMock(
+                return_value=WorkspaceRoleEnum.VIEWER
+            )
+            response = await workflow_service.batch_execute_workflow(
+                workflow_id="id-123",
+                batch_dto=batch_dto,
+                user=sample_user,
+            )
+
+        result = response.results[0]
+        assert result.status == "FAILED"
+        assert "read-only access" in (result.error or "")
+        assert "Invalid GCS URI" not in (result.error or "")
+        workflow_service.source_asset_service.create_from_gcs_uri.assert_not_awaited()
+        workflow_service.submit_run.assert_not_awaited()
+
 
 class TestBatchFolderArgs:
     """Folder-typed batch args are checked and resolved per row."""
