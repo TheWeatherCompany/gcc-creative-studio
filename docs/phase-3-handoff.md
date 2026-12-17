@@ -589,60 +589,103 @@ the rehearsal.
    not enough: `gcloud run deploy --image` writes the new image into the template even when the new
    revision fails its startup probe, and traffic then stays on the old revision
    (`infra/modules/cloud-run-service/main.tf`, the `startup_probe` comment). Check the builds, then the
-   revision that actually serves:
+   revision that actually serves. The block prints one verdict per check; read the verdicts, not the
+   raw output:
 
    ```
    git fetch origin
    sha=$(git rev-parse origin/main | cut -c1-7)   # Cloud Build's SHORT_SHA: the merge commit, or a newer one
+   P=(--project=twco-creative-studio --region=us-central1)
    for trig in cstudio-be-trigger cstudio-worker-trigger; do
-     id=$(gcloud builds triggers describe "$trig" --project=twco-creative-studio --region=us-central1 --format='value(id)')
-     echo "== $trig"
-     gcloud builds list --project=twco-creative-studio --region=us-central1 \
-       --filter="trigger_id=\"$id\" AND substitutions.SHORT_SHA=\"$sha\"" --format='table(id,status,createTime)'
+     id=$(gcloud builds triggers describe "$trig" "${P[@]}" --format='value(id)')
+     rows=$(gcloud builds list "${P[@]}" --filter="trigger_id=\"$id\"" --limit=20 \
+       --format='value(id,status,substitutions.SHORT_SHA,createTime)')
+     printf '== %s\n%s\n' "$trig" "$rows"
+     st=$(printf '%s\n' "$rows" | awk -v s="$sha" '$3 == s {print $2; exit}')   # newest build of $sha
+     case "$st" in
+       SUCCESS) echo "$trig BUILD-OK" ;;
+       QUEUED|PENDING|WORKING) echo "$trig BUILD-RUNNING ($st): wait, then run the block again" ;;
+       "") [ -z "$rows" ] && echo "$trig NO-BUILDS-LISTED" || echo "$trig NO-BUILD-FOR-$sha" ;;
+       *) echo "$trig BUILD-FAILED ($st)" ;;
+     esac
    done
    for svc in cstudio-be cstudio-worker; do
-     gcloud run services describe "$svc" --project=twco-creative-studio --region=us-central1 --format=json >"$svc.json"
-     rev=$(jq -r '.status.traffic[] | select(.percent == 100) | .revisionName' "$svc.json")
-     echo "== $svc serving=$rev $(jq -r '"created=\(.status.latestCreatedRevisionName) ready=\(.status.latestReadyRevisionName)"' "$svc.json")"
-     gcloud run revisions describe "$rev" --project=twco-creative-studio --region=us-central1 \
-       --format='value(spec.containers[0].image)'
+     json=$(gcloud run services describe "$svc" "${P[@]}" --format=json)
+     created=$(jq -r '.status.latestCreatedRevisionName' <<<"$json")
+     ready=$(jq -r '.status.latestReadyRevisionName' <<<"$json")
+     rev=$(jq -r '[.status.traffic[] | select(.percent == 100) | .revisionName] | first // empty' <<<"$json")
+     [ "$created" = "$ready" ] && echo "$svc READY-OK ($ready)" || echo "$svc NOT-READY (created=$created ready=$ready)"
+     [ -n "$rev" ] && [ "$rev" = "$ready" ] && echo "$svc TRAFFIC-OK ($rev at 100)" || echo "$svc TRAFFIC-MISMATCH (serving=${rev:-none})"
+     img=$(gcloud run revisions describe "${rev:-none}" "${P[@]}" --format='value(spec.containers[0].image)')
+     [ "${img##*:}" = "$sha" ] && echo "$svc IMAGE-OK" || echo "$svc IMAGE-MISMATCH (${img:-none})"
    done
    ```
 
-   Every check must hold, for the API **and** the worker, before C.11:
-   - each trigger has a build for `$sha` with status `SUCCESS`. A build that is still `WORKING` means
-     wait; `FAILURE` or `TIMEOUT` means the deploy did not happen. A `SUCCESS` build can also be one the
-     deploy guard skipped, which is why the revision checks follow;
-   - `created` equals `ready` (the newest revision passed its startup probe);
-   - one revision serves 100 percent, and it is that revision;
-   - its image ends in `:$sha`.
+   The build list filters on `trigger_id` alone on purpose. gcloud sends `trigger_id` to the server, but
+   it cannot send `substitutions.SHORT_SHA`, and when only part of a filter goes to the server it applies
+   the whole filter again on the client, where the field is `buildTriggerId`: a filter with both terms
+   matches no build at all. So the commit is picked out in the shell. (Checked with SDK 594.0.1's own
+   `filter_rewrite` and `resource_filter` code against a fake build; the deploy guard's filter is
+   `trigger_id` plus `create_time`, which goes to the server whole, so it is not affected.)
 
-   If a build failed or `created` differs from `ready`, the new code is not serving: do not go on to
-   C.11, read the build or revision logs, and treat it as an API or worker failure (fix forward, or
-   restore the backup; see C.15).
+   How to read the verdicts:
+   - Any `BUILD-RUNNING`: the rollout is still going (a new revision can take up to 30 + 54 x 10 seconds
+     to pass its startup probe, `infra/modules/cloud-run-service/main.tf`), and `NOT-READY` is expected
+     meanwhile. Wait and run the block again. Judge the service lines only once both builds are
+     `BUILD-OK` or `BUILD-FAILED`.
+   - `NO-BUILD-FOR-<sha>` or `NO-BUILDS-LISTED`: the trigger did not fire for that commit (or a newer
+     commit deployed; see the deploy guard above). Find out why before going on.
+   - Go on to C.11 only when both triggers print `BUILD-OK` and both services print `READY-OK`,
+     `TRAFFIC-OK` and `IMAGE-OK`. A `SUCCESS` build can be one the deploy guard skipped, which is why
+     the service lines are checked as well.
+   - `BUILD-FAILED`, or `NOT-READY` once both builds have finished: the new code is not serving. Do not
+     go on to C.11. A revision that failed its probe leaves traffic on the old revision, and the old code
+     works on the new schema at every stop (see "What the old code does at each stop"), so prod keeps
+     serving the old API, the old worker and the old SPA. Keep the queue and the sweep paused, read the
+     build or revision logs, and fix forward with a new push to `main` (the frontend trigger is still
+     disabled). Restoring the backup is the only rollback of the database
+     ([The lossy step](#the-lossy-step); the markers are from C.2 and C.4); use it only if the database
+     itself is the problem.
 
    Then, with the old SPA still live, start one image and one video generation from it. The jobs wait
    in the paused queue; what matters is that the request is accepted. If one gets a **422** while the API
-   itself is healthy (the checks above hold, other requests succeed), go straight to C.11: the new SPA
+   itself is healthy (every verdict above is OK, other requests succeed), go straight to C.11: the new SPA
    matches the new API, and the old SPA in open browsers goes away on reload. Do not restore the backup for
    a 422. Save the request (endpoint and body, from the browser's network panel) and the response body,
    which names the rejected or missing field, for a follow-up after the window. Restoring the backup is
    only for a failure of the API or the worker themselves. Keep the queue and the sweep paused until then.
 11. Deploy the frontend by hand. Re-enable the trigger (import `fe-trigger.yaml` again with
-   `disabled: false`, or the console's Enable action), and confirm it before running it:
+   `disabled: false`, or the console's Enable action), confirm it, run it, and wait for that build:
 
    ```
-   gcloud builds triggers describe twco-creative-studio-trigger --project=twco-creative-studio \
-     --region=us-central1 --format='value(disabled)'   # must print False or nothing
-   gcloud builds triggers run twco-creative-studio-trigger --project=twco-creative-studio \
-     --region=us-central1 --branch=main
+   P=(--project=twco-creative-studio --region=us-central1)
+   gcloud builds triggers describe twco-creative-studio-trigger "${P[@]}" \
+     --format='value(disabled)'   # must print False or nothing
+   bid=$(gcloud builds triggers run twco-creative-studio-trigger "${P[@]}" --branch=main \
+     --format='value(metadata.build.id)')
+   echo "build $bid"
+   while :; do
+     st=$(gcloud builds describe "$bid" "${P[@]}" --format='value(status)')
+     case "$st" in QUEUED|PENDING|WORKING) sleep 20 ;; *) break ;; esac
+   done
+   [ "$st" = SUCCESS ] && echo "FRONTEND-BUILD-OK" || echo "FRONTEND-BUILD-FAILED ($st)"
    ```
 
+   `gcloud builds triggers run` returns as soon as the build starts: its result is a long-running
+   operation whose `metadata.build` is the new build, hence `metadata.build.id`. If `bid` comes back
+   empty, take the newest id from `gcloud builds list "${P[@]}" --filter="trigger_id=\"<frontend trigger id>\"" --limit=1 --format='value(id)'`.
    If `describe` still prints `True`, the import did not take; fix that first, because a disabled trigger
-   would also miss every later push to `main`. Wait for the run's build to finish. Re-enabling first means
-   the run does not depend on whether a disabled trigger accepts a manual run, which I have not checked.
-   As far as I know, enabling a trigger does not replay the push it missed, and nothing else should push to
-   `main` in the window.
+   would also miss every later push to `main`.
+
+   Go on to C.12 only on `FRONTEND-BUILD-OK`. On `FRONTEND-BUILD-FAILED`, stop: the old SPA stays live
+   (Firebase Hosting keeps the last release), which C.10 showed the new API accepts. Read the build log
+   (`gcloud builds log "$bid" "${P[@]}"`), fix the cause, and run the trigger again. Keep the queue and the
+   sweep paused until the frontend build succeeds. If the old SPA got a 422 in C.10, users cannot generate
+   until then; say so in the stakeholder channel.
+
+   Re-enabling first means the run does not depend on whether a disabled trigger accepts a manual run,
+   which I have not checked. As far as I know, enabling a trigger does not replay the push it missed, and
+   nothing else should push to `main` in the window.
 12. Resume the queue, then (once its backlog has drained) the sweep scheduler job.
 13. Once the backlog has drained, run `item_lineage_gap_backfill.sql` with the cutoff recorded before
    migration step 8 (`c8d4e2f1a9b0`) in C.4 (see
