@@ -254,7 +254,9 @@ export class WorkflowService implements OnDestroy {
     workflowId: string,
     args: DynamicStepRecord,
   ): Observable<ExecutionResponse> {
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
+    // The executor takes no context workspace, so a viewer's run gets no
+    // brand guidelines from the workspace they are viewing.
+    const workspaceId = this.workspaceStateService.getOutputWorkspaceId();
     if (!workspaceId) {
       return throwError(() => new Error('No active workspace ID found.'));
     }
@@ -274,7 +276,7 @@ export class WorkflowService implements OnDestroy {
     workflowId: string,
     items: BatchExecutionItemRequest[],
   ): Observable<BatchExecutionResponse> {
-    const workspaceId = this.workspaceStateService.getActiveWorkspaceId();
+    const workspaceId = this.workspaceStateService.getOutputWorkspaceId();
     if (!workspaceId) {
       return throwError(() => new Error('No active workspace ID found.'));
     }

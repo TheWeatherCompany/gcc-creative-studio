@@ -23,6 +23,7 @@ import {
 
 import {environment} from '../../environments/environment';
 import {WorkspaceStateService} from '../services/workspace/workspace-state.service';
+import {ROUTING_CASES} from '../testing/workspace-routing.testing';
 import {WorkflowService} from './workflow.service';
 import {
   BatchExecutionResponse,
@@ -334,6 +335,28 @@ describe('WorkflowService', () => {
     expect(req.request.method).toBe('POST');
     req.flush(mockBatchResponse);
   });
+
+  for (const c of ROUTING_CASES) {
+    it(`runs and batch-runs in the output workspace with ${c.name} active`, () => {
+      c.route(workspaceStateService);
+
+      service.executeWorkflow('wf-1', {prompt: 'hello'}).subscribe();
+      service
+        .batchExecuteWorkflow('wf-1', [{row_index: 0, args: {prompt: 'row'}}])
+        .subscribe();
+
+      const run = httpMock.expectOne(
+        `${environment.backendURL}/workflows/wf-1/workflow-execute`,
+      );
+      const batch = httpMock.expectOne(
+        `${environment.backendURL}/workflows/wf-1/batch-execute`,
+      );
+      expect(run.request.body.args.workspace_id).toBe(c.workspaceId);
+      expect(batch.request.body.items[0].args.workspace_id).toBe(c.workspaceId);
+      run.flush({});
+      batch.flush({results: []});
+    });
+  }
 
   it('should share an in-flight getRuns request for identical parameters and issue a new request after completion', () => {
     const mockListResponse: WorkflowRunListResponse = {
