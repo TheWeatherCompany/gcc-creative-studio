@@ -137,7 +137,10 @@
 
         <!-- Bottom Tabs (Video / Audio filter) -->
         <div class="mt-4 flex gap-2 justify-center">
-          <studio-button variant="primary" size="small" [shape]="activeTab() !== 'video' ? 'circle' : 'pill'"
+          <studio-button
+            variant="primary"
+            size="small"
+            [shape]="activeTab() !== 'video' ? 'circle' : 'pill'"
             mat-button
             (click)="activeTab.set('video')"
           >
@@ -148,7 +151,10 @@
               >Videos</span
             >
           </studio-button>
-          <studio-button variant="primary" size="small" [shape]="activeTab() !== 'audio' ? 'circle' : 'pill'"
+          <studio-button
+            variant="primary"
+            size="small"
+            [shape]="activeTab() !== 'audio' ? 'circle' : 'pill'"
             mat-button
             (click)="activeTab.set('audio')"
           >
@@ -160,7 +166,10 @@
             >
           </studio-button>
           <div matTooltip="Drive coming soon!" class="inline-block">
-            <studio-button variant="primary" size="small" shape="circle"
+            <studio-button
+              variant="primary"
+              size="small"
+              shape="circle"
               mat-button
               [disabled]="true"
             >
@@ -171,7 +180,10 @@
             </studio-button>
           </div>
           <!-- Functional Upload Button -->
-          <studio-button variant="primary" size="small" shape="circle"
+          <studio-button
+            variant="primary"
+            size="small"
+            shape="circle"
             *ngIf="!readOnly()"
             mat-button
             (click)="openMediaSelector()"
@@ -543,8 +555,15 @@
             ></video>
           </div>
 
-          <div *ngIf="playbackService.isVideoLoading() && timelineState.activeVideoClip() && timelineState.activeVideoClip()?.id === timelineState.videoClips()[0]?.id"
-            class="absolute inset-0 flex items-center justify-center bg-black/40 rounded-lg z-10">
+          <div
+            *ngIf="
+              playbackService.isVideoLoading() &&
+              timelineState.activeVideoClip() &&
+              timelineState.activeVideoClip()?.id ===
+                timelineState.videoClips()[0]?.id
+            "
+            class="absolute inset-0 flex items-center justify-center bg-black/40 rounded-lg z-10"
+          >
             <mat-spinner diameter="40"></mat-spinner>
           </div>
 
@@ -590,15 +609,16 @@
         class="flex flex-col md:overflow-hidden overflow-x-auto relative max-w-[108rem] w-[100%] mx-auto"
       >
         <!-- Global Playhead -->
-        <div *ngIf="
-                    timelineState.currentTime() * timelineState.pixelsPerSecond() >=
-                    timelineState.scrollOffset()
-                  "
+        <div
+          *ngIf="
+            timelineState.currentTime() * timelineState.pixelsPerSecond() >=
+            timelineState.scrollOffset()
+          "
           class="absolute top-0 bottom-1 w-px bg-white pointer-events-none !z-[100]"
           [style.left]="
             'calc(20rem + ' +
             (timelineState.currentTime() * timelineState.pixelsPerSecond() -
-            timelineState.scrollOffset()) +
+              timelineState.scrollOffset()) +
             'px)'
           "
         >
@@ -609,17 +629,24 @@
           ></div>
 
           <!-- Handle Circle -->
-          <div class="w-3 h-3 -ml-[5.5px] bg-white rounded-full pointer-events-none relative z-[102]"></div>
+          <div
+            class="w-3 h-3 -ml-[5.5px] bg-white rounded-full pointer-events-none relative z-[102]"
+          ></div>
 
           <!-- Handle Triangle -->
-          <div class="w-3 h-3 -ml-[5.5px] bg-white pointer-events-none absolute bottom-0 z-[102]"
-            style="clip-path: polygon(50% 0%, 0% 100%, 100% 100%)"></div>
+          <div
+            class="w-3 h-3 -ml-[5.5px] bg-white pointer-events-none absolute bottom-0 z-[102]"
+            style="clip-path: polygon(50% 0%, 0% 100%, 100% 100%)"
+          ></div>
         </div>
         <!-- Timeline Header / Toolbar -->
         <div class="flex flex-row align-items-start">
           <div class="h-16 w-[18rem] flex items-center justify-start gap-4">
             <div class="flex gap-2">
-              <studio-button variant="primary" size="small" [shape]="activeToolButton() !== 'gallery' ? 'circle' : 'pill'"
+              <studio-button
+                variant="primary"
+                size="small"
+                [shape]="activeToolButton() !== 'gallery' ? 'circle' : 'pill'"
                 mat-button
                 (click)="toggleToolButton('gallery')"
               >
@@ -635,7 +662,10 @@
               </studio-button>
 
               <div matTooltip="Audio coming soon!" class="inline-block">
-                <studio-button variant="primary" size="small" shape="circle"
+                <studio-button
+                  variant="primary"
+                  size="small"
+                  shape="circle"
                   mat-button
                   [disabled]="true"
                 >
@@ -647,7 +677,10 @@
               </div>
 
               <div matTooltip="Stories coming soon!" class="inline-block">
-                <studio-button variant="primary" size="small" shape="circle"
+                <studio-button
+                  variant="primary"
+                  size="small"
+                  shape="circle"
                   mat-button
                   [disabled]="true"
                 >
@@ -659,7 +692,10 @@
               </div>
 
               <div matTooltip="Edit coming soon!" class="inline-block">
-                <studio-button variant="primary" size="small" shape="circle"
+                <studio-button
+                  variant="primary"
+                  size="small"
+                  shape="circle"
                   mat-button
                   [disabled]="true"
                 >
@@ -667,7 +703,10 @@
                 </studio-button>
               </div>
 
-              <studio-button variant="primary" size="small" [shape]="activeToolButton() !== 'agent' ? 'circle' : 'pill'"
+              <studio-button
+                variant="primary"
+                size="small"
+                [shape]="activeToolButton() !== 'agent' ? 'circle' : 'pill'"
                 mat-button
                 (click)="toggleToolButton('agent')"
                 matTooltip="Izumi Agent"
@@ -688,9 +727,13 @@
           <div
             class="flex flex-row w-[calc(100%-18rem)] items-center gap-2 !pl-4 min-w-[32rem]"
           >
-            <app-time-ruler class="flex-1 min-w-0" [totalDuration]="timelineState.totalDuration()"
-              [pixelsPerSecond]="timelineState.pixelsPerSecond()" [scrollOffset]="timelineState.scrollOffset()"
-              [timelineWidth]="timelineWidth()"></app-time-ruler>
+            <app-time-ruler
+              class="flex-1 min-w-0"
+              [totalDuration]="timelineState.totalDuration()"
+              [pixelsPerSecond]="timelineState.pixelsPerSecond()"
+              [scrollOffset]="timelineState.scrollOffset()"
+              [timelineWidth]="timelineWidth()"
+            ></app-time-ruler>
 
             <div class="flex flex-row gap-2 items-center ml-auto">
               <!-- Zoom Slider -->
@@ -711,20 +754,24 @@
               <!-- <input type="range" [(ngModel)]="pixelsPerSecond" min="5" max="100" step="5"
                                                                                                                                                                     class="w-20 h-1 bg-gray-700 rounded-full appearance-none cursor-pointer accent-gray-400"> -->
               <!-- Split Button -->
-              <studio-button variant="primary" size="small" shape="circle"
+              <studio-button
+                variant="primary"
+                size="small"
+                shape="circle"
                 mat-button
                 (click)="splitSelectedClip()"
                 [disabled]="!canSplit()"
-                
                 title="Split Clip (Razor)"
               >
                 <mat-icon class="!w-5 !h-5">content_cut</mat-icon>
               </studio-button>
-              <studio-button variant="primary" size="small" shape="circle"
+              <studio-button
+                variant="primary"
+                size="small"
+                shape="circle"
                 mat-button
                 (click)="deleteSelectedClip()"
                 [disabled]="readOnly() || !timelineState.selectedClipId()"
-                
               >
                 <mat-icon class="!w-5 !h-5">delete</mat-icon>
               </studio-button>
@@ -748,32 +795,52 @@
         >
           <div class="flex flex-row items-center gap-4">
             <!-- Read-only: nothing is saved, so "View only" replaces "Saved" -->
-            <div *ngIf="readOnly()" data-testid="workbench-view-only"
+            <div
+              *ngIf="readOnly()"
+              data-testid="workbench-view-only"
               class="flex items-center gap-1 text-white/40 text-xs select-none"
-              title="View-only access: you can play and export, but not edit">
-              <mat-icon class="!w-3.5 !h-3.5 !text-[14px] flex items-center justify-center">visibility</mat-icon>
+              title="View-only access: you can play, but not edit or export"
+            >
+              <mat-icon
+                class="!w-3.5 !h-3.5 !text-[14px] flex items-center justify-center"
+                >visibility</mat-icon
+              >
               <span>View only</span>
             </div>
             <!-- Last Saved Status (also the load and render statuses) -->
-            <div *ngIf="saveStatus()" class="flex items-center gap-1 text-white/40 text-xs select-none">
-              <mat-icon *ngIf="saveStatus() === 'Saving...'"
-                class="!w-3.5 !h-3.5 !text-[14px] flex items-center justify-center animate-spin">sync</mat-icon>
-              <mat-icon *ngIf="saveStatus() === 'Saved'"
-                class="!w-3.5 !h-3.5 !text-[14px] flex items-center justify-center">cloud_done</mat-icon>
+            <div
+              *ngIf="saveStatus()"
+              class="flex items-center gap-1 text-white/40 text-xs select-none"
+            >
+              <mat-icon
+                *ngIf="saveStatus() === 'Saving...'"
+                class="!w-3.5 !h-3.5 !text-[14px] flex items-center justify-center animate-spin"
+                >sync</mat-icon
+              >
+              <mat-icon
+                *ngIf="saveStatus() === 'Saved'"
+                class="!w-3.5 !h-3.5 !text-[14px] flex items-center justify-center"
+                >cloud_done</mat-icon
+              >
               <span>{{ saveStatus() }}</span>
             </div>
 
-            <!-- Read-only: only a saved timeline renders (nothing is saved first) -->
-            <studio-button variant="cta" size="small" mat-raised-button
+            <!-- Read-only: a render writes its output into the timeline's workspace -->
+            <studio-button
+              variant="cta"
+              size="small"
+              mat-raised-button
               (click)="downloadVideo()"
               [disabled]="
                 timelineState.timelineClips().length === 0 ||
                 isDownloading() ||
-                (readOnly() && !timelineState.loadedTimelineId())
+                readOnly()
               "
             >
               <mat-icon *ngIf="!isDownloading()">download</mat-icon>
-              <mat-icon *ngIf="isDownloading()" class="animate-spin">sync</mat-icon>
+              <mat-icon *ngIf="isDownloading()" class="animate-spin"
+                >sync</mat-icon
+              >
               <span>{{ isDownloading() ? 'Rendering...' : 'Download' }}</span>
             </studio-button>
           </div>
@@ -794,18 +861,26 @@
                   <studio-toolbar>
                     <div class="inline-block">
                       <studio-toolbar-button (click)="toggleVideoVisibility()">
-                        <mat-icon svgIcon="eye-icon" [class.opacity-50]="isVideoHidden()"></mat-icon>
-                        </studio-toolbar-button>
+                        <mat-icon
+                          svgIcon="eye-icon"
+                          [class.opacity-50]="isVideoHidden()"
+                        ></mat-icon>
+                      </studio-toolbar-button>
                     </div>
                     <div class="inline-block">
                       <studio-toolbar-button (click)="toggleTrackLock(0)">
                         <mat-icon *ngIf="!isTrackLocked(0)">lock_open</mat-icon>
-                        <mat-icon *ngIf="isTrackLocked(0)" class="opacity-50">lock</mat-icon>
+                        <mat-icon *ngIf="isTrackLocked(0)" class="opacity-50"
+                          >lock</mat-icon
+                        >
                       </studio-toolbar-button>
                     </div>
                   </studio-toolbar>
                 </div>
-                <studio-button variant="primary" size="large" shape="circle"
+                <studio-button
+                  variant="primary"
+                  size="large"
+                  shape="circle"
                   class="pr-2"
                   mat-button
                   (click)="togglePlay()"
@@ -833,14 +908,24 @@
                 <studio-toolbar>
                   <div class="inline-block">
                     <studio-toolbar-button (click)="toggleTrackLock(i + 1)">
-                      <mat-icon *ngIf="!isTrackLocked(i + 1)">lock_open</mat-icon>
-                      <mat-icon *ngIf="isTrackLocked(i + 1)" class="opacity-50">lock</mat-icon>
+                      <mat-icon *ngIf="!isTrackLocked(i + 1)"
+                        >lock_open</mat-icon
+                      >
+                      <mat-icon *ngIf="isTrackLocked(i + 1)" class="opacity-50"
+                        >lock</mat-icon
+                      >
                     </studio-toolbar-button>
                   </div>
                   <div class="inline-block">
                     <studio-toolbar-button (click)="toggleTrackMute(i + 1)">
-                      <mat-icon *ngIf="!isTrackMuted(i + 1)">volume_up</mat-icon>
-                      <mat-icon *ngIf="isTrackMuted(i + 1)" svgIcon="volume-off-icon" class="opacity-50"></mat-icon>
+                      <mat-icon *ngIf="!isTrackMuted(i + 1)"
+                        >volume_up</mat-icon
+                      >
+                      <mat-icon
+                        *ngIf="isTrackMuted(i + 1)"
+                        svgIcon="volume-off-icon"
+                        class="opacity-50"
+                      ></mat-icon>
                     </studio-toolbar-button>
                   </div>
                 </studio-toolbar>
@@ -849,9 +934,16 @@
 
             <div class="flex-1 flex flex-col md:w-[calc(100%-18rem)]">
               <!-- Main Scrollable Timeline -->
-              <div #timelineContainer class="relative !pl-5 overflow-hidden" (mousedown)="onTimelineMouseDown($event)">
-                <div class="relative h-full" [style.width.px]="timelineWidth()" [style.transform]="
-                                  'translateX(-' + timelineState.scrollOffset() + 'px)'
+              <div
+                #timelineContainer
+                class="relative !pl-5 overflow-hidden"
+                (mousedown)="onTimelineMouseDown($event)"
+              >
+                <div
+                  class="relative h-full"
+                  [style.width.px]="timelineWidth()"
+                  [style.transform]="
+                    'translateX(-' + timelineState.scrollOffset() + 'px)'
                   "
                 >
                   <!-- VIDEO TRACK (draggable clips) -->
@@ -903,30 +995,51 @@
                         *ngIf="getAssetThumbnail(clip.assetId)"
                         class="absolute inset-0 flex opacity-50 group-hover:opacity-70 transition-opacity pointer-events-none grayscale group-hover:grayscale-0 overflow-hidden"
                       >
-                        <ng-container *ngFor="let i of getThumbnailsSequence(clip.duration)">
-                          <img [src]="getAssetThumbnail(clip.assetId)" class="h-full object-cover w-20 flex-shrink-0" />
+                        <ng-container
+                          *ngFor="let i of getThumbnailsSequence(clip.duration)"
+                        >
+                          <img
+                            [src]="getAssetThumbnail(clip.assetId)"
+                            class="h-full object-cover w-20 flex-shrink-0"
+                          />
                         </ng-container>
-                        </div>
+                      </div>
 
                       <!-- Fallback gradient when no thumbnail -->
-                      <div *ngIf="!getAssetThumbnail(clip.assetId)"
-                        class="absolute inset-0 bg-gradient-to-r from-blue-900/50 to-blue-700/30 flex items-center justify-center">
-                        <svg class="text-blue-400 w-6 h-6 opacity-50" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                      <div
+                        *ngIf="!getAssetThumbnail(clip.assetId)"
+                        class="absolute inset-0 bg-gradient-to-r from-blue-900/50 to-blue-700/30 flex items-center justify-center"
+                      >
+                        <svg
+                          class="text-blue-400 w-6 h-6 opacity-50"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                        >
                           <polygon points="5 3 19 12 5 21 5 3"></polygon>
                         </svg>
                       </div>
 
                       <!-- Trim Handles for video -->
-                      <div *ngIf="timelineState.selectedClipId() === clip.id && !readOnly()"
+                      <div
+                        *ngIf="
+                          timelineState.selectedClipId() === clip.id &&
+                          !readOnly()
+                        "
                         class="absolute left-0 top-[35%] bottom-[35%] w-2 bg-white/80 cursor-ew-resize rounded-full transform -translate-x-1/2"
-                        (mousedown)="startTrim($event, clip, 'start')">
-                      </div>
-                      <div *ngIf="timelineState.selectedClipId() === clip.id && !readOnly()"
+                        (mousedown)="startTrim($event, clip, 'start')"
+                      ></div>
+                      <div
+                        *ngIf="
+                          timelineState.selectedClipId() === clip.id &&
+                          !readOnly()
+                        "
                         class="absolute right-0 top-[35%] bottom-[35%] w-2 bg-white/80 cursor-ew-resize rounded-full transform translate-x-1/2"
-                        (mousedown)="startTrim($event, clip, 'end')">
-                      </div>
+                        (mousedown)="startTrim($event, clip, 'end')"
+                      ></div>
                     </div>
-                      
+
                     <!-- Transition Indicators -->
                     <app-transition-indicator
                       *ngIf="timelineState.videoClips().length > 0"
@@ -937,10 +1050,19 @@
                       (transitionChange)="onTransitionChange($event)"
                     ></app-transition-indicator>
 
-                    <ng-container *ngFor="let clip of timelineState.videoClips(); let idx = index">
+                    <ng-container
+                      *ngFor="
+                        let clip of timelineState.videoClips();
+                        let idx = index
+                      "
+                    >
                       <app-transition-indicator
                         *ngIf="idx < timelineState.videoClips().length - 1"
-                        [left]="timelineState.videoClips()[idx + 1].startTime * timelineState.pixelsPerSecond() - 12"
+                        [left]="
+                          timelineState.videoClips()[idx + 1].startTime *
+                            timelineState.pixelsPerSecond() -
+                          12
+                        "
                         [transitionIndex]="idx"
                         [transition]="timelineState.transitions()[idx] || null"
                         [role]="'middle'"
@@ -951,7 +1073,11 @@
 
                     <app-transition-indicator
                       *ngIf="timelineState.videoClips().length > 0"
-                      [left]="getLastVideoClipEndTime() * timelineState.pixelsPerSecond() - 12"
+                      [left]="
+                        getLastVideoClipEndTime() *
+                          timelineState.pixelsPerSecond() -
+                        12
+                      "
                       [transition]="timelineState.transitionOut() || null"
                       [role]="'out'"
                       [disabled]="readOnly()"
@@ -1019,7 +1145,9 @@
 
                       <!-- Gain badge -->
                       <div
-                        *ngIf="clip.duration * timelineState.pixelsPerSecond() > 56"
+                        *ngIf="
+                          clip.duration * timelineState.pixelsPerSecond() > 56
+                        "
                         class="audio-gain-badge"
                         [class.is-muted]="(clip.volume ?? 1) === 0"
                         [attr.data-testid]="'gain-badge-' + clip.id"
@@ -1031,22 +1159,33 @@
                       </div>
 
                       <!-- Trim Handles for Audio -->
-                      <div *ngIf="timelineState.selectedClipId() === clip.id && !readOnly()"
+                      <div
+                        *ngIf="
+                          timelineState.selectedClipId() === clip.id &&
+                          !readOnly()
+                        "
                         class="absolute left-0 top-0 bottom-0 w-1.5 bg-white/80 cursor-ew-resize"
-                        (mousedown)="startTrim($event, clip, 'start')"></div>
-                      <div *ngIf="timelineState.selectedClipId() === clip.id && !readOnly()"
+                        (mousedown)="startTrim($event, clip, 'start')"
+                      ></div>
+                      <div
+                        *ngIf="
+                          timelineState.selectedClipId() === clip.id &&
+                          !readOnly()
+                        "
                         class="absolute right-0 top-0 bottom-0 w-1.5 bg-white/80 cursor-ew-resize"
-                        (mousedown)="startTrim($event, clip, 'end')"></div>
-                      </div>
-                      </div>
-                      </div>
-                      </div>
-                      </div>
-                      <!-- Dummy Scrollbar -->
-            <div *ngIf="
-                            timelineState.totalDuration() *
-                              timelineState.pixelsPerSecond() >
-                            containerWidthSignal()
+                        (mousedown)="startTrim($event, clip, 'end')"
+                      ></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <!-- Dummy Scrollbar -->
+            <div
+              *ngIf="
+                timelineState.totalDuration() *
+                  timelineState.pixelsPerSecond() >
+                containerWidthSignal()
               "
               #dummyScrollContainer
               class="absolute bottom-0 right-0 w-[calc(100%-18rem)] h-6 overflow-x-auto !pl-4 z-20 custom-scrollbar"

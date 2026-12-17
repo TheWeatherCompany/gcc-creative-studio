@@ -217,18 +217,16 @@ async def test_resolve_generation_context_authorizes_distinct_context_workspace(
         patch("src.workspaces.generation_workspace.WorkspaceAuth") as auth_cls,
     ):
         auth = auth_cls.return_value
+        auth.authorize_write = AsyncMock(return_value=personal_ws)
         auth.authorize = AsyncMock(
-            side_effect=[
-                personal_ws,
-                HTTPException(status_code=403, detail="Denied"),
-            ]
+            side_effect=HTTPException(status_code=403, detail="Denied")
         )
         with pytest.raises(HTTPException) as exc:
             await resolve_generation_context(
                 db, 42, user, context_workspace_id=15, resolve_folder=False
             )
         assert exc.value.status_code == 403
-        assert auth.authorize.await_count == 2
+        auth.authorize.assert_awaited_once_with(15, user)
 
 
 @pytest.mark.anyio
@@ -431,7 +429,9 @@ async def test_shared_workspace_output_stays_shared_unless_private_first(
     ):
         repo = repo_cls.return_value
         repo.ensure_personal_workspace = AsyncMock()
-        auth_cls.return_value.authorize = AsyncMock(return_value=shared_ws)
+        auth_cls.return_value.authorize_write = AsyncMock(
+            return_value=shared_ws
+        )
 
         ctx = await resolve_generation_context(
             db, 10, user, requested_folder_id=88
@@ -442,3 +442,56 @@ async def test_shared_workspace_output_stays_shared_unless_private_first(
     assert ctx.resolved_folder_id == 88
     mock_resolve_folder.assert_awaited_once_with(db, 10, user, 88)
     repo.ensure_personal_workspace.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "scope, member_role, private_first, expected_output",
+    [
+        (WorkspaceScopeEnum.PRIVATE, WorkspaceRoleEnum.VIEWER, False, 403),
+        (WorkspaceScopeEnum.PRIVATE, WorkspaceRoleEnum.EDITOR, False, 10),
+        # PUBLIC is writable by every user, whatever a member row says.
+        (WorkspaceScopeEnum.PUBLIC, WorkspaceRoleEnum.VIEWER, False, 10),
+        # Private-first never writes to the shared workspace: no write check.
+        (WorkspaceScopeEnum.PRIVATE, WorkspaceRoleEnum.VIEWER, True, 42),
+    ],
+)
+@pytest.mark.anyio
+async def test_shared_output_needs_write_access(
+    monkeypatch, scope, member_role, private_first, expected_output
+):
+    """A generation kept in a shared workspace needs the write access an upload
+    there needs, so a PRIVATE viewer cannot add outputs to it."""
+    monkeypatch.setattr(
+        config_service, "GENERATION_PRIVATE_FIRST", private_first
+    )
+    db = AsyncMock(spec=AsyncSession)
+    user = _user(7)
+    shared_ws = WorkspaceModel(id=10, name="Team", owner_id=99, scope=scope)
+
+    with (
+        patch(
+            "src.workspaces.generation_workspace.WorkspaceRepository"
+        ) as repo_cls,
+        patch(
+            "src.workspaces.generation_workspace.resolve_output_folder_id",
+            new=AsyncMock(return_value=None),
+        ),
+    ):
+        repo = repo_cls.return_value
+        repo.get_scope = AsyncMock(return_value=scope)
+        repo.is_member = AsyncMock(return_value=True)
+        repo.get_by_id = AsyncMock(return_value=shared_ws)
+        repo.get_member_role = AsyncMock(return_value=member_role)
+        repo.ensure_personal_workspace = AsyncMock(
+            return_value=_workspace(42, WorkspaceScopeEnum.PERSONAL, 7)
+        )
+
+        if expected_output == 403:
+            with pytest.raises(HTTPException) as exc:
+                await resolve_generation_context(db, 10, user)
+            assert exc.value.status_code == 403
+            return
+        ctx = await resolve_generation_context(db, 10, user)
+
+    assert ctx.output_workspace_id == expected_output
+    assert ctx.brand_workspace_id == 10

@@ -33,6 +33,8 @@ export type PermissionUser = Pick<UserModel, 'id' | 'roles'> | null | undefined;
 export type IdentityUser = Pick<UserModel, 'id' | 'email'> | null | undefined;
 
 const SESSION_WORKSPACE_KEY_PREFIX = 'cs_active_workspace_id';
+// Written before the choice was kept per user, so it may be another user's.
+const LEGACY_WORKSPACE_STORAGE_KEY = 'activeWorkspaceId';
 const USER_DETAILS_STORAGE_KEY = 'USER_DETAILS';
 
 @Injectable({
@@ -106,7 +108,21 @@ export class WorkspaceStateService {
     return userKey ? `${SESSION_WORKSPACE_KEY_PREFIX}:${userKey}` : null;
   }
 
+  private takeLegacyWorkspaceId(): string | null {
+    if (typeof localStorage === 'undefined') {
+      return null;
+    }
+    try {
+      const raw = localStorage.getItem(LEGACY_WORKSPACE_STORAGE_KEY);
+      localStorage.removeItem(LEGACY_WORKSPACE_STORAGE_KEY);
+      return raw;
+    } catch {
+      return null;
+    }
+  }
+
   private clearSessionWorkspace(userKey: string | null): void {
+    this.takeLegacyWorkspaceId();
     const storage = this.getSessionStorage();
     if (!storage) {
       return;
@@ -153,7 +169,8 @@ export class WorkspaceStateService {
       return null;
     }
     storage.removeItem(SESSION_WORKSPACE_KEY_PREFIX);
-    const raw = storage.getItem(key);
+    const legacy = this.takeLegacyWorkspaceId();
+    const raw = storage.getItem(key) ?? legacy;
     if (!raw) {
       return null;
     }
@@ -340,20 +357,32 @@ export class WorkspaceStateService {
     return false;
   }
 
+  /**
+   * Where new generations and uploads go: the active workspace, so the team
+   * sees them, or the caller's own workspace when they may only read the
+   * active one. Sending personal-first otherwise would bypass
+   * GENERATION_PRIVATE_FIRST: the backend always honours a requested PERSONAL
+   * workspace, and with the flag on it reroutes a shared request itself.
+   */
+  getOutputWorkspaceId(): number | null {
+    const activeId = this.getActiveWorkspaceId();
+    if (this.canEditActiveWorkspace()) {
+      return activeId;
+    }
+    return this.personalWorkspaceId() ?? activeId;
+  }
+
   getTargetWorkspaceParam(): TargetWorkspaceParam {
-    return {
-      workspaceId: this.personalWorkspaceId() ?? this.getActiveWorkspaceId(),
-    };
+    return {workspaceId: this.getOutputWorkspaceId()};
   }
 
   getReferencedGenerationWorkspaceParams(): ReferencedGenerationWorkspaceParams {
     const activeId = this.getActiveWorkspaceId();
-    const personalId = this.personalWorkspaceId();
-    const workspaceId = personalId ?? activeId;
-    const contextWorkspaceId =
-      activeId && personalId && activeId !== personalId ? activeId : undefined;
-    return contextWorkspaceId !== undefined
-      ? {workspaceId, contextWorkspaceId}
+    const workspaceId = this.getOutputWorkspaceId();
+    // Rerouted out of a read-only workspace: it still supplies the brand
+    // guidelines and the references.
+    return activeId && workspaceId !== activeId
+      ? {workspaceId, contextWorkspaceId: activeId}
       : {workspaceId};
   }
 }

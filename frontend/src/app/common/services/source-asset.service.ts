@@ -143,9 +143,7 @@ export class SourceAssetService {
     explicitWorkspaceId?: number | null,
   ): number | null {
     return (
-      explicitWorkspaceId ??
-      this.workspaceStateService.personalWorkspaceId() ??
-      this.workspaceStateService.getActiveWorkspaceId()
+      explicitWorkspaceId ?? this.workspaceStateService.getOutputWorkspaceId()
     );
   }
 

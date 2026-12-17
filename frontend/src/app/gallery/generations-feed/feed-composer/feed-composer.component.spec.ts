@@ -40,6 +40,7 @@ import {SourceAssetResponseDto} from '../../../common/services/source-asset.serv
 import {ImageStateService} from '../../../services/image-state.service';
 import {VideoStateService} from '../../../services/video-state.service';
 import {WorkspaceStateService} from '../../../services/workspace/workspace-state.service';
+import {ROUTING_CASES} from '../../../testing/workspace-routing.testing';
 import {findModel} from './composer-payload';
 import {FeedComposerComponent} from './feed-composer.component';
 
@@ -162,26 +163,32 @@ describe('FeedComposerComponent', () => {
       {mode: 'Text to Video', url: videosUrl, other: imagesUrl},
     ];
     for (const c of cases) {
-      it(`posts one ${c.mode} request in the active workspace, shows loading, and reports it`, () => {
-        create();
-        switchMode(c.mode);
-        type('a supercell');
-        generate();
+      for (const r of ROUTING_CASES) {
+        it(`posts one ${c.mode} request in the output workspace, shows loading, and reports it with ${r.name} active`, () => {
+          r.route(TestBed.inject(WorkspaceStateService));
+          create();
+          switchMode(c.mode);
+          type('a supercell');
+          generate();
 
-        const req = http.expectOne(c.url);
-        http.expectNone(c.other);
-        expect(req.request.body.prompt).toBe('a supercell');
-        expect(req.request.body.workspaceId).toBe(5);
-        expect(box().isLoading).toBeTrue();
-        expect(submitted).not.toHaveBeenCalled();
+          const req = http.expectOne(c.url);
+          http.expectNone(c.other);
+          expect(req.request.body.prompt).toBe('a supercell');
+          expect(req.request.body.workspaceId).toBe(r.workspaceId);
+          expect(req.request.body.contextWorkspaceId).toBe(
+            r.contextWorkspaceId,
+          );
+          expect(box().isLoading).toBeTrue();
+          expect(submitted).not.toHaveBeenCalled();
 
-        req.flush({id: 101});
-        fixture.detectChanges();
-        expect(box().isLoading).toBeFalse();
-        expect(submitted).toHaveBeenCalledOnceWith(
-          jasmine.objectContaining({id: 101}),
-        );
-      });
+          req.flush({id: 101});
+          fixture.detectChanges();
+          expect(box().isLoading).toBeFalse();
+          expect(submitted).toHaveBeenCalledOnceWith(
+            jasmine.objectContaining({id: 101}),
+          );
+        });
+      }
     }
 
     it('starts the same request when Enter is pressed in the prompt field', () => {

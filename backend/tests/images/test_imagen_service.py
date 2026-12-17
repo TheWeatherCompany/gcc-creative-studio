@@ -199,6 +199,9 @@ class TestImagenServiceMethods:
             auth_cls.return_value.authorize = AsyncMock(
                 return_value=personal_ws
             )
+            auth_cls.return_value.authorize_write = (
+                auth_cls.return_value.authorize
+            )
             yield repo_cls, auth_cls, ensure_refs
 
     @pytest.mark.anyio

@@ -85,6 +85,7 @@ describe('WorkspaceStateService', () => {
 
   beforeEach(() => {
     localStorage.removeItem('USER_DETAILS');
+    localStorage.removeItem('activeWorkspaceId');
     sessionStorage.clear();
     TestBed.configureTestingModule({});
     service = TestBed.inject(WorkspaceStateService);
@@ -92,6 +93,7 @@ describe('WorkspaceStateService', () => {
 
   afterEach(() => {
     localStorage.removeItem('USER_DETAILS');
+    localStorage.removeItem('activeWorkspaceId');
     sessionStorage.clear();
   });
 
@@ -237,30 +239,76 @@ describe('WorkspaceStateService', () => {
     expect(sessionStorage.getItem('cs_active_workspace_id:22')).toBe('10');
   });
 
-  it('builds private-first target and referenced generation workspace params', () => {
+  // A PERSONAL workspace id in the request is honoured whatever the backend's
+  // GENERATION_PRIVATE_FIRST says, so the frontend must not pick it itself.
+  it('routes generations and uploads to the active workspace even when a personal one exists', () => {
+    service.setWorkspaces([personalWs, publicWs, privateEditorWs]);
+
+    for (const id of [20, 40, 10]) {
+      service.setActiveWorkspaceId(id);
+      expect(service.getOutputWorkspaceId()).toBe(id);
+      expect(service.getTargetWorkspaceParam()).toEqual({workspaceId: id});
+      expect(service.getReferencedGenerationWorkspaceParams()).toEqual({
+        workspaceId: id,
+      });
+    }
+  });
+
+  // The backend refuses a viewer's output there, as it refuses an upload.
+  it('routes to My Workspace when the active workspace is read-only, keeping it as context', () => {
     service.setWorkspaces([personalWs, publicWs, privateViewerWs]);
-
-    // Active is PERSONAL -> output to personal, omit contextWorkspaceId.
-    service.setActiveWorkspaceId(10);
-    expect(service.getTargetWorkspaceParam()).toEqual({workspaceId: 10});
-    expect(service.getReferencedGenerationWorkspaceParams()).toEqual({
-      workspaceId: 10,
-    });
-
-    // Active is shared -> output to personal, preserve shared contextWorkspaceId only when referenced.
     service.setActiveWorkspaceId(30);
+
+    expect(service.getOutputWorkspaceId()).toBe(10);
     expect(service.getTargetWorkspaceParam()).toEqual({workspaceId: 10});
     expect(service.getReferencedGenerationWorkspaceParams()).toEqual({
       workspaceId: 10,
       contextWorkspaceId: 30,
     });
+  });
 
-    // Fallback when personal workspace is not loaded yet.
-    service.setWorkspaces([publicWs]);
-    service.setActiveWorkspaceId(20);
-    expect(service.getTargetWorkspaceParam()).toEqual({workspaceId: 20});
-    expect(service.getReferencedGenerationWorkspaceParams()).toEqual({
-      workspaceId: 20,
+  describe('workspace saved before the per-user key', () => {
+    function signedInAs(id: number): WorkspaceStateService {
+      localStorage.setItem(
+        'USER_DETAILS',
+        JSON.stringify({id, email: `u${id}@example.com`}),
+      );
+      return new WorkspaceStateService();
+    }
+
+    it('carries it over once for the user signed in when the app loads', () => {
+      localStorage.setItem('activeWorkspaceId', '40');
+      const local = signedInAs(1);
+      local.syncUser({id: 1, email: 'u1@example.com'});
+
+      expect(local.readStoredWorkspaceId()).toBe(40);
+      expect(localStorage.getItem('activeWorkspaceId')).toBeNull();
+      expect(local.readStoredWorkspaceId()).toBeNull();
+    });
+
+    it('prefers the per-user choice and still drops the old value', () => {
+      localStorage.setItem('activeWorkspaceId', '40');
+      sessionStorage.setItem('cs_active_workspace_id:1', '30');
+      const local = signedInAs(1);
+
+      expect(local.readStoredWorkspaceId()).toBe(30);
+      expect(localStorage.getItem('activeWorkspaceId')).toBeNull();
+    });
+
+    it('never hands it to a different user', () => {
+      localStorage.setItem('activeWorkspaceId', '40');
+      const local = signedInAs(1);
+      local.syncUser({id: 2, email: 'u2@example.com'});
+
+      expect(local.readStoredWorkspaceId()).toBeNull();
+      expect(localStorage.getItem('activeWorkspaceId')).toBeNull();
+
+      // Nobody signed in at load: whose value it is cannot be known.
+      localStorage.removeItem('USER_DETAILS');
+      localStorage.setItem('activeWorkspaceId', '40');
+      const anonymous = new WorkspaceStateService();
+      anonymous.syncUser({id: 3, email: 'u3@example.com'});
+      expect(anonymous.readStoredWorkspaceId()).toBeNull();
     });
   });
 });

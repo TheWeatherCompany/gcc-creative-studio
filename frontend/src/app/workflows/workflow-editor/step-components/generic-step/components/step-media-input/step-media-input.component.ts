@@ -228,9 +228,7 @@ export class StepMediaInputComponent implements OnInit {
       ? {aspectRatio: 'other', assetType: AssetTypeEnum.GENERIC_IMAGE}
       : {assetType: AssetTypeEnum.GENERIC_VIDEO};
 
-    const uploadWorkspaceId =
-      this.workspaceStateService.personalWorkspaceId() ??
-      this.workspaceStateService.getActiveWorkspaceId();
+    const uploadWorkspaceId = this.workspaceStateService.getOutputWorkspaceId();
 
     this.sourceAssetService
       .uploadAsset(file, options, uploadWorkspaceId, null)

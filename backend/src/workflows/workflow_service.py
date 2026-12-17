@@ -639,6 +639,10 @@ class WorkflowService:
                                 else ingested_results
                             )
 
+                        except HTTPException:
+                            # Access refusals (a viewer's 403) are not URI
+                            # problems: report them as they are.
+                            raise
                         except Exception as e:
                             await self._rollback_if_needed()
                             logger.exception(

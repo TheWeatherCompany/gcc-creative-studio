@@ -1358,7 +1358,9 @@ export class WorkbenchComponent implements OnInit, OnDestroy {
     const timelineId = this.timelineState.loadedTimelineId();
     const hasClips = this.timelineState.timelineClips().length > 0;
 
-    if (this.isDownloading()) {
+    // A render writes its output into the timeline's workspace, which the
+    // backend refuses to a viewer.
+    if (this.isDownloading() || this.readOnly()) {
       return;
     }
 
@@ -1457,8 +1459,7 @@ export class WorkbenchComponent implements OnInit, OnDestroy {
       });
     };
 
-    // Read-only: the saved timeline renders as it is (a render is a read).
-    const shouldSave = !this.readOnly() && (this.hasPendingSave || !timelineId);
+    const shouldSave = this.hasPendingSave || !timelineId;
 
     if (shouldSave) {
       this.isDownloading.set(true);

@@ -139,7 +139,7 @@ export class ImageSelectorComponent implements OnInit {
     () => this.currentLocation().folderId !== null,
   );
   readonly sourceMode = signal<'personal' | 'active'>('active');
-  readonly uploadTargetMode = signal<'personal' | 'active'>('personal');
+  readonly uploadTargetMode = signal<'personal' | 'active'>('active');
   readonly activeWorkspaceName = computed(
     () =>
       this.workspaceStateService.activeWorkspace()?.name || 'Active Workspace',
@@ -181,10 +181,9 @@ export class ImageSelectorComponent implements OnInit {
   readonly uploadTargetWorkspaceId = computed<number | null>(() => {
     if (
       !this.data.lockToPersonalWorkspace &&
-      this.uploadTargetMode() === 'active' &&
-      this.workspaceStateService.canEditActiveWorkspace()
+      this.uploadTargetMode() === 'active'
     ) {
-      return this.workspaceStateService.activeWorkspaceId();
+      return this.workspaceStateService.getOutputWorkspaceId();
     }
     return (
       this.workspaceStateService.personalWorkspaceId() ??

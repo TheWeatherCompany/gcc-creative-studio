@@ -623,8 +623,34 @@ export class GenerationsFeedComponent
    * The prompt bar started a job. The backend has already written its row,
    * so a read now shows it in the header instead of up to a poll later.
    */
-  onComposerSubmitted(): void {
+  onComposerSubmitted(item?: MediaItem): void {
     this.pollNow$.next();
+    this.noteSavedToMyWorkspace(item);
+  }
+
+  /**
+   * A viewer's generation goes to My Workspace (the only place output is
+   * ever moved to), which this feed is not showing, so its row never appears
+   * here: say where it went.
+   */
+  private noteSavedToMyWorkspace(item?: MediaItem): void {
+    const outputId = item?.workspaceId;
+    if (
+      outputId === undefined ||
+      outputId === this.workspaceStateService.getActiveWorkspaceId()
+    ) {
+      return;
+    }
+    this.snackBar
+      .open(
+        'Saved to My Workspace: you can only view this workspace.',
+        'Open My Workspace',
+        {duration: 8000},
+      )
+      .onAction()
+      .subscribe(() =>
+        this.workspaceStateService.setActiveWorkspaceId(outputId),
+      );
   }
 
   private onActiveJobs(jobs: MediaItem[]): void {

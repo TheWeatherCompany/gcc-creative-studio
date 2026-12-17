@@ -205,7 +205,7 @@ export class WorkspaceSwitcherComponent implements OnInit, OnDestroy {
     const storedWorkspaceId =
       this.workspaceStateService.readStoredWorkspaceId();
 
-    // Order of precedence: URL query param > current active > sessionStorage > personal > public > first.
+    // Order of precedence: URL query param > current active > stored choice > public > personal > first.
     let preferredWorkspaceId: number | null = null;
     let fromQueryParam = false;
 
@@ -248,11 +248,11 @@ export class WorkspaceSwitcherComponent implements OnInit, OnDestroy {
     const googleWorkspace = this.workspaces.find(
       w => w.scope === WorkspaceScope.PUBLIC,
     );
-    if (personalWorkspace) {
-      this.setActiveWorkspace(personalWorkspace.id);
-    } else if (googleWorkspace) {
-      // Fallback to public workspace
+    // The shared workspace, not an empty My Workspace, is where the team works.
+    if (googleWorkspace) {
       this.setActiveWorkspace(googleWorkspace.id);
+    } else if (personalWorkspace) {
+      this.setActiveWorkspace(personalWorkspace.id);
     } else if (this.workspaces.length > 0) {
       // Fallback to the first workspace
       this.setActiveWorkspace(this.workspaces[0].id);

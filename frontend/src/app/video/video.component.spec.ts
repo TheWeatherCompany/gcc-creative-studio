@@ -49,6 +49,7 @@ import {useTestBedAppInjector} from '../testing/app-injector.testing';
 import {NotificationService} from '../common/services/notification.service';
 import {SearchService} from '../services/search/search.service';
 import {WorkspaceStateService} from '../services/workspace/workspace-state.service';
+import {ROUTING_CASES} from '../testing/workspace-routing.testing';
 import {BrandGuidelineService} from '../common/services/brand-guideline/brand-guideline.service';
 import {BrandGuidelineModel} from '../common/models/brand-guideline.model';
 import {JobStatus} from '../common/models/media-item.model';
@@ -96,6 +97,7 @@ describe('VideoComponent', () => {
       [
         'getActiveWorkspaceId',
         'personalWorkspaceId',
+        'getOutputWorkspaceId',
         'isPersonalWorkspaceActive',
         'getReferencedGenerationWorkspaceParams',
       ],
@@ -103,6 +105,7 @@ describe('VideoComponent', () => {
         activeWorkspaceId$: activeWorkspaceIdSubject.asObservable(),
       },
     );
+    mockWorkspaceStateService.getOutputWorkspaceId.and.returnValue(1);
     mockWorkspaceStateService.getActiveWorkspaceId.and.callFake(() =>
       activeWorkspaceIdSubject.getValue(),
     );
@@ -404,22 +407,21 @@ describe('VideoComponent', () => {
     expect(showSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('should send personal workspaceId and shared contextWorkspaceId on searchTerm', () => {
-    const searchService = TestBed.inject(SearchService) as any;
-    const workspaceStateService = TestBed.inject(WorkspaceStateService) as any;
-    workspaceStateService.getReferencedGenerationWorkspaceParams = () => ({
-      workspaceId: 11,
-      contextWorkspaceId: 22,
+  for (const c of ROUTING_CASES) {
+    it(`sends searchTerm to the output workspace with ${c.name} active`, () => {
+      const searchService = TestBed.inject(SearchService) as any;
+      c.route(TestBed.inject(WorkspaceStateService));
+      component.searchRequest.prompt = 'sunrise timelapse';
+      component.currentMode = 'Text to Video';
+
+      component.searchTerm();
+
+      const payload =
+        searchService.startVeoGeneration.calls.mostRecent().args[0];
+      expect(payload.workspaceId).toBe(c.workspaceId);
+      expect(payload.contextWorkspaceId).toBe(c.contextWorkspaceId);
     });
-    component.searchRequest.prompt = 'sunrise timelapse';
-    component.currentMode = 'Text to Video';
-
-    component.searchTerm();
-
-    const payload = searchService.startVeoGeneration.calls.mostRecent().args[0];
-    expect(payload.workspaceId).toBe(11);
-    expect(payload.contextWorkspaceId).toBe(22);
-  });
+  }
 
   it('should send concatenateVideos payload without contextWorkspaceId in concatenate mode', () => {
     const searchService = TestBed.inject(SearchService) as any;

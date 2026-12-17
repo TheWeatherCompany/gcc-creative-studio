@@ -31,7 +31,10 @@ import {WorkspaceStateService} from '../services/workspace/workspace-state.servi
 import {BrandGuidelineService} from '../common/services/brand-guideline/brand-guideline.service';
 import {BrandGuidelineModel} from '../common/models/brand-guideline.model';
 import {NotificationService} from '../common/services/notification.service';
+import {SourceAssetService} from '../common/services/source-asset.service';
+import {ImageCropperDialogComponent} from '../common/components/image-cropper-dialog/image-cropper-dialog.component';
 import {useTestBedAppInjector} from '../testing/app-injector.testing';
+import {ROUTING_CASES} from '../testing/workspace-routing.testing';
 import {MatTooltipModule} from '@angular/material/tooltip';
 import {MatSlideToggleModule} from '@angular/material/slide-toggle';
 import {MatChipsModule} from '@angular/material/chips';
@@ -120,6 +123,7 @@ describe('HomeComponent', () => {
       [
         'getActiveWorkspaceId',
         'personalWorkspaceId',
+        'getOutputWorkspaceId',
         'isPersonalWorkspaceActive',
         'getReferencedGenerationWorkspaceParams',
       ],
@@ -127,6 +131,7 @@ describe('HomeComponent', () => {
         activeWorkspaceId$: activeWorkspaceIdSubject.asObservable(),
       },
     );
+    mockWorkspaceStateService.getOutputWorkspaceId.and.returnValue(1);
     mockWorkspaceStateService.getActiveWorkspaceId.and.callFake(() =>
       activeWorkspaceIdSubject.getValue(),
     );
@@ -637,24 +642,58 @@ describe('HomeComponent', () => {
     expect(event.stopPropagation).toHaveBeenCalled();
   });
 
-  it('should send personal workspaceId and shared contextWorkspaceId on searchTerm', () => {
-    mockSearchService.startImagenGeneration.and.returnValue(of({} as any));
-    mockWorkspaceStateService.getReferencedGenerationWorkspaceParams.and.returnValue(
-      {
-        workspaceId: 11,
-        contextWorkspaceId: 22,
-      },
-    );
-    component.searchRequest.prompt = 'studio chair';
+  for (const c of ROUTING_CASES) {
+    it(`sends searchTerm to the output workspace with ${c.name} active`, () => {
+      mockSearchService.startImagenGeneration.and.returnValue(of({} as any));
+      c.route(mockWorkspaceStateService);
+      component.searchRequest.prompt = 'studio chair';
 
-    component.searchTerm();
+      component.searchTerm();
 
-    expect(mockSearchService.startImagenGeneration).toHaveBeenCalled();
-    const payload =
-      mockSearchService.startImagenGeneration.calls.mostRecent().args[0];
-    expect(payload.workspaceId).toBe(11);
-    expect(payload.contextWorkspaceId).toBe(22);
-  });
+      expect(mockSearchService.startImagenGeneration).toHaveBeenCalled();
+      const payload =
+        mockSearchService.startImagenGeneration.calls.mostRecent().args[0];
+      expect(payload.workspaceId).toBe(c.workspaceId);
+      expect(payload.contextWorkspaceId).toBe(c.contextWorkspaceId);
+    });
+  }
+
+  for (const c of ROUTING_CASES) {
+    it(`uploads references and opens the cropper in the output workspace with ${c.name} active`, () => {
+      c.route(mockWorkspaceStateService);
+      const upload = spyOn(
+        TestBed.inject(SourceAssetService),
+        'uploadAsset',
+      ).and.returnValue(
+        of({id: 7, gcsUri: 'gs://b/ref.png', presignedUrl: 'u'} as any),
+      );
+      const cropper = spyOn(
+        ImageCropperDialogComponent,
+        'open',
+      ).and.returnValue(of(undefined));
+      component.currentMode = 'Ingredients to Image';
+      const png = (name: string) => new File(['x'], name, {type: 'image/png'});
+
+      component.onReferenceFilesAdded([png('paste.png')]);
+      component.onDrop({
+        preventDefault: () => {},
+        dataTransfer: {files: [png('drop.png')]},
+      } as unknown as DragEvent);
+      component.openCropperDialog(png('crop.png'));
+      component.onEditPromptReferenceImage({
+        index: 0,
+        ref: {sourceAssetId: 7, previewUrl: 'https://storage.test/ref.png'},
+      });
+
+      expect(upload.calls.allArgs().map(args => args[2])).toEqual([
+        c.workspaceId,
+        c.workspaceId,
+      ]);
+      expect(
+        cropper.calls.allArgs().map(([, data]) => data.targetWorkspaceId),
+      ).toEqual([c.workspaceId, c.workspaceId]);
+    });
+  }
 
   it('tracks and forwards parentMediaItemId on result edit and clears it when removing the parent reference', () => {
     mockWorkspaceStateService.getReferencedGenerationWorkspaceParams.and.returnValue(

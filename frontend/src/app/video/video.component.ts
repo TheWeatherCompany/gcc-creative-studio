@@ -1110,9 +1110,7 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
 
   uploadImageDirectly(file: File, imageNumber: NumPos) {
     this.isLoading = true;
-    const uploadWorkspaceId =
-      this.workspaceStateService.personalWorkspaceId() ??
-      this.workspaceStateService.getActiveWorkspaceId();
+    const uploadWorkspaceId = this.workspaceStateService.getOutputWorkspaceId();
     this.uploads
       .track(
         this.sourceAssetService.uploadAsset(
@@ -1136,9 +1134,7 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   openCropperDialog(file: File, imageNumber: NumPos) {
-    const targetWorkspaceId =
-      this.workspaceStateService.personalWorkspaceId() ??
-      this.workspaceStateService.getActiveWorkspaceId();
+    const targetWorkspaceId = this.workspaceStateService.getOutputWorkspaceId();
     ImageCropperDialogComponent.open(this.dialog, {
       imageFile: file,
       targetWorkspaceId,
@@ -1155,9 +1151,7 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
     const previewUrl = data.num === 1 ? this.image1Preview : this.image2Preview;
     if (!previewUrl) return;
 
-    const targetWorkspaceId =
-      this.workspaceStateService.personalWorkspaceId() ??
-      this.workspaceStateService.getActiveWorkspaceId();
+    const targetWorkspaceId = this.workspaceStateService.getOutputWorkspaceId();
     ImageCropperDialogComponent.open(this.dialog, {
       imageUrl: previewUrl,
       targetWorkspaceId,
@@ -1171,9 +1165,7 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   onEditPromptReferenceImage(data: {index: number; ref: ReferenceImage}) {
-    const targetWorkspaceId =
-      this.workspaceStateService.personalWorkspaceId() ??
-      this.workspaceStateService.getActiveWorkspaceId();
+    const targetWorkspaceId = this.workspaceStateService.getOutputWorkspaceId();
     ImageCropperDialogComponent.openEditPromptReferenceImage(
       this.dialog,
       data,
@@ -1185,9 +1177,7 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
 
   uploadVideoDirectly(file: File, imageNumber: NumPos) {
     this.isLoading = true;
-    const uploadWorkspaceId =
-      this.workspaceStateService.personalWorkspaceId() ??
-      this.workspaceStateService.getActiveWorkspaceId();
+    const uploadWorkspaceId = this.workspaceStateService.getOutputWorkspaceId();
     // No aspectRatio is sent for videos
     this.uploads
       .track(
@@ -1809,9 +1799,7 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
     if (files.length === 0) return;
 
     this.isLoading = true;
-    const uploadWorkspaceId =
-      this.workspaceStateService.personalWorkspaceId() ??
-      this.workspaceStateService.getActiveWorkspaceId();
+    const uploadWorkspaceId = this.workspaceStateService.getOutputWorkspaceId();
     let completed = 0;
     let notifiedSkip = false;
     files.forEach(file => {
@@ -1965,8 +1953,7 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
     const file = event.dataTransfer?.files[0];
     if (file && file.type.startsWith('image/')) {
       const targetWorkspaceId =
-        this.workspaceStateService.personalWorkspaceId() ??
-        this.workspaceStateService.getActiveWorkspaceId();
+        this.workspaceStateService.getOutputWorkspaceId();
       // For a direct drop, go straight to the cropper
       ImageCropperDialogComponent.open(this.dialog, {
         imageFile: file,
@@ -1999,9 +1986,7 @@ export class VideoComponent implements OnInit, AfterViewInit, OnDestroy {
    * straight away; the edit overlay on each thumbnail opens the cropper.
    */
   onReferenceFilesAdded(files: File[]): void {
-    const uploadWorkspaceId =
-      this.workspaceStateService.personalWorkspaceId() ??
-      this.workspaceStateService.getActiveWorkspaceId();
+    const uploadWorkspaceId = this.workspaceStateService.getOutputWorkspaceId();
     uploadReferenceFiles(
       files,
       {

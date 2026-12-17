@@ -129,6 +129,7 @@ describe('WorkspaceSwitcherComponent', () => {
     workspaces?: Workspace[];
     queryWorkspaceId?: string | null;
     user?: UserModel;
+    legacyWorkspaceId?: string;
   }): Promise<void> {
     sessionStorage.clear();
     localStorage.removeItem('USER_DETAILS');
@@ -139,6 +140,12 @@ describe('WorkspaceSwitcherComponent', () => {
       email: 'creator@example.com',
       roles: [UserRolesEnum.USER],
     };
+    if (options?.legacyWorkspaceId) {
+      // As the app finds it on the first load after the upgrade: still signed
+      // in, with the old unscoped key left behind.
+      localStorage.setItem('USER_DETAILS', JSON.stringify(currentUser));
+      localStorage.setItem('activeWorkspaceId', options.legacyWorkspaceId);
+    }
 
     workspaceServiceSpy = jasmine.createSpyObj<WorkspaceService>(
       'WorkspaceService',
@@ -224,15 +231,15 @@ describe('WorkspaceSwitcherComponent', () => {
     localStorage.removeItem('activeWorkspaceId');
   });
 
-  it('pins PERSONAL workspace first, defaults fresh session to PERSONAL, and writes only to per-user sessionStorage', async () => {
+  it('pins PERSONAL workspace first, defaults fresh session to PUBLIC, and writes only to per-user sessionStorage', async () => {
     const localSetSpy = spyOn(Storage.prototype, 'setItem').and.callThrough();
     await setup();
     fixture.detectChanges();
 
     expect(component.workspaces.map(w => w.id)).toEqual([2, 1, 3]);
-    expect(component.activeWorkspaceId).toBe(2);
+    expect(component.activeWorkspaceId).toBe(1);
     expect(workspaceStateService.personalWorkspaceId()).toBe(2);
-    expect(sessionStorage.getItem(SESSION_KEY)).toBe('2');
+    expect(sessionStorage.getItem(SESSION_KEY)).toBe('1');
     expect(sessionStorage.getItem(SESSION_KEY_PREFIX)).toBeNull();
     expect(localStorage.getItem('activeWorkspaceId')).toBeNull();
     expect(
@@ -244,7 +251,7 @@ describe('WorkspaceSwitcherComponent', () => {
     expect(component.getWorkspaceIcon(WorkspaceScope.PRIVATE)).toBe('lock');
   });
 
-  it('respects precedence: URL query param > current active > sessionStorage > personal', async () => {
+  it('respects precedence: URL query param > current active > sessionStorage > public', async () => {
     await setup({queryWorkspaceId: '3'});
     sessionStorage.setItem(SESSION_KEY, '1');
     fixture.detectChanges();
@@ -253,17 +260,35 @@ describe('WorkspaceSwitcherComponent', () => {
 
     TestBed.resetTestingModule();
     await setup();
-    sessionStorage.setItem(SESSION_KEY, '1');
+    sessionStorage.setItem(SESSION_KEY, '3');
     fixture.detectChanges();
+    expect(component.activeWorkspaceId).toBe(3);
+    expect(notificationServiceSpy.show).not.toHaveBeenCalled();
+  });
+
+  it('carries the pre-upgrade workspace choice over once when it is still visible', async () => {
+    await setup({legacyWorkspaceId: '3'});
+    fixture.detectChanges();
+
+    expect(component.activeWorkspaceId).toBe(3);
+    expect(sessionStorage.getItem(SESSION_KEY)).toBe('3');
+    expect(localStorage.getItem('activeWorkspaceId')).toBeNull();
+  });
+
+  it('falls back to PUBLIC when the pre-upgrade workspace is no longer visible', async () => {
+    await setup({legacyWorkspaceId: '999'});
+    fixture.detectChanges();
+
     expect(component.activeWorkspaceId).toBe(1);
+    expect(localStorage.getItem('activeWorkspaceId')).toBeNull();
     expect(notificationServiceSpy.show).not.toHaveBeenCalled();
   });
 
   it('shows Access Denied snackbar only for inaccessible ?workspaceId query params and falls back silently for stale session keys or user switches', async () => {
-    // 1. Inaccessible URL query param triggers Access Denied snackbar and falls back to personal.
+    // 1. Inaccessible URL query param triggers Access Denied snackbar and falls back to public.
     await setup({queryWorkspaceId: '999'});
     fixture.detectChanges();
-    expect(component.activeWorkspaceId).toBe(2);
+    expect(component.activeWorkspaceId).toBe(1);
     expect(notificationServiceSpy.show).toHaveBeenCalledWith(
       jasmine.stringContaining('permission to access the requested workspace'),
       'error',
@@ -272,15 +297,15 @@ describe('WorkspaceSwitcherComponent', () => {
       jasmine.anything(),
     );
 
-    // 2. Stale sessionStorage ID for same user falls back to personal silently without Access Denied snackbar.
+    // 2. Stale sessionStorage ID for same user falls back to public silently without Access Denied snackbar.
     TestBed.resetTestingModule();
     await setup();
     sessionStorage.setItem(SESSION_KEY, '999');
     fixture.detectChanges();
-    expect(component.activeWorkspaceId).toBe(2);
+    expect(component.activeWorkspaceId).toBe(1);
     expect(notificationServiceSpy.show).not.toHaveBeenCalled();
 
-    // 3. Switching user identity ignores previous user activeWorkspaceId/sessionStorage and lands in new user personal workspace cleanly.
+    // 3. Switching user identity ignores previous user activeWorkspaceId/sessionStorage and lands in the public workspace cleanly.
     component.setActiveWorkspace(3);
     expect(sessionStorage.getItem(SESSION_KEY)).toBe('3');
     const personalWsUserB: Workspace = {
@@ -301,8 +326,8 @@ describe('WorkspaceSwitcherComponent', () => {
       of([publicWs, personalWsUserB]),
     );
     component.loadWorkspaces();
-    expect(component.activeWorkspaceId).toBe(22);
-    expect(sessionStorage.getItem(`${SESSION_KEY_PREFIX}:20`)).toBe('22');
+    expect(component.activeWorkspaceId).toBe(1);
+    expect(sessionStorage.getItem(`${SESSION_KEY_PREFIX}:20`)).toBe('1');
     expect(notificationServiceSpy.show).not.toHaveBeenCalled();
   });
 
