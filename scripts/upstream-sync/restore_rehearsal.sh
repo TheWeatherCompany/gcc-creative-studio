@@ -79,9 +79,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 START_REVISION="651c4819409e"
+# The checkpoints come from old_code_on_new_schema.sh, the list that
+# scripts/upstream-sync/tests/test_migration_checkpoints.py keeps in step with
+# the Alembic graph and docs/phase-3-handoff.md, so they cannot drift here.
+read -r -a CHECKPOINTS <<<"$(sed -n '/^CHECKPOINTS=(/,/^)/s/^  \([0-9a-f]\{12\}\)$/\1/p' \
+  "$SCRIPT_DIR/old_code_on_new_schema.sh" | tr '\n' ' ')"
+((${#CHECKPOINTS[@]} >= 3)) \
+  || { echo "could not read CHECKPOINTS from old_code_on_new_schema.sh (got ${#CHECKPOINTS[@]})" >&2; exit 2; }
 # Migration step 2's target: the C.4 backup is taken here, before step 3.
-C4_REVISION="8fc57c521452"
-HEAD_REVISION="d4f9a2b7c1e3"
+C4_REVISION="${CHECKPOINTS[1]}"
+HEAD_REVISION="${CHECKPOINTS[${#CHECKPOINTS[@]} - 1]}"
 
 # A short path: a Unix socket path over 103 bytes is rejected on macOS.
 WORK_DIR="$(mktemp -d /tmp/rrh.XXXXXX)"
@@ -230,13 +237,13 @@ window_favorite="$(new_favorite "$window_item")"
 # must put it back to processing, and the report must list it as changed.
 changed_item="$(scalar "SELECT min(id) FROM media_items WHERE status = 'processing'")"
 psql_db -c "UPDATE media_items SET status = 'completed', updated_at = now() WHERE id = $changed_item" >/dev/null
-new_alembic e5f6a7b8c9d0
+new_alembic "${CHECKPOINTS[0]}"
 new_alembic "$C4_REVISION"
 psql_db -At -f "$SCRIPT_DIR/restore_marker.sql" >"$WORK_DIR/marker-c4.txt"
 "$PG_BIN/pg_dump" -h 127.0.0.1 -p "$PG_PORT" -U postgres -Fc -f "$WORK_DIR/c4.dump" creative_studio
 
 step "Steps 3 to 10, then writes as the new code would make them"
-for revision in 31a0c8217a51 b7e2d9c4f1a3 c8f4a2e91d05 c8f3a1b2d4e5 a9e4c2f18b07 c8d4e2f1a9b0 b3d9f7e2a1c6 "$HEAD_REVISION"; do
+for revision in "${CHECKPOINTS[@]:2}"; do
   new_alembic "$revision"
 done
 [[ "$(scalar "SELECT string_agg(version_num, ',') FROM alembic_version")" == "$HEAD_REVISION" ]] \
@@ -245,6 +252,7 @@ post_item="$(new_item after-cutover)"
 post_upload="$(new_upload after-cutover)"
 post_favorite="$(new_favorite 1)"
 post_folder="$(new_folder after-cutover)"
+post_user="$(scalar "INSERT INTO users (email, roles, name, picture) VALUES ('new.person@example.com', ARRAY['user'], 'New', 'https://example.com/n.png') RETURNING id")"
 broken_max_item="$(scalar "SELECT max(id) FROM media_items")"
 
 # --- Before the restore --------------------------------------------------------
@@ -286,11 +294,25 @@ else
   check_section "== Uploads created at or after the marker" "$post_upload"
   check_section "== Favorites added at or after the marker" "$(sorted "$window_favorite" "$post_favorite")"
   check_section "== Folders created at or after the marker" "$post_folder"
-  grep -A3 '^== Per person' "$WORK_DIR/lost-rows.txt" | tail -2
+  check_section "== Users who first signed in at or after the marker" "$post_user"
+  # Per person: generations, uploads, favorites, folders. admin@example.com
+  # made the three generations and the folder; user 2 the upload and both
+  # favorites. The notice is written from these lines.
+  per_person="$(awk '/^== Per person/ { on = 1; next } on && /^\(/ { exit } on' "$WORK_DIR/lost-rows.txt" | sed 1d)"
+  if [[ "$per_person" == $'admin@example.com|3|0|0|1\ncreator.mixed@example.com|0|1|2|0' ]]; then
+    ok "lost-rows per person: admin 3 generations and 1 folder, creator 1 upload and 2 favorites"
+  else
+    fail "lost-rows per person: got [$per_person]"
+  fi
+  summary_media="$(awk -F '|' '/^== Rows per table/ { on = 1; next } on && $1 == "media_items" { print; exit }' "$WORK_DIR/lost-rows.txt")"
+  [[ "$summary_media" == "media_items|3|1" ]] \
+    || fail "lost-rows summary for media_items: expected [media_items|3|1] (created, changed), got [$summary_media]"
 fi
 psql_db -At -f "$SCRIPT_DIR/restore_sequence_floor.sql" >"$WORK_DIR/sequence-floor.sql"
-grep -q 'media_items_id_seq' "$WORK_DIR/sequence-floor.sql" \
-  || fail "restore_sequence_floor.sql did not cover media_items_id_seq"
+for seq in folders media_item_favorites media_items source_assets users workspaces; do
+  grep -q "public.${seq}_id_seq" "$WORK_DIR/sequence-floor.sql" \
+    || fail "restore_sequence_floor.sql did not cover ${seq}_id_seq"
+done
 
 # --- The C.2 restore -----------------------------------------------------------
 step "R.4: restore the C.2 backup over the database"
@@ -325,6 +347,15 @@ elif [[ "$out" != *"RESTORE-ROWS-FAILED"*"media_items: marker"* ]]; then
 else
   ok "restore_check.sh reports RESTORE-ROWS-FAILED and names media_items when a count differs"
 fi
+grep -v '^rows|users|' "$WORK_DIR/marker-c2.txt" >"$WORK_DIR/marker-c2-no-users.txt"
+if out="$("$SCRIPT_DIR/restore_check.sh" "$WORK_DIR/marker-c2-no-users.txt")"; then
+  fail "control: restore_check.sh passed with the users table missing from the marker"
+elif [[ "$out" != *"users: marker MISSING"* ]]; then
+  printf '%s\n' "$out"
+  fail "control: restore_check.sh failed without the users line but did not report users as missing"
+else
+  ok "restore_check.sh reports a table missing from one side as MISSING"
+fi
 probe "after the C.2 restore" c2
 for id in "$window_item" "$post_item"; do
   [[ "$(present media_items "$id")" == 0 ]] || fail "media_items $id, written after the backup, survived the restore"
@@ -339,6 +370,14 @@ if ((next_item > broken_max_item)); then
   ok "the first generation after the restore gets id $next_item, above every lost id ($broken_max_item)"
 else
   fail "the first generation after the restore reused id $next_item (lost ids up to $broken_max_item)"
+fi
+next_upload="$(new_upload after-restore)"
+next_favorite="$(new_favorite 1)"
+next_folder="$(new_folder after-restore)"
+if ((next_upload > post_upload && next_favorite > post_favorite && next_folder > post_folder)); then
+  ok "uploads, favorites and folders after the restore get ids above the lost ones too"
+else
+  fail "a lost id was reused: upload $next_upload (lost $post_upload), favorite $next_favorite (lost $post_favorite), folder $next_folder (lost $post_folder)"
 fi
 
 # --- The C.4 restore -----------------------------------------------------------

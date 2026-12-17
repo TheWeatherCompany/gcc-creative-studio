@@ -267,8 +267,12 @@ PYTHONPATH=. uv run python <repo>/scripts/upstream-sync/old_code_schema_probe.py
 ```
 
 It has only been run against local Postgres. Its write check inserts and rolls back, and its startup
-check runs the old tree's `run_pending_migrations`, which takes the migration advisory lock, so run it only
-against the throwaway instance, never against prod. The probe needs rows to read: on a real snapshot it
+check runs the old tree's `run_pending_migrations`, which with `RUN_MIGRATIONS_ON_STARTUP` true (the old
+code's default) runs `alembic upgrade head` under the migration advisory lock; set
+`RUN_MIGRATIONS_ON_STARTUP=false` in the shell so it only reads `alembic_version`. Run it only against the
+throwaway instance, never against prod, with one exception: R.7 in
+[Restoring the database](#restoring-the-database), after a restore, with the API closed, the queue
+paused and that variable false. The probe needs rows to read: on a real snapshot it
 reads whatever is there, which is a better test than the synthetic seed.
 
 ## The item_lineage invariant
@@ -527,8 +531,9 @@ rehearsal comes first and is Max's, with an agent writing the scripts.
    [Rehearsing the restore](#rehearsing-the-restore)). It must end with
    `The restore procedure's database steps held at both backups.`
 7. **Max only: restore the throwaway instance from its own backup, and time it.** This is the one part of
-   the restore that cannot run locally, and the restore's duration is the length of the outage. Run it
-   last, because it puts the instance back to `651c4819409e`. Use a second worktree of
+   the restore that cannot run locally, and the restore's duration is the length of the outage. Its
+   backup is taken before item 2 and its restore runs last, because the restore puts the instance back
+   to `651c4819409e`. Use a second worktree of
    `merge/v26.12.08`, so its `cutover-state/` cannot be mistaken for the real one, and point
    `DATABASE_URL` and the `DB_*` variables at the throwaway instance:
    1. Before migration step 1 on the instance: write the instance's name to `cutover-state/instance.txt`
@@ -1011,9 +1016,11 @@ snapshot, which has the same data; use that figure for the outage notice. The ou
 
 ### Before you start
 
-- Run the blocks from the root of a checkout of `merge/v26.12.08`, in the terminal that holds
-  `cutover-state/` (C.2 and C.9 wrote it). Each block reads what it needs from there, so a new terminal
-  works too. The blocks have no `#` comments and print a verdict word per check, like C.10 and C.11.
+- Run the blocks from the root of a checkout of `merge/v26.12.08`, in the directory that holds
+  `cutover-state/` (C.2 and C.9 wrote it; `.gitignore` keeps it out of commits). The files there survive
+  a lost terminal; the shell variables do not. R.2 sets `label`, `inst` and `bid`, and R.3, R.4 and R.7
+  use them, so in a new terminal run R.2 again first; those blocks print `... -NOT-SET: run R.2 first`
+  otherwise. The blocks have no `#` comments and print a verdict word per check, like C.10 and C.11.
 - `DATABASE_URL` points at prod through the Cloud SQL Auth Proxy, as for the invariant. R.4 drops the
   proxy's connections; the proxy reconnects on the next command.
 - `label` names the backup: `c2` (always, after the merge) or `c4`. R.2's block sets `label=c2`;
@@ -1036,15 +1043,18 @@ gcloud run services update cstudio-be "${P[@]}" --ingress=internal
 q=$(gcloud tasks queues describe cs-development-generation "${L[@]}" --format='value(state)')
 s=$(gcloud scheduler jobs describe cs-development-sweep-stuck-jobs "${L[@]}" --format='value(state)')
 ing=$(gcloud run services describe cstudio-be "${P[@]}" --format=json | jq -r '.metadata.annotations["run.googleapis.com/ingress"] // empty')
-code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "https://gcs.corp.weather.com/api/version?r=$RANDOM")
+resp=$(curl -s -m 20 -w '\n%{http_code}' "https://gcs.corp.weather.com/api/users/me?r=$RANDOM")
+code=$(printf '%s\n' "$resp" | tail -n 1)
 [ "$q" = PAUSED ] && echo "QUEUE-PAUSED" || echo "QUEUE-NOT-PAUSED (${q:-describe failed})"
 [ "$s" = PAUSED ] && echo "SWEEP-PAUSED" || echo "SWEEP-NOT-PAUSED (${s:-describe failed})"
 [ "$ing" = internal ] && echo "INGRESS-INTERNAL" || echo "INGRESS-NOT-INTERNAL (${ing:-describe failed})"
-case "$code" in
-  200) echo "API-STILL-REACHABLE" ;;
-  000) echo "API-CHECK-FAILED: curl could not connect at all; check your network and run the curl again" ;;
-  *) echo "API-CLOSED (http $code)" ;;
-esac
+if [ "$code" = 000 ]; then
+  echo "API-CHECK-FAILED: curl could not connect at all; check your network and run the curl again"
+elif printf '%s' "$resp" | grep -q '"detail"'; then
+  echo "API-STILL-REACHABLE (http $code, answered by the API)"
+else
+  echo "API-CLOSED (http $code)"
+fi
 ```
 
 Go on only on `QUEUE-PAUSED`, `SWEEP-PAUSED`, `INGRESS-INTERNAL` and `API-CLOSED`. A pause command
@@ -1053,13 +1063,16 @@ that reports the job is already paused is fine; the verdicts read the state, not
 - `--ingress=internal` changes a setting of the service, not of a revision, so no revision is created and
   traffic stays where it is. The browser reaches the API through Firebase Hosting's `/api/**` rewrite
   (`frontend/firebase.json`), which comes from outside the project, so with internal ingress the site's
-  API calls fail. I have not tried that against this setup; `API-CLOSED` is the check, through the same
-  domain users use (`frontend_custom_domain` in `prod.tfvars`). On `API-STILL-REACHABLE` it did not
-  work; take away the public invoker role instead, which Firebase Hosting needs because it proxies
+  API calls fail. I have not tried that against this setup; the `curl` is the check, through the same
+  domain users use (`frontend_custom_domain` in `prod.tfvars`). It asks for `/api/users/me` without a
+  token, which the old and the new API both answer with 401 and a JSON `detail` (checked with FastAPI's
+  test client on `8c09b52` and on this branch); the old `/api/version` is gone from the new API, which
+  would answer it with a 404 and look closed. A `detail` in the answer means the API itself answered:
+  `API-STILL-REACHABLE`. On that verdict ingress did not close it; take away the public invoker role instead, which Firebase Hosting needs because it proxies
   without credentials (`allow_unauthenticated` in `infra/modules/cloud-run-service/variables.tf`):
   `gcloud run services remove-iam-policy-binding cstudio-be --project=twco-creative-studio
-  --region=us-central1 --member=allUsers --role=roles/run.invoker`, and run the `curl` line and its
-  `case` again. R.8 then adds it back (`add-iam-policy-binding` with the same flags) as well as opening
+  --region=us-central1 --member=allUsers --role=roles/run.invoker`, and run the two `curl` lines and the
+  `if` after them again. R.8 then adds it back (`add-iam-policy-binding` with the same flags) as well as opening
   ingress.
 - The worker already has internal ingress (`infra/modules/platform/main.tf`, `module "worker_service"`)
   and takes only queue and scheduler requests, which are now paused.
@@ -1105,8 +1118,8 @@ Three things, all from the database as it is now, before R.4 replaces it:
 
 ```
 m=$(sed -n 's/^marker_at|//p' "cutover-state/marker-$label.txt")
-if [ -z "$m" ]; then
-  echo "MARKER-MISSING: run R.2 first"
+if [ -z "$m" ] || [ -z "$inst" ]; then
+  echo "MARKER-NOT-SET: run R.2 first"
 elif psql -X -v ON_ERROR_STOP=1 -v marker_at="$m" -f scripts/upstream-sync/restore_lost_rows.sql "$DATABASE_URL" \
   > "cutover-state/lost-rows-$label.txt"; then
   echo "LOST-ROWS-OK (cutover-state/lost-rows-$label.txt)"
@@ -1120,7 +1133,9 @@ else
   echo "SEQUENCE-FLOOR-FAILED: read the error above"
 fi
 pre="cutover-prerestore-$(date -u +%Y%m%dT%H%M%SZ)"
-if gcloud sql backups create --instance="$inst" --project=twco-creative-studio --description="$pre"; then
+if [ -z "$inst" ]; then
+  echo "PRE-RESTORE-BACKUP-NOT-RUN: run R.2 first"
+elif gcloud sql backups create --instance="$inst" --project=twco-creative-studio --description="$pre"; then
   echo "PRE-RESTORE-BACKUP-OK ($pre)"
 else
   echo "PRE-RESTORE-BACKUP-FAILED: read the error above"
@@ -1149,20 +1164,24 @@ Go on only when all three are OK.
 
 ```
 t0=$(date -u +%Y-%m-%dT%H:%M:%S)
-if gcloud sql backups restore "$bid" --restore-instance="$inst" --project=twco-creative-studio --timeout=unlimited; then
-  echo "RESTORE-COMMAND-RETURNED"
+if [ -z "$bid" ] || [ -z "$inst" ]; then
+  echo "BACKUP-NOT-SET: run R.2 first"
 else
-  echo "RESTORE-COMMAND-FAILED: read the error above; the operation below says whether a restore started"
+  if gcloud sql backups restore "$bid" --restore-instance="$inst" --project=twco-creative-studio --timeout=unlimited; then
+    echo "RESTORE-COMMAND-RETURNED"
+  else
+    echo "RESTORE-COMMAND-FAILED: read the error above; the operation below says whether a restore started"
+  fi
+  gcloud sql operations list --instance="$inst" --project=twco-creative-studio --filter='operationType=RESTORE_VOLUME' \
+    --limit=1 --format='value(status,error.errors[0].code,startTime,endTime)' \
+    | awk -F '\t' -v t0="$t0" -v i="$inst" '
+        { seen = 1 }
+        $3 < t0 { print "RESTORE-NOT-FOUND: the newest restore started before " t0; next }
+        $1 != "DONE" { print "RESTORE-RUNNING (" $1 "): run the list again until it is DONE"; next }
+        $2 != "" { print "RESTORE-FAILED (" $2 ")"; next }
+        { print "RESTORE-DONE (" $3 " to " $4 ")" }
+        END { if (!seen) print "RESTORE-NOT-FOUND: no restore operation on " i }'
 fi
-gcloud sql operations list --instance="$inst" --project=twco-creative-studio --filter='operationType=RESTORE_VOLUME' \
-  --limit=1 --format='value(status,error.errors[0].code,startTime,endTime)' \
-  | awk -F '\t' -v t0="$t0" -v i="$inst" '
-      { seen = 1 }
-      $3 < t0 { print "RESTORE-NOT-FOUND: the newest restore started before " t0; next }
-      $1 != "DONE" { print "RESTORE-RUNNING (" $1 "): run the list again until it is DONE"; next }
-      $2 != "" { print "RESTORE-FAILED (" $2 ")"; next }
-      { print "RESTORE-DONE (" $3 " to " $4 ")" }
-      END { if (!seen) print "RESTORE-NOT-FOUND: no restore operation on " i }'
 ```
 
 Go on only on `RESTORE-DONE`. Without the backup instance flag, the restore source is the same instance
@@ -1236,20 +1255,20 @@ old_main=$(awk '$1 == "main" {print $2}' cutover-state/revisions.txt)
 old_sha=$(printf '%s' "$old_main" | cut -c1-7)
 if [ -z "$old_main" ]; then
   echo "MAIN-NOT-RECORDED: cutover-state/revisions.txt has no main line"
-elif ! bid=$(gcloud builds triggers run twco-creative-studio-trigger "${P[@]}" --sha="$old_main" \
-  --format='value(metadata.build.id)') || [ -z "$bid" ]; then
+elif ! fbid=$(gcloud builds triggers run twco-creative-studio-trigger "${P[@]}" --sha="$old_main" \
+  --format='value(metadata.build.id)') || [ -z "$fbid" ]; then
   echo "OLD-FRONTEND-RUN-FAILED: is the trigger enabled? Read the error above"
 else
-  echo "build $bid"
+  echo "build $fbid"
   while :; do
-    st=$(gcloud builds describe "$bid" "${P[@]}" --format='value(status)')
+    st=$(gcloud builds describe "$fbid" "${P[@]}" --format='value(status)')
     case "$st" in
       QUEUED|PENDING|WORKING) sleep 20 ;;
       "") echo "status unknown (describe failed), retrying"; sleep 20 ;;
       *) break ;;
     esac
   done
-  bsha=$(gcloud builds describe "$bid" "${P[@]}" --format='value(substitutions.SHORT_SHA)')
+  bsha=$(gcloud builds describe "$fbid" "${P[@]}" --format='value(substitutions.SHORT_SHA)')
   if [ "$st" = SUCCESS ] && [ -n "$bsha" ] && [ "$bsha" = "$old_sha" ]; then
     echo "OLD-FRONTEND-OK ($old_sha)"
   else
@@ -1258,12 +1277,14 @@ else
 fi
 ```
 
-`bid` here is the frontend build, not the backup; run R.2 again if you need the backup ID after this.
-
 ### R.7 Check the restore
 
 ```
-scripts/upstream-sync/restore_check.sh "cutover-state/marker-$label.txt"
+if [ -z "$label" ]; then
+  echo "LABEL-NOT-SET: run R.2 first"
+else
+  scripts/upstream-sync/restore_check.sh "cutover-state/marker-$label.txt"
+fi
 ```
 
 It prints `RESTORE-VERSION-OK (651c4819409e)` (or `8fc57c521452` for `c4`) and `RESTORE-ROWS-OK`, then
@@ -1303,13 +1324,19 @@ explains) and `PROBE-OK`, with R.6's `ROLLED-BACK` for both services if R.6 appl
 
 ### R.8 Reopen, smoke test, resume
 
-Open the API again and check the site reaches it:
+Open the API again (and add the invoker role back if R.1 removed it), and check the site reaches it.
+`API-OPEN` is the API's own 401 for a request without a token, as in R.1:
 
 ```
 P=(--project=twco-creative-studio --region=us-central1)
 gcloud run services update cstudio-be "${P[@]}" --ingress=all
-code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "https://gcs.corp.weather.com/api/version?r=$RANDOM")
-[ "$code" = 200 ] && echo "API-OPEN" || echo "API-NOT-OPEN (http $code)"
+resp=$(curl -s -m 20 -w '\n%{http_code}' "https://gcs.corp.weather.com/api/users/me?r=$RANDOM")
+code=$(printf '%s\n' "$resp" | tail -n 1)
+if [ "$code" = 401 ] && printf '%s' "$resp" | grep -q '"detail"'; then
+  echo "API-OPEN"
+else
+  echo "API-NOT-OPEN (http $code)"
+fi
 ```
 
 Then, in a browser with the site reloaded (so it runs the SPA that is live now), start one image and one
@@ -1388,11 +1415,18 @@ stay that way while nothing deploys from `main`. Leave the merge commit alone du
 outward-facing, so these are the steps for Max, not something this runbook does:
 
 ```
-git fetch origin
-git switch -c revert/v26.12.08-cutover origin/main
-git revert -m 1 --no-edit "$merge_sha"
-git diff --quiet "$(awk '$1 == "main" {print $2}' cutover-state/revisions.txt)" HEAD \
-  && echo "REVERT-TREE-OK" || echo "REVERT-TREE-DIFFERS: main moved after the merge; read git diff before pushing"
+merge_sha=$(gh pr view 146 --repo TheWeatherCompany/gcc-creative-studio --json mergeCommit --jq .mergeCommit.oid)
+old_main=$(awk '$1 == "main" {print $2}' cutover-state/revisions.txt)
+if [ -z "$merge_sha" ] || [ -z "$old_main" ]; then
+  echo "REVERT-NOT-STARTED: PR 146 has no merge commit, or cutover-state/revisions.txt has no main line"
+elif ! git fetch origin || ! git switch -c revert/v26.12.08-cutover origin/main \
+  || ! git revert -m 1 --no-edit "$merge_sha"; then
+  echo "REVERT-FAILED: read the error above"
+elif git diff --quiet "$old_main" HEAD; then
+  echo "REVERT-TREE-OK"
+else
+  echo "REVERT-TREE-DIFFERS: main moved after the merge; read git diff $old_main HEAD before pushing"
+fi
 ```
 
 `-m 1` keeps the first parent, `main` before the merge. With nothing else merged since, the revert's tree
@@ -1468,9 +1502,11 @@ Everything written to the database after the backup, by anyone:
 - after a C.2 restore, everything the new schema added: the personal workspaces step 6 creates,
   `item_lineage`, projects and the other new tables. They do not exist at `651c4819409e`.
 
-`restore_lost_rows.sql` lists the first two groups row by row, counts per table every table with a
-`created_at` or `updated_at`, and cannot list deletes (the row is no longer there to read). Its
-summary per person is what goes in the notice.
+`restore_lost_rows.sql` lists row by row the generations created and changed, and the uploads,
+favorites, folders and users created. Everything else (tags, and changes to uploads, folders, users and
+workspaces) appears only as counts in its first section, which covers every table with a `created_at` or
+`updated_at`. It cannot list deletes (the row is no longer there to read). Its summary per person is
+what goes in the notice.
 
 ### Rehearsing the restore
 
@@ -1492,19 +1528,23 @@ and cleans up its worktree, Postgres and temporary directory in an `EXIT` trap. 
    C.2's backup runs), and dumps.
 3. Writes a generation and a favorite and finishes a `processing` generation (the old API during steps 1
    and 2), migrates to `8fc57c521452`, takes the C.4 marker and dumps again.
-4. Runs steps 3 to 10 and writes a generation, an upload, a favorite and a folder at the new head.
+4. Runs steps 3 to 10 and writes a generation, an upload, a favorite, a folder and a user at the new
+   head. The checkpoints are read from `old_code_on_new_schema.sh`, the list
+   `test_migration_checkpoints.py` keeps in step with the graph.
 5. Requires `restore_lost_rows.sql` to list exactly the rows written after the C.2 marker in each
-   section, and the finished generation as changed; requires it to refuse without `marker_at`.
+   section (generations, uploads, favorites, folders, users), the finished generation as changed, the
+   right counts per person and in the `media_items` summary line; requires it to refuse without
+   `marker_at`.
 6. Restores the C.2 dump, requires the sequence to have gone back below the lost IDs, applies the floor,
    and requires `restore_check.sh` to print `RESTORE-VERSION-OK (651c4819409e)` and `RESTORE-ROWS-OK`,
    the old code's probe to pass, the rows written after the dump to be gone, the row written between the
    marker and the dump to be there, the finished generation to be `processing` again, and the next
-   generation to get an ID above every lost one.
+   generation, upload, favorite and folder to get IDs above every lost one.
 7. Restores the C.4 dump and requires `restore_check.sh` (`8fc57c521452`) and the probe to pass.
 
 Controls that must fail, and do: `restore_check.sh` on the database before the restore
-(`RESTORE-VERSION-FAILED`), and with one `media_items` count changed in the marker (`RESTORE-ROWS-FAILED`
-naming `media_items`). Breaking each guard in turn made the run fail: counting every `media_items` row
+(`RESTORE-VERSION-FAILED`), with one `media_items` count changed in the marker (`RESTORE-ROWS-FAILED`
+naming `media_items`), and with the `users` line removed from the marker (`users: marker MISSING`). Breaking each guard in turn made the run fail: counting every `media_items` row
 in the marker instead of those before its time; dropping the "changed since" test or the marker filter in
 `restore_lost_rows.sql`; a sequence floor five below the real value, or none at all; a version check that
 always passes; a row comparison that never reports.
