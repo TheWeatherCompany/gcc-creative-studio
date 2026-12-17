@@ -66,3 +66,28 @@ def test_gap_backfill_insert_is_the_migrations_on_the_windows_rows():
     assert gap.replace("FROM _gap_media_items mi", "FROM media_items mi") == (
         _insert(_migration_backfill_sql())
     )
+
+
+def test_gap_backfill_reads_only_the_windows_rows_without_edges_under_a_lock():
+    """The guards that make it safe on a live table and on a rerun.
+
+    Without the cutoff it would fill rows the invariant reports as backfill
+    failures; without NOT EXISTS a rerun would duplicate every edge; without
+    the lock taken first, a lineage write could land between the check and the
+    insert.
+    """
+    sql = " ".join(GAP_SQL.read_text(encoding="utf-8").split())
+    lock = "LOCK TABLE item_lineage IN SHARE ROW EXCLUSIVE MODE;"
+    temp = re.search(
+        r"CREATE TEMP TABLE _gap_media_items ON COMMIT DROP AS (.*?);", sql
+    )
+    assert temp, "the CREATE TEMP TABLE _gap_media_items block is missing"
+    assert lock in sql and sql.index(lock) < temp.start()
+    rows = temp.group(1)
+    assert "FROM media_items mi WHERE" in rows
+    assert "mi.created_at >= :'lineage_cutoff'::timestamptz" in rows
+    assert re.search(
+        r"AND NOT EXISTS \( SELECT 1 FROM item_lineage il "
+        r"WHERE il.child_type = 'media_item' AND il.child_id = mi.id \)",
+        rows,
+    )
