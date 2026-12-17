@@ -27,7 +27,8 @@
 #      order docs/phase-3-handoff.md lists, and repeats the probe after each;
 #   4. runs item_lineage_invariant.sql, and a negative control proving it can
 #      fail; then item_lineage_gap_backfill.sql on rows written after the
-#      backfill, twice, to show it fills only the gap and a rerun adds nothing;
+#      backfill (a dry run first, then twice for real), to show it fills only
+#      the gap, the dry run rolls back, and a rerun adds nothing;
 #   5. runs the old checkout's backend test suite with the DB_* environment
 #      pointing at that database, and reports how many connections the suite
 #      opened (the suite mocks the database; see the handoff doc).
@@ -272,11 +273,15 @@ psql_db -v ON_ERROR_STOP=1 -c "INSERT INTO item_lineage (workspace_id, child_typ
 gap_edges() {
   psql_db -At -c "SELECT string_agg(n::text, ' ') FROM (SELECT (SELECT count(*) FROM item_lineage WHERE child_type = 'media_item' AND child_id = c) AS n FROM unnest(ARRAY[$gap_new, $gap_covered, $gap_early]) WITH ORDINALITY AS u(c, o) ORDER BY o) s"
 }
-gap_run() { psql_db -v ON_ERROR_STOP=1 -v lineage_cutoff="$gap_cutoff" -f "$SCRIPT_DIR/item_lineage_gap_backfill.sql" 2>&1; }
+gap_run() { psql_db -v ON_ERROR_STOP=1 -v lineage_cutoff="$gap_cutoff" "$@" -f "$SCRIPT_DIR/item_lineage_gap_backfill.sql" 2>&1; }
 if gap_nocutoff=$(psql_db -v ON_ERROR_STOP=1 -f "$SCRIPT_DIR/item_lineage_gap_backfill.sql" 2>&1) \
   || [[ "$gap_nocutoff" != *"lineage_cutoff is required"* || "$(gap_edges)" != "0 1 0" ]]; then
   echo "$gap_nocutoff" | tail -5
   fail "gap backfill without a lineage_cutoff did not refuse with its own message"
+elif ! gap_dry=$(gap_run -v dry_run=1) \
+  || [[ "$gap_dry" != *"inserted 2 edge(s)"* || "$gap_dry" != *"dry_run set: rolled back"* || "$(gap_edges)" != "0 1 0" ]]; then
+  echo "$gap_dry" | tail -5
+  fail "gap backfill dry run did not report 2 edges and roll back (edge counts $(gap_edges))"
 elif ! gap_first=$(gap_run); then
   echo "$gap_first" | tail -5
   fail "item_lineage gap backfill (first run)"
